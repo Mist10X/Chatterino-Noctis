@@ -1016,17 +1016,32 @@ int main(int argc, char **argv)
                     {
                         pages->setCurrentWidget(page);
                         qt.processEvents();
-                        check(moderation->width() <= 740 && moderation->height() <= 520,
-                              "automoderation opens at compact size");
+                        const auto area = moderation->screen()->availableGeometry().size();
+                        check(moderation->width() >= std::min(860, std::max(540, area.width() - 32)) &&
+                                  moderation->width() <= std::max(540, area.width() - 32) &&
+                                  moderation->height() >= std::min(650, std::max(390, area.height() - 48)) &&
+                                  moderation->height() <= std::max(390, area.height() - 48),
+                              "automoderation fits its contents within the available screen");
+                        auto *add = moderation->findChild<QPushButton *>("RepeatCommandAdd");
+                        auto *save = moderation->findChild<QPushButton *>("RepeatCommandSave");
+                        auto *trigger = page->findChild<QPlainTextEdit *>("RepeatCommandTrigger");
+                        auto *reply = page->findChild<QPlainTextEdit *>("RepeatCommandReply");
                         moderation->resize(540,390);
                         qt.processEvents();
                         check(moderation->width() == 540 && moderation->height() == 390,
                               "automoderation can shrink without forcing a large window");
+                        check(add && add->isVisibleTo(moderation) && save && save->isVisibleTo(moderation),
+                              "command actions remain visible at the minimum dialog size");
                         moderation->resize(720,500);
-                        page->findChild<QPushButton *>("RepeatCommandAdd")->click();
-                        page->findChild<QPlainTextEdit *>("RepeatCommandTrigger")->setPlainText(QStringLiteral("!тг"));
-                        page->findChild<QPlainTextEdit *>("RepeatCommandReply")->setPlainText("Telegram fixture");
-                        page->findChild<QPushButton *>("RepeatCommandSave")->click();
+                        check(add && save && trigger && reply,
+                              "the command editor has its fields and footer actions");
+                        if (add && save && trigger && reply)
+                        {
+                            add->click();
+                            trigger->setPlainText(QStringLiteral("!тг"));
+                            reply->setPlainText("Telegram fixture");
+                            save->click();
+                        }
                         moderation->grab().save(output+"/moderation-commands.png");
                     }
                     moderation->reject();
