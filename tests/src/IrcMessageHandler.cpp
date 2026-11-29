@@ -1489,7 +1489,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
                                   testing::_,testing::_))
         .WillOnce([&](auto,auto,auto,auto done,auto){++actions;done();});
     EXPECT_CALL(app.helix,getUserByName(QString("bob"),testing::_,testing::_))
-        .Times(extensionFixture.isEmpty()?4:hasV2?6:5).WillRepeatedly([](auto,auto success,auto){ success(HelixUser(QJsonObject{{"id","730004"},{"login","bob"}})); });
+        .Times(4).WillRepeatedly([](auto,auto success,auto){ success(HelixUser(QJsonObject{{"id","730004"},{"login","bob"}})); });
     auto incoming=[&](const QByteArray &id,const QByteArray &author,const QByteArray &user,const QByteArray &text,
                       const QByteArray &reward={},bool live=true,const QByteArray &badges={}) {
         const auto raw="@id="+id+";room-id=730002;user-id="+user+";badges="+badges+
