@@ -189,12 +189,13 @@ void rebuildReplyThreadHighlight(Settings &settings,
 {
     if (settings.enableThreadHighlight)
     {
-        auto highlightSound = settings.enableThreadHighlightSound.getValue();
-        auto highlightAlert = settings.enableThreadHighlightTaskbar.getValue();
+        const bool directOnly = settings.enableDirectReplySound.getValue();
+        auto highlightSound = !directOnly && settings.enableThreadHighlightSound.getValue();
+        auto highlightAlert = !directOnly && settings.enableThreadHighlightTaskbar.getValue();
         auto highlightSoundUrlValue =
             settings.threadHighlightSoundUrl.getValue();
         std::optional<QUrl> highlightSoundUrl;
-        if (!highlightSoundUrlValue.isEmpty())
+        if (!directOnly && !highlightSoundUrlValue.isEmpty())
         {
             highlightSoundUrl = highlightSoundUrlValue;
         }
@@ -439,6 +440,7 @@ HighlightController::HighlightController(Settings &settings,
 
     this->rebuildListener_.addSetting(settings.enableThreadHighlight);
     this->rebuildListener_.addSetting(settings.enableThreadHighlightSound);
+    this->rebuildListener_.addSetting(settings.enableDirectReplySound);
     this->rebuildListener_.addSetting(settings.enableThreadHighlightTaskbar);
     this->rebuildListener_.addSetting(settings.threadHighlightSoundUrl);
     this->rebuildListener_.addSetting(settings.showThreadHighlightInMentions);

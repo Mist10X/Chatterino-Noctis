@@ -11,6 +11,7 @@
 #include <pajlada/signals/scoped-connection.hpp>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QElapsedTimer>
 #include <QString>
 
 #include <cstddef>
@@ -109,6 +110,7 @@ public:
     std::shared_ptr<const EmoteMap> globalEmotes() const;
     std::optional<EmotePtr> globalEmote(EmoteNameView name) const;
     void loadGlobalEmotes();
+    void refreshGlobalEmotesIfDue();
     void setGlobalEmotes(std::shared_ptr<const EmoteMap> emotes);
     static void loadChannelEmotes(
         const std::weak_ptr<Channel> &channel, const QString &channelId,
@@ -143,6 +145,10 @@ public:
 
 private:
     Atomic<std::shared_ptr<const EmoteMap>> global_;
+    QElapsedTimer globalAttempt_;
+    uint64_t globalRequest_ = 0;
+    bool globalInFlight_ = false;
+    bool globalCacheLoaded_ = false;
 
     std::vector<std::unique_ptr<pajlada::Signals::ScopedConnection>>
         managedConnections;

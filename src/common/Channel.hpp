@@ -24,6 +24,8 @@
 
 namespace chatterino {
 
+class AutoModHeldDeduper;
+
 struct Message;
 using MessagePtr = std::shared_ptr<const Message>;
 using MessagePtrMut = std::shared_ptr<Message>;
@@ -180,6 +182,7 @@ public:
     QDate lastDate_;
 
 protected:
+    void resetAutoModHeldNotices();
     virtual void onConnected();
     virtual void messageRemovedFromStart(const MessagePtr &msg);
     QString platform_;
@@ -191,6 +194,7 @@ private:
     LimitedQueue<MessagePtr> messages_;
     Type type_;
     bool anythingLogged_ = false;
+    std::unique_ptr<AutoModHeldDeduper> autoModHeldNotices_;
 
     /// Recursion count for message signals.
     ///

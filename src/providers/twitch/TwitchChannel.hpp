@@ -14,6 +14,7 @@
 #include "providers/ffz/FfzEmotes.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/ChatDeliveryEvidence.hpp"
+#include "providers/twitch/RaidOriginTracker.hpp"
 #include "providers/twitch/eventsub/SubscriptionHandle.hpp"
 #include "providers/twitch/TwitchEmotes.hpp"
 #include "util/QStringHash.hpp"
@@ -592,6 +593,7 @@ public:
     /// A live raid into this channel: raider login, display name, viewers.
     pajlada::Signals::Signal<const QString &, const QString &, int>
         incomingRaid;
+    RaidOriginTracker raidOrigins;
     /// Live mass gifted subs in this channel: gifter login, display name,
     /// number of subs.
     pajlada::Signals::Signal<const QString &, const QString &, int>
@@ -710,6 +712,7 @@ private:
     };
     void loadRecentMessagesReconnect(HistoryRange range);
     void finishRecentMessages();
+    void restoreModerationLiftHistory();
     void noteLoadedHistoryForBadges(const std::vector<MessagePtr> &messages);
     static void processQueuedHistoryBadgeRefreshes();
     bool refreshHistoryBadgeBatch();

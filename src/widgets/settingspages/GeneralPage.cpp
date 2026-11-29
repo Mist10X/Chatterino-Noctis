@@ -1764,6 +1764,19 @@ void GeneralPage::initLayout(GeneralPageView &layout)
 
     routeSetting(layout, QStringLiteral("Chat"),
                  QStringLiteral("Message history"));
+    auto *chatHistoryLimit = SettingWidget::intInput(
+        uiText("Chat history size per channel (requires restart)"),
+        s.scrollbackSplitLimit,
+        {
+            .min = 100,
+            .max = 100000,
+            .singleStep = 100,
+        });
+    chatHistoryLimit->setObjectName("noctisChatHistoryLimit");
+    chatHistoryLimit->setTooltip(
+        uiText("Default: 3,000 messages per channel. Applies after restarting. Larger values use more memory. History loaded on connect is configured separately."))
+        ->addTo(layout);
+
     SettingWidget::checkbox(uiText("Load message history on connect"),
                             s.loadTwitchMessageHistoryOnConnect)
         ->addTo(layout);
@@ -1782,16 +1795,6 @@ void GeneralPage::initLayout(GeneralPageView &layout)
                                 .max = 10000,
                                 .singleStep = 10,
                             })
-        ->addTo(layout);
-
-    SettingWidget::intInput(uiText("Split message scrollback limit (requires restart)"),
-                            s.scrollbackSplitLimit,
-                            {
-                                .min = 100,
-                                .max = 100000,
-                                .singleStep = 100,
-                            })
-        ->setTooltip(uiText("How many messages a chat keeps; older ones are removed from the chat."))
         ->addTo(layout);
 
     SettingWidget::intInput(uiText("Usercard scrollback limit (requires restart)"),

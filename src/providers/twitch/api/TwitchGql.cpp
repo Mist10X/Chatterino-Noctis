@@ -7975,7 +7975,24 @@ void TwitchGql::getViewerCounts(
         .execute();
 }
 
-void TwitchGql::getOwnChatBan(
+std::optional<bool> TwitchGql::parseChatBanStatus(const QJsonValue &response)
+{
+    const auto data = payloadDataObject(response);
+    if (!extractFirstGqlErrorMessage(response).isEmpty() || !data.contains("chatRoomBanStatus"))
+        return std::nullopt;
+    const auto value = data.value("chatRoomBanStatus");
+    if (value.isNull())
+        return false;
+    if (!value.isObject())
+        return std::nullopt;
+    const auto status = value.toObject();
+    const auto expiry = status.value("expiresAt");
+    if (status.value("createdAt").toString().isEmpty() || (!expiry.isNull() && !expiry.isString()))
+        return std::nullopt;
+    return expiry.isNull() || expiry.toString().isEmpty();
+}
+
+void TwitchGql::getChatBanStatus(
     const QString &channelId, const QString &userId, const QString &oauthToken,
     std::function<void(bool banned)> successCallback,
     std::function<void(const QString &)> failureCallback)
@@ -7989,20 +8006,13 @@ void TwitchGql::getOwnChatBan(
     makeInlineGqlRequest(query, variables, oauthToken)
         .onSuccess([successCallback,
                     failureCallback](const NetworkResult &result) {
-            const auto root = result.parseJsonValue();
-            const auto data = payloadDataObject(root);
-            const auto gqlError = extractFirstGqlErrorMessage(root);
-            if (!gqlError.isEmpty() || !data.contains("chatRoomBanStatus"))
+            const auto status = parseChatBanStatus(result.parseJsonValue());
+            if (!status)
             {
-                failureCallback(gqlError.isEmpty()
-                                    ? QStringLiteral("No ban status")
-                                    : "Twitch API Error: " + gqlError);
+                failureCallback(QStringLiteral("Invalid ban status"));
                 return;
             }
-            const auto status = data.value("chatRoomBanStatus").toObject();
-            // No status: not banned. An expiry: a timeout, not a ban.
-            successCallback(!status.value("createdAt").toString().isEmpty() &&
-                            status.value("expiresAt").toString().isEmpty());
+            successCallback(*status);
         })
         .onError([failureCallback](const NetworkResult &result) {
             failureCallback("Network Error: " + result.formatError());

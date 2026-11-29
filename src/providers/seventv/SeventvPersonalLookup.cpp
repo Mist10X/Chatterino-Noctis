@@ -3,6 +3,8 @@
 #include "Application.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/QLogging.hpp"
+#include "controllers/accounts/AccountController.hpp"
+#include "providers/twitch/TwitchAccount.hpp"
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/seventv/SeventvAPI.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
@@ -35,6 +37,10 @@ constexpr qint64 NONE_HOURS = 24;
 constexpr int PACE_MS = 350;
 /// chatters waiting longer than this are dropped (asked when they speak again)
 constexpr size_t QUEUE_LIMIT = 300;
+constexpr qsizetype MAX_IN_FLIGHT = 4;
+constexpr qint64 REFRESH_MS = 60000;
+constexpr qint64 NEGATIVE_REFRESH_MS = 5 * REFRESH_MS;
+constexpr qint64 SUPERSEDED_RETRY_MS = 5000;
 
 qint64 nowMs()
 {
@@ -70,6 +76,8 @@ SeventvPersonalLookup::SeventvPersonalLookup()
         this->save();
     });
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+        ++this->generation_;
+        this->pace_->stop();
         if (this->saveTimer_->isActive())
         {
             this->save();
@@ -79,11 +87,18 @@ SeventvPersonalLookup::SeventvPersonalLookup()
 
 void SeventvPersonalLookup::setStorePath(const QString &path)
 {
+    this->pace_->stop();
+    this->saveTimer_->stop();
     this->path_ = path;
     this->loaded_ = false;
     this->known_.clear();
-    this->asked_.clear();
-    this->retryAfter_.clear();
+    ++this->generation_;
+    this->pending_.clear();
+    this->inFlight_.clear();
+    this->cosmeticAbsent_.clear();
+    this->nextRefresh_.clear();
+    this->currentOwnID_.clear();
+    this->backoffUntil_=0;
     this->queue_.clear();
     this->load();
 }
@@ -97,6 +112,22 @@ int SeventvPersonalLookup::queued() const
 {
     return int(this->queue_.size());
 }
+
+qint64 SeventvPersonalLookup::clockMs() const
+{
+#ifdef CHATTERINO_WITH_TESTS
+    if (this->fixtureClock_) return this->fixtureClock_();
+#endif
+    return nowMs();
+}
+
+#ifdef CHATTERINO_WITH_TESTS
+void SeventvPersonalLookup::setRefreshFixtureForTest(FixtureFetch user,FixtureFetch set,std::function<qint64()> clock)
+{
+    if (!getApp()->isTest()) return;
+    this->fixtureUser_=std::move(user);this->fixtureSet_=std::move(set);this->fixtureClock_=std::move(clock);
+}
+#endif
 
 void SeventvPersonalLookup::load()
 {
@@ -173,6 +204,7 @@ void SeventvPersonalLookup::store(const QString &userID,
                                   const QString &emoteSetID)
 {
     this->load();
+    this->cosmeticAbsent_.remove(userID);
     this->known_.insert(userID, Known{emoteSetID, nowMs()});
     this->scheduleSave();
 }
@@ -182,52 +214,65 @@ void SeventvPersonalLookup::remember(const QString &userID,
 {
     postToThread(
         [this, userID, emoteSetID] {
-            this->asked_.insert(userID);
-            this->store(userID, emoteSetID);
+            if (isAppAboutToQuit()) return;
+            this->load();
+            const auto known=this->known_.value(userID);
+            if (known.emoteSetID!=emoteSetID || nowMs()-known.at>3600000)
+                this->store(userID, emoteSetID);
+            // Duplicate entitlement announcements must not postpone REST
+            // reconciliation indefinitely. The selected account is special.
+            if (!this->nextRefresh_.contains(userID))
+            {
+                auto *app=tryGetApp();
+                auto *accounts=app ? app->getAccounts() : nullptr;
+                auto account=accounts ? accounts->twitch.getCurrent() : nullptr;
+                const auto *personal=app ? app->getSeventvPersonalEmotes() : nullptr;
+                const auto set=personal ? personal->getEmoteSetByID(emoteSetID) : std::nullopt;
+                if ((!account || account->getUserId()!=userID) && set && !(*set)->empty())
+                    this->nextRefresh_.insert(userID,this->clockMs()+REFRESH_MS);
+            }
         },
         this);
 }
 
-void SeventvPersonalLookup::allowRetryAfterFailure(const QString &userID)
+void SeventvPersonalLookup::finish(const QString &userID,qint64 delayMs)
 {
-    this->asked_.remove(userID);
-    this->retryAfter_.insert(userID, nowMs() + 60000);
+    this->pending_.remove(userID);
+    this->inFlight_.remove(userID);
+    this->nextRefresh_.insert(userID, this->clockMs()+delayMs);
 }
 
 void SeventvPersonalLookup::noteChatter(const QString &userID,
                                         const QString &login)
 {
-    if (userID.isEmpty() || this->asked_.contains(userID) ||
-        this->retryAfter_.value(userID) > nowMs() ||
+    if (userID.isEmpty() || isAppAboutToQuit() ||
         !getSettings()->enableSevenTVPersonalEmotes)
     {
         return;
     }
     auto *app = tryGetApp();
-    if (app && !app->getSeventvPersonalEmotes()
-                    ->getEmoteSetsForTwitchUser(userID)
-                    .isEmpty())
+    if (!app) return;
+    auto *accounts=app->getAccounts();
+    const auto account=accounts ? accounts->twitch.getCurrent() : nullptr;
+    if (account && !account->isAnon() && account->getUserId()==userID)
     {
+        this->refreshOwn();
         return;
     }
     this->load();
-    this->retryAfter_.remove(userID);
-    this->asked_.insert(userID);
+    const auto now=this->clockMs();
+    if (this->pending_.contains(userID) || this->nextRefresh_.value(userID)>now) return;
+    // A known negative cache entry only delays other chatters, never your own.
+    if (!this->nextRefresh_.contains(userID))
+        if (const auto known=this->known_.constFind(userID);known!=this->known_.cend() &&
+            known->emoteSetID.isEmpty() && now-known->at<NEGATIVE_REFRESH_MS)
+        {this->nextRefresh_.insert(userID,known->at+NEGATIVE_REFRESH_MS);return;}
 
-    const auto known = this->known_.find(userID);
-    if (known != this->known_.end())
-    {
-        if (!known->emoteSetID.isEmpty())
-        {
-            this->loadSet(userID, login, known->emoteSetID);
-        }
-        return;
-    }
-
+    this->pending_.insert(userID);
     this->queue_.emplace_back(userID, login);
     while (this->queue_.size() > QUEUE_LIMIT)
     {
-        this->asked_.remove(this->queue_.front().first);
+        this->pending_.remove(this->queue_.front().first);
         this->queue_.pop_front();
     }
     if (!this->pace_->isActive())
@@ -237,6 +282,61 @@ void SeventvPersonalLookup::noteChatter(const QString &userID,
     }
 }
 
+void SeventvPersonalLookup::noteCosmeticAccount(const QString &userID, const QString &login, bool present)
+{
+    if (userID.isEmpty() || isAppAboutToQuit() || !getSettings()->enableSevenTVPersonalEmotes)
+        return;
+    auto *app = tryGetApp();
+    auto *accounts = app ? app->getAccounts() : nullptr;
+    const auto account = accounts ? accounts->twitch.getCurrent() : nullptr;
+    if (!app || (account && !account->isAnon() && account->getUserId() == userID))
+        return;  // never suppress the selected account's minute refresh
+    this->load();
+    if (this->inFlight_.contains(userID) || !this->known_.value(userID).emoteSetID.isEmpty())
+        return;  // REST or a known personal entitlement is authoritative
+    if (present)
+    {
+        if (this->cosmeticAbsent_.remove(userID))
+        {
+            this->known_.remove(userID);
+            this->nextRefresh_.remove(userID);
+            this->noteChatter(userID, login);
+        }
+        return;
+    }
+    // A clean null from userByConnection confirms that this live chatter has
+    // no linked 7TV account. Cancel only a not-yet-started discovery lookup.
+    if (this->cosmeticAbsent_.contains(userID) && this->nextRefresh_.value(userID) > this->clockMs())
+        return;
+    this->store(userID, {});
+    this->cosmeticAbsent_.insert(userID);
+    std::erase_if(this->queue_, [&userID](const auto &entry) { return entry.first == userID; });
+    this->finish(userID, NEGATIVE_REFRESH_MS);
+}
+
+void SeventvPersonalLookup::refreshOwn()
+{
+    if (isAppAboutToQuit() || !getSettings()->enableSevenTVPersonalEmotes) return;
+    auto *app=tryGetApp();
+    if (!app) return;
+    auto *accounts=app->getAccounts();
+    const auto account=accounts ? accounts->twitch.getCurrent() : nullptr;
+    if (!account || account->isAnon()) {this->currentOwnID_.clear();return;}
+    const auto id=account->getUserId();
+    this->load();
+    if (this->currentOwnID_!=id)
+    {
+        this->currentOwnID_=id;
+        this->nextRefresh_.remove(id);
+    }
+    if (id.isEmpty() || this->inFlight_.contains(id) || this->nextRefresh_.value(id)>this->clockMs() ||
+        this->backoffUntil_>this->clockMs()) return;
+    // Promote your own lookup out of the busy-chat queue.
+    std::erase_if(this->queue_,[&id](const auto &entry){return entry.first==id;});
+    this->pending_.insert(id);
+    this->refreshUser(id,account->getUserName(),true);
+}
+
 void SeventvPersonalLookup::lookUpNext()
 {
     if (this->queue_.empty())
@@ -244,21 +344,57 @@ void SeventvPersonalLookup::lookUpNext()
         this->pace_->stop();
         return;
     }
+    if (this->inFlight_.size()>=MAX_IN_FLIGHT || this->backoffUntil_>this->clockMs()) return;
     const auto [userID, login] = this->queue_.front();
     this->queue_.pop_front();
+    this->refreshUser(userID,login,false);
+}
 
+void SeventvPersonalLookup::refreshUser(const QString &userID,const QString &login,bool own)
+{
     auto *app = tryGetApp();
     auto *api = app ? app->getSeventvAPI() : nullptr;
-    if (!api)
+    bool fixture=false;
+#ifdef CHATTERINO_WITH_TESTS
+    fixture=app && app->isTest() && this->fixtureUser_ && this->fixtureSet_;
+#endif
+    if ((!api && !fixture) || isAppAboutToQuit() || !getSettings()->enableSevenTVPersonalEmotes)
     {
-        this->allowRetryAfterFailure(userID);
+        this->finish(userID,REFRESH_MS);
         return;
     }
-    api->getUserByTwitchID(
-        userID,
-        [this, userID, login](const QJsonObject &json, const QByteArray &) {
+    this->inFlight_.insert(userID);
+    const auto started=this->clockMs();
+    const auto generation=this->generation_;
+    auto *personal=app->getSeventvPersonalEmotes();
+    const auto revision=personal->beginTwitchSnapshot(userID);
+    const auto valid=[this,generation]{return this->generation_==generation && !isAppAboutToQuit() && tryGetApp();};
+    const auto fail=[this,userID,valid](int status=0){
+        if(!valid())return;
+        if(status==429)this->backoffUntil_=std::max(this->backoffUntil_,this->clockMs()+REFRESH_MS);
+        this->finish(userID,REFRESH_MS);
+    };
+    const auto complete=[this,userID,login,revision,own,valid,started,fixture](const QString &setID,uint64_t setRevision,EmoteMap map) {
+        if(!valid())return;
+        auto *app=tryGetApp();
+        auto result=app->getSeventvPersonalEmotes()->applyTwitchSnapshot(userID,revision,setID,setRevision,std::move(map));
+        if (!result.applied) {this->finish(userID,SUPERSEDED_RETRY_MS);return;}
+        this->store(userID,setID);
+        const auto period=!own && this->currentOwnID_!=userID && setID.isEmpty()?NEGATIVE_REFRESH_MS:REFRESH_MS;
+        this->finish(userID,std::max<qint64>(1000,period-(this->clockMs()-started)));
+        if (!result.changed || !result.emotes || result.emotes->empty() || fixture) return;
+        if (auto *events=app->getSeventvEventAPI())
+        {
+            const std::array<seventv::eventapi::User,1> users{
+                seventv::eventapi::TwitchUser(QJsonObject{{"id",userID},{"username",login.toLower()}})};
+            events->signals_.personalEmoteSetAdded.invoke({.connections=users,.emoteSet=result.emotes});
+        }
+    };
+    auto userSuccess=[this,valid,fail,complete,fixture](const QJsonObject &json) {
+            if (!valid()) return;
             QString emoteSetID;
             const auto user = json["user"].toObject();
+            if (user["id"].toString().isEmpty() || !user["emote_sets"].isArray()) {fail();return;}
             for (const auto &setJson : user["emote_sets"].toArray())
             {
                 const auto set = setJson.toObject();
@@ -270,68 +406,41 @@ void SeventvPersonalLookup::lookUpNext()
                     break;
                 }
             }
-            this->store(userID, emoteSetID);
-            if (!emoteSetID.isEmpty())
-            {
-                this->loadSet(userID, login, emoteSetID);
-            }
-        },
-        [this, userID](const NetworkResult &result) {
+            if (emoteSetID.isEmpty()) {complete({},0,{});return;}
+            auto *app=tryGetApp();
+            const auto setRevision=app->getSeventvPersonalEmotes()->beginSetSnapshot(emoteSetID);
+            auto setSuccess=[valid,fail,complete,emoteSetID,setRevision](const QJsonObject &set) {
+                    if(!valid())return;
+                    if (!set["emotes"].isArray() || set["id"].toString()!=emoteSetID ||
+                        !SeventvEmoteSetFlags(SeventvEmoteSetFlag(set["flags"].toInt())).has(SeventvEmoteSetFlag::Personal))
+                    {fail();return;}
+                    complete(emoteSetID,setRevision,seventv::detail::parseEmotes(set["emotes"].toArray(),SeventvEmoteSetKind::Personal));
+                };
+#ifdef CHATTERINO_WITH_TESTS
+            if (fixture) {this->fixtureSet_(emoteSetID,std::move(setSuccess),fail);return;}
+#endif
+            app->getSeventvAPI()->getEmoteSet(emoteSetID,
+                [setSuccess](const QJsonObject &set,const QByteArray &){setSuccess(set);},[fail](const NetworkResult &r){fail(r.status().value_or(0));});
+        };
+    auto userError=[valid,fail,complete](int status) {
+            if (!valid())return;
             // 404: not a 7TV user at all
-            if (result.status() == std::optional<int>(404))
+            if (status==404)
             {
-                this->store(userID, QString());
+                complete({},0,{});
             }
             else
             {
-                this->allowRetryAfterFailure(userID);
+                fail(status);
             }
-        });
-}
-
-void SeventvPersonalLookup::loadSet(const QString &userID,
-                                    const QString &login,
-                                    const QString &emoteSetID)
-{
-    SeventvEmotes::getEmoteSet(
-        emoteSetID,
-        [userID, login, emoteSetID](EmoteMap &&emoteMap, const QString &) {
-            auto *app = tryGetApp();
-            if (!app || emoteMap.empty())
-            {
-                return;
-            }
-            auto *personal = app->getSeventvPersonalEmotes();
-            if (!personal->getEmoteSetsForTwitchUser(userID).isEmpty())
-            {
-                return;  // the EventAPI was quicker
-            }
-            personal->addEmoteSetForTwitchUser(emoteSetID, std::move(emoteMap),
-                                               userID);
-            auto set = personal->getEmoteSetByID(emoteSetID);
-            auto *events = app->getSeventvEventAPI();
-            if (!set || !events)
-            {
-                return;
-            }
-            // the same path as an announced set: the user's last message
-            // gets the emotes
-            const std::array<seventv::eventapi::User, 1> users{
-                seventv::eventapi::TwitchUser(QJsonObject{
-                    {"id", userID},
-                    {"username", login},
-                })};
-            events->signals_.personalEmoteSetAdded.invoke({
-                .connections = users,
-                .emoteSet = *set,
-            });
-        },
-        [this, userID, emoteSetID](const QString &error) {
-            this->allowRetryAfterFailure(userID);
-            qCDebug(chatterinoSeventv)
-                << "Failed to load a looked-up personal emote set"
-                << emoteSetID << error;
-        });
+        };
+#ifdef CHATTERINO_WITH_TESTS
+    if (fixture) {this->fixtureUser_(userID,std::move(userSuccess),std::move(userError));return;}
+#endif
+    api->getUserByTwitchID(userID,
+        [userSuccess](const QJsonObject &json,const QByteArray &){userSuccess(json);},
+        [userError](const NetworkResult &result){userError(result.status().value_or(0));},
+        !own && this->currentOwnID_ != userID);
 }
 
 }  // namespace chatterino

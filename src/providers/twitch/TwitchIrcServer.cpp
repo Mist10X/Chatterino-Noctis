@@ -30,6 +30,7 @@
 #include "providers/seventv/SeventvEmotes.hpp"
 #include "providers/seventv/SeventvEventAPI.hpp"
 #include "providers/seventv/SeventvPersonalEmotes.hpp"
+#include "providers/seventv/SeventvPersonalLookup.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
 #include "providers/twitch/PubSubManager.hpp"
@@ -171,7 +172,7 @@ private:
 
 QStringList makeIrcTags(QStringList tags = {})
 {
-    if (getSettings()->mist1xMarkMessages)
+    if (getSettings()->mist1xMarkMessages && getSettings()->mist1xShareId)
     {
         // looks like the web chat's nonce, signed for other Mist1X users
         tags.prepend(QStringLiteral("client-nonce=") + mist1xmark::makeNonce());
@@ -475,7 +476,7 @@ void TwitchIrcServer::initialize()
     QObject::connect(&this->channelPointsBackgroundTimer_, &QTimer::timeout,
                      this, &TwitchIrcServer::pollChannelPointsInBackground);
     this->channelPointsBackgroundTimer_.start();
-    this->sevenTVSnapshotTimer_.setInterval(5000);
+    this->sevenTVSnapshotTimer_.setInterval(2000);
     QObject::connect(&this->sevenTVSnapshotTimer_, &QTimer::timeout,
                      this, &TwitchIrcServer::pollSevenTVSnapshots);
     this->sevenTVSnapshotTimer_.start();
@@ -971,7 +972,7 @@ void TwitchIrcServer::writeConnectionMessageReceived(
     else if (command == "RECONNECT")
     {
         this->addGlobalSystemMessage(
-            "Twitch Servers requested us to reconnect, reconnecting");
+            uiText("Twitch Servers requested us to reconnect, reconnecting"));
         this->connect();
     }
     else if (command == "WHISPER")
@@ -1149,9 +1150,9 @@ void TwitchIrcServer::onAnonymousReadConnected(IrcConnection *connection)
         this->anonymousJoinBucket_->send(name);
     }
 
-    auto connectedMsg = makeSystemMessage("connected anonymously");
+    auto connectedMsg = makeSystemMessage(uiText("connected anonymously"));
     connectedMsg->flags.set(MessageFlag::ConnectedMessage);
-    auto reconnected = makeSystemMessage("reconnected anonymously");
+    auto reconnected = makeSystemMessage(uiText("reconnected anonymously"));
     reconnected->flags.set(MessageFlag::ConnectedMessage);
 
     for (const auto &chan : activeChannels)
@@ -1176,7 +1177,7 @@ void TwitchIrcServer::onAnonymousDisconnected()
 {
     std::lock_guard<std::mutex> lock(this->channelMutex);
 
-    MessageBuilder b(systemMessage, "anonymous disconnected");
+    MessageBuilder b(systemMessage, uiText("anonymous disconnected"));
     b->flags.set(MessageFlag::DisconnectedMessage);
     auto disconnectedMsg = b.release();
 
@@ -1897,9 +1898,11 @@ void TwitchIrcServer::pollChannelPointsInBackground()
 void TwitchIrcServer::pollSevenTVSnapshots()
 {
     assertInGuiThread();
-    if (isAppAboutToQuit() || getApp()->isTest() ||
-        !getSettings()->enableSevenTVChannelEmotes)
+    if (isAppAboutToQuit() || getApp()->isTest())
         return;
+    SeventvPersonalLookup::instance().refreshOwn();
+    getApp()->getSeventvEmotes()->refreshGlobalEmotesIfDue();
+    if (!getSettings()->enableSevenTVChannelEmotes) return;
     std::vector<std::shared_ptr<TwitchChannel>> candidates;
     this->forEachChannel([&](const ChannelPtr &channel) {
         auto twitch = std::dynamic_pointer_cast<TwitchChannel>(channel);

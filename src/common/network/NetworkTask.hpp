@@ -37,6 +37,8 @@ public Q_SLOTS:
 
 private:
     QNetworkReply *createReply();
+    QNetworkReply *createPublicRelayReply();
+    void attachReply();
 
     void logReply();
     void writeToCache(const QByteArray &bytes) const;
@@ -45,6 +47,9 @@ private:
     QNetworkReply *reply_{};
     QTimer *timer_{};
     bool completed_ = false;
+    int publicRelayRoute_ = 0;
+    quint64 publicRelayGeneration_ = 0;
+    bool publicRelayActive_ = false;
 
 private Q_SLOTS:
     void timeout();

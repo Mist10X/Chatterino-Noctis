@@ -4,6 +4,16 @@
 
 #include "common/network/NetworkTask.hpp"
 
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/Mist1XVersion.hpp"
+#    include "common/network/ProviderRelayPath.hpp"
+#    include "common/network/PublicServerAccess.hpp"
+#    include <QNetworkAccessManager>
+#    include <QNetworkProxy>
+#    include <QRegularExpression>
+#    include <array>
+#endif
+
 #include "Application.hpp"
 #include "common/network/NetworkManager.hpp"
 #include "common/network/NetworkPrivate.hpp"
@@ -120,7 +130,9 @@ void NetworkTask::run()
         this->timer_->start(std::chrono::milliseconds(this->data_->deadline->remainingTime()));
     }
     // The deadline is already running before the first proxy/TCP/TLS attempt.
-    this->reply_ = this->createReply();
+    this->reply_ = this->createPublicRelayReply();
+    if (!this->reply_)
+        this->reply_ = this->createReply();
     if (!this->reply_)
     {
         this->completed_ = true;
@@ -130,7 +142,7 @@ void NetworkTask::run()
         this->deleteLater();
         return;
     }
-    QObject::connect(this->reply_, &QNetworkReply::finished, this, &NetworkTask::finished);
+    this->attachReply();
     if (this->data_->hasCaller)
     {
         if (this->data_->caller.isNull())
@@ -147,8 +159,13 @@ void NetworkTask::run()
             });
         }
     }
+}
+
+void NetworkTask::attachReply()
+{
+    QObject::connect(this->reply_, &QNetworkReply::finished, this, &NetworkTask::finished);
 #ifndef NDEBUG
-    if (this->data_->ignoreSslErrors)
+    if (this->data_->ignoreSslErrors && !this->publicRelayActive_)
     {
         QObject::connect(this->reply_, &QNetworkReply::sslErrors, this,
                          [this](const auto &) { this->reply_->ignoreSslErrors(); });
@@ -163,6 +180,84 @@ void NetworkTask::run()
         // Preserve single completion even for a reply completed during creation.
         QMetaObject::invokeMethod(this, &NetworkTask::finished, Qt::QueuedConnection);
     }
+}
+
+QNetworkReply *NetworkTask::createPublicRelayReply()
+{
+#ifdef NOCTIS_PUBLIC_RELAY
+    const auto &source = this->data_->request;
+    const auto url = source.url();
+    const auto path = url.path();
+    const auto kind = this->data_->requestType;
+    if (this->publicRelayRoute_ >= 2 || source.hasRawHeader("Authorization") ||
+        source.hasRawHeader("Cookie") || source.hasRawHeader("Proxy-Authorization") ||
+        this->data_->singleUseUpload || this->data_->multiPartPayload ||
+        url.scheme() != QStringLiteral("https") || url.hasQuery() || url.hasFragment() ||
+        !url.userInfo().isEmpty() || (url.port() != -1 && url.port() != 443))
+        return nullptr;
+    static const QRegularExpression metadata(QStringLiteral(
+        "\\A/v3/(?:users/(?:twitch|kick)/[1-9][0-9]{0,19}|emote-sets/(?:global|[0-9a-fA-F]{24}|[0-9A-HJKMNP-TV-Z]{26}))\\z"));
+    static const QRegularExpression media(QStringLiteral(
+        "\\A/(?:emote|badge|paint)/(?:[0-9a-fA-F]{24}|[0-9A-HJKMNP-TV-Z]{26})/[1-4]x(?:_static)?\\.(?:webp|avif|png|gif)\\z"));
+    QString relayPath;
+    if (url.host() == QStringLiteral("7tv.io") &&
+        ((kind == NetworkRequestType::Get && metadata.match(path).hasMatch()) ||
+         (kind == NetworkRequestType::Post && path == QStringLiteral("/v3/gql"))))
+        relayPath = path;
+    else if (kind == NetworkRequestType::Get &&
+             (url.host() == QStringLiteral("cdn.7tv.app") || url.host() == QStringLiteral("cdn.7tv.io")) &&
+             media.match(path).hasMatch())
+        relayPath = QStringLiteral("/media") + path;
+    else if (kind == NetworkRequestType::Get)
+        relayPath = noctis::providerRelayPath(url);
+    if (relayPath.isEmpty())
+        return nullptr;
+    const auto credential = noctis::publicServerCredential();
+    if (!credential || (this->publicRelayGeneration_ && this->publicRelayGeneration_ != credential->generation))
+        return nullptr;
+    const auto remaining = this->data_->deadline ? this->data_->deadline->remainingTime() : 12000;
+    if (remaining < 3000)
+        return nullptr;
+    static std::array<QDeadlineTimer, 2> cooldown;
+    while (this->publicRelayRoute_ < 2 && !cooldown[this->publicRelayRoute_].hasExpired())
+        ++this->publicRelayRoute_;
+    if (this->publicRelayRoute_ >= 2)
+        return nullptr;
+    const auto route = this->publicRelayRoute_++;
+    auto *manager = NetworkManager::accessManager->findChild<QNetworkAccessManager *>(
+        QStringLiteral("NoctisPublicRelay"), Qt::FindDirectChildrenOnly);
+    if (!manager)
+    {
+        manager = new QNetworkAccessManager(NetworkManager::accessManager);
+        manager->setObjectName(QStringLiteral("NoctisPublicRelay"));
+        manager->setProxy(QNetworkProxy::NoProxy);
+    }
+    QNetworkRequest request(noctis::publicServerUrl(route, relayPath));
+    if (kind == NetworkRequestType::Post)
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+    request.setTransferTimeout(int(std::min<qint64>(remaining / 3, 4000)));
+    request.setRawHeader("X-Noctis-Client", credential->id);
+    request.setRawHeader("X-Noctis-Key", credential->key);
+    request.setRawHeader("X-Noctis-Version", MIST1X_VERSION);
+    request.setRawHeader("X-Noctis-Route", route == 0 ? "tuna" : "cloudpub");
+    if (source.hasRawHeader("X-Noctis-Cache-Class"))
+        request.setRawHeader("X-Noctis-Cache-Class", source.rawHeader("X-Noctis-Cache-Class"));
+    this->publicRelayGeneration_ = credential->generation;
+    this->publicRelayActive_ = true;
+    auto *reply = kind == NetworkRequestType::Get ? manager->get(request)
+        : manager->post(request, this->data_->payload);
+    QObject::connect(reply, &QNetworkReply::finished, manager, [reply, route] {
+        if (!reply->hasRawHeader("X-Noctis-Relay") && reply->error() != QNetworkReply::OperationCanceledError)
+            cooldown[route] = QDeadlineTimer(10000);
+    });
+    return reply;
+#else
+    return nullptr;
+#endif
 }
 
 QNetworkReply *NetworkTask::createReply()
@@ -343,6 +438,35 @@ void NetworkTask::timeout()
 void NetworkTask::finished()
 {
     if (this->completed_) return;
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (this->publicRelayActive_ && !(this->data_->hasCaller && this->data_->caller.isNull()) &&
+        (!this->data_->deadline || !this->data_->deadline->hasExpired()))
+    {
+        const auto code = this->reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const bool recognized = this->reply_->rawHeader("X-Noctis-Relay") == "1";
+        const bool backpressure = recognized && (code == 429 ||
+            (code == 503 && this->reply_->rawHeader("X-Noctis-Backpressure") == "1"));
+        const auto credential = noctis::publicServerCredential();
+        const bool sameSession = credential && credential->generation == this->publicRelayGeneration_;
+        const bool valid = sameSession && recognized &&
+            (backpressure || code == 404 || (code == 200 && this->reply_->error() == QNetworkReply::NoError));
+        if (!valid)
+        {
+            auto *old = this->reply_;
+            this->publicRelayActive_ = false;
+            this->reply_ = sameSession && !(recognized && code == 403) ? this->createPublicRelayReply() : nullptr;
+            if (!this->reply_)
+                this->reply_ = this->createReply();
+            if (this->reply_)
+            {
+                old->deleteLater();
+                this->attachReply();
+                return;
+            }
+            this->reply_ = old;
+        }
+    }
+#endif
     this->completed_ = true;
     AbandonObject guard(this);
 

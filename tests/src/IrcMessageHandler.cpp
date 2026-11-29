@@ -28,6 +28,14 @@
 #include "lib/Snapshot.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Message.hpp"
+#include "messages/MessageBuilder.hpp"
+#include "messages/MessageThread.hpp"
+#include "messages/EmoteModifierEffects.hpp"
+#include "messages/layouts/MessageLayoutElement.hpp"
+#include "messages/Image.hpp"
+#include <QPainter>
+#include <QImage>
+#include "messages/MessageElement.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "mocks/ChatterinoBadges.hpp"
 #include "mocks/DisabledStreamerMode.hpp"
@@ -43,6 +51,7 @@
 #include "providers/homies/HomiesBadges.hpp"
 #include "providers/seventv/SeventvBadges.hpp"
 #include "providers/seventv/SeventvPersonalEmotes.hpp"
+#include "providers/seventv/SeventvPersonalLookup.hpp"
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/ChannelPointReward.hpp"
@@ -71,6 +80,9 @@
 #include <QString>
 #include <QStringBuilder>
 
+#include <chrono>
+#include <functional>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -87,7 +99,8 @@ public:
                           const QString &reply = "fixture answer", bool allWords = false,
                           int cooldownSeconds = 5)
     {
-        module.configureFixture(policy, roleAccount, channels, ruleChannel, senderMask, reply, allWords, cooldownSeconds);
+        module.configureFixture(policy, roleAccount, channels, ruleChannel,
+                                senderMask, reply, allWords, cooldownSeconds);
     }
 };
 }
@@ -735,6 +748,264 @@ TEST(TestIrcMessageHandlerP, Integrity)
     ASSERT_FALSE(UPDATE_SNAPSHOTS);  // make sure fixtures are actually tested
 }
 
+TEST(IrcMessageHandler, NoctisAllModifiersWithoutProviderMetadata)
+{
+    using namespace emote_modifiers;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    auto mocks = MockEmotes::channel();
+    channel->setSeventvEmotes(std::move(mocks.seventv));
+    channel->setBttvEmotes(std::move(mocks.bttv));
+    channel->setFfzEmotes(std::move(mocks.ffz));
+    const auto parse = [&](QString text, QString base, QStringList expected, bool native) {
+        QByteArray tags;
+        if (native)
+        {
+            const auto start = text.indexOf(base);
+            tags = "25:" + QByteArray::number(start) + "-" + QByteArray::number(start + base.size() - 1);
+        }
+        const QByteArray data = "@tmi-sent-ts=1790452460376;id=863f60c5-3de6-4ecf-b2ff-20cdd85c12e9;"
+            "room-id=11148817;user-id=730001;display-name=FixtureUser;badges=;badge-info=;flags=;user-type=;emotes=" + tags +
+            " :fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :" + text.toUtf8();
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(data, nullptr));
+        ASSERT_NE(irc, nullptr);
+        VectorMessageSink sink;
+        IrcMessageHandler::parseMessageInto(irc.get(), sink, channel.get());
+        ASSERT_EQ(sink.messages().size(), 1);
+        const LayeredEmoteElement *layer = nullptr;
+        for (const auto &item : sink.messages().front()->elements)
+            if (const auto *candidate = dynamic_cast<const LayeredEmoteElement *>(item.get())) layer = candidate;
+        ASSERT_NE(layer, nullptr) << text.toStdString();
+        ASSERT_EQ(layer->getModifiers().size(), size_t(expected.size())) << text.toStdString();
+        for (qsizetype i = 0; i < expected.size(); ++i)
+            EXPECT_EQ(layer->getModifiers()[i]->name.string, expected[i]);
+        EXPECT_EQ(layer->getEmotes().front().ptr->name.string, base);
+    };
+    for (const auto &spec : EFFECT_SPECS)
+    {
+        const auto name = spec.name.toString();
+        for (const QString base : {QStringLiteral("7TVEmote"), QStringLiteral("BTTVEmote"), QStringLiteral("FFZEmote"), QStringLiteral("Kappa")})
+        {
+            const auto text = spec.source == BTTV ? name + " " + base : base + " " + name;
+            parse(text, base, {name}, base == "Kappa");
+        }
+    }
+    parse("w!  h! 7TVEmote ffzSpin ffzRainbow", "7TVEmote", {"w!", "h!", "ffzSpin", "ffzRainbow"}, false);
+    parse("w!h!BTTVEmote ffzY", "BTTVEmote", {"w!", "h!", "ffzY"}, false);
+}
+
+TEST(IrcMessageHandler, NoctisModifierGeometryAndEveryPairRenders)
+{
+    using namespace emote_modifiers;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    for (const auto &[size, expectedWidth] : std::array{
+        std::pair{QSizeF(28,28), 56.0}, std::pair{QSizeF(56,28), 112.0},
+        std::pair{QSizeF(84,28), 112.0}, std::pair{QSizeF(112,28), 112.0},
+        std::pair{QSizeF(140,28), 140.0}})
+    {
+        EXPECT_EQ(layoutGeometry(size, BTTV_WIDE, true).size, QSizeF(expectedWidth, size.height()));
+        EXPECT_EQ(layoutGeometry(size, BTTV_WIDE | WIDE, true).size, QSizeF(expectedWidth, size.height()));
+        EXPECT_EQ(layoutGeometry(size, BTTV_WIDE | ROTATE_LEFT, true).size, QSizeF(size.height(), expectedWidth));
+        EXPECT_EQ(layoutGeometry(size, WIDE, true).size, QSizeF(size.width()*2, size.height()));
+        EXPECT_EQ(layoutGeometry(size, ROTATE_LEFT | ROTATE_RIGHT, true).size, size);
+        EXPECT_EQ(layoutGeometry(size, SPIN | SHAKE, false).size, size);
+    }
+    QPixmap source(28, 28);
+    source.fill(QColor("#dea34a"));
+    { QPainter painter(&source); painter.fillRect(0, 0, 9, 17, QColor("#2c78c9")); }
+    const auto image = Image::fromPixmap(source);
+    Emote emote;
+    emote.name = EmoteName{"fixture"};
+    emote.images = ImageSet{image};
+    EmoteElement base(std::make_shared<const Emote>(std::move(emote)), MessageElementFlag::Emote);
+    const auto frame = [&](QSizeF size, uint32_t flags) {
+        LayeredImageLayoutElement element(base, {image}, {size}, size, flags, true);
+        QImage canvas(qCeil(element.getRect().width()), qCeil(element.getRect().height()), QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::transparent);
+        { QPainter painter(&canvas); element.paintModifierPreview(painter, 700); }
+        return canvas;
+    };
+    const auto wide = frame({56, 28}, BTTV_WIDE);
+    EXPECT_EQ(wide.size(), QSize(112, 28));
+    EXPECT_GT(qAlpha(wide.pixel(1, 14)), 0);
+    EXPECT_GT(qAlpha(wide.pixel(110, 14)), 0);
+    EXPECT_EQ(frame({84, 28}, BTTV_WIDE).size(), QSize(112, 28));
+    EXPECT_EQ(frame({112, 28}, BTTV_WIDE).size(), QSize(112, 28));
+    const auto original = frame({28,28}, 0);
+    const auto flippedX = frame({28,28}, FLIP_X);
+    const auto flippedY = frame({28,28}, FLIP_Y);
+    EXPECT_EQ(original.pixel(3, 3), flippedX.pixel(24, 3));
+    EXPECT_EQ(original.pixel(3, 3), flippedY.pixel(3, 24));
+    EXPECT_NE(original.pixel(3, 3), flippedX.pixel(3, 3));
+    EXPECT_NE(original.pixel(3, 3), flippedY.pixel(3, 3));
+    EXPECT_NE(original.pixel(3, 3), frame({28,28}, CURSED).pixel(3, 3));
+    LayeredImageLayoutElement zeroSpace(base, {image}, {{28,28}}, {28,28}, ZERO_SPACE, true);
+    EXPECT_TRUE(zeroSpace.removesPreviousSpace());
+    for (size_t i = 0; i < EFFECT_SPECS.size(); ++i)
+    {
+        for (size_t j = i; j < EFFECT_SPECS.size(); ++j)
+        {
+            const auto flags = EFFECT_SPECS[i].flags | EFFECT_SPECS[j].flags;
+            const QSizeF size(84, 28);
+            LayeredImageLayoutElement element(base, {image}, {size}, size, flags, true);
+            element.setPosition({8,8});
+            const auto rect = element.getRect();
+            ASSERT_GT(rect.width(), 0);
+            ASSERT_GT(rect.height(), 0);
+            bool visibleDuringCycle = false;
+            for (const unsigned long time : {0UL, 700UL, 1230UL})
+            {
+                QImage canvas(qCeil(rect.width())+16, qCeil(rect.height())+16, QImage::Format_ARGB32_Premultiplied);
+                canvas.fill(Qt::transparent);
+                { QPainter painter(&canvas); element.paintModifierPreview(painter, time); }
+                for (int y = 0; y < canvas.height() && !visibleDuringCycle; ++y)
+                    for (int x = 0; x < canvas.width(); ++x)
+                        if (qAlpha(canvas.pixel(x,y)) != 0) { visibleDuringCycle = true; break; }
+                // A modified emote must not cover the next chat element, even
+                // while rotating, shaking or spinning with a wide base.
+                EXPECT_EQ(qAlpha(canvas.pixel(2, 2)), 0);
+                for (int x = 0; x < canvas.width(); ++x)
+                { EXPECT_EQ(qAlpha(canvas.pixel(x, 2)), 0); EXPECT_EQ(qAlpha(canvas.pixel(x, canvas.height()-2)), 0); }
+                for (int y = 0; y < canvas.height(); ++y)
+                { EXPECT_EQ(qAlpha(canvas.pixel(2, y)), 0); EXPECT_EQ(qAlpha(canvas.pixel(canvas.width()-2, y)), 0); }
+            }
+            EXPECT_TRUE(visibleDuringCycle) << EFFECT_SPECS[i].name.toString().toStdString()
+                                            << " + " << EFFECT_SPECS[j].name.toString().toStdString();
+        }
+    }
+    auto animatedImage = Image::fromPixmap(source);
+    QPixmap second(28, 28);
+    second.fill(QColor("#3b7abf"));
+    detail::assignFrames(animatedImage, {{source, 80}, {second, 80}});
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(animatedImage->animated());
+    const auto combined = BTTV_WIDE | FLIP_Y | BOUNCE | SPIN | PARTY | BTTV_SHAKE;
+    LayeredImageLayoutElement animated(base, {animatedImage}, {{84,28}}, {84,28}, combined, true);
+    QImage canvas(qCeil(animated.getRect().width()), qCeil(animated.getRect().height()), QImage::Format_ARGB32_Premultiplied);
+    canvas.fill(Qt::transparent);
+    { QPainter painter(&canvas); EXPECT_FALSE(animated.paintModifierPreview(painter, 1010).isEmpty()); }
+    EXPECT_GT(qAlpha(canvas.pixel(canvas.width()/2, canvas.height()/2)), 0);
+}
+
+TEST(IrcMessageHandler, RaidBadgeRequiresExplicitMarkerAndWhisperCardsHaveNoModerationActions)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    channel->raidOrigins.remember("fixturechannel", "FixtureChannel", 1790452460000);
+    auto parse = [&](QByteArray flag) {
+        const QByteArray data = "@tmi-sent-ts=1790452460376;id=raid-fixture;"
+            "room-id=11148817;user-id=730001;display-name=FixtureUser;"
+            "badges=;badge-info=;flags=;user-type=;emotes=" + flag +
+            " :fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :fixture text";
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(data, nullptr));
+        VectorMessageSink sink;
+        IrcMessageHandler::parseMessageInto(irc.get(), sink, channel.get());
+        return sink.messages().front();
+    };
+    const auto raidCount = [](const Message &message) {
+        return std::ranges::count_if(message.elements, [](const auto &el) {
+            return dynamic_cast<const RaidOriginElement *>(el.get()) != nullptr;
+        });
+    };
+    EXPECT_EQ(raidCount(*parse(";is_raider=0")), 0);
+    EXPECT_EQ(raidCount(*parse({})), 0);
+    const auto marked = parse(";is_raider=1");
+    EXPECT_EQ(raidCount(*marked), 1);
+    for (const auto &el : marked->elements)
+        if (dynamic_cast<const RaidOriginElement *>(el.get()))
+            EXPECT_EQ(el->getTooltip(), uiText("Arrived with a raid from %1").arg("FixtureChannel"));
+
+    Message whisper;
+    whisper.elements.push_back(std::make_unique<TwitchModerationElement>(true, false, false));
+    MessageBuilder::makeWhisperCard(whisper, "Whisper", "fixtureuser");
+    EXPECT_TRUE(whisper.flags.has(MessageFlag::Whisper));
+    EXPECT_TRUE(std::ranges::none_of(whisper.elements, [](const auto &el) {
+        return dynamic_cast<const TwitchModerationElement *>(el.get()) != nullptr;
+    }));
+}
+
+TEST(IrcMessageHandler, RaidNoticeFromHistoryIdentifiesInitiatorOnly)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    const QByteArray notice = "@badges=;login=fixturechannel;msg-param-displayName=FixtureChannel;"
+        "tmi-sent-ts=1790452460000;room-id=11148817;user-id=730001;"
+        "display-name=FixtureChannel;historical=1;msg-id=raid;id=raid-historical;"
+        "msg-param-login=fixturechannel;msg-param-viewerCount=20;"
+        "system-msg=Raid :tmi.twitch.tv USERNOTICE #pajlada";
+    std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(notice, nullptr));
+    VectorMessageSink history({}, MessageFlag::RecentMessage);
+    IrcMessageHandler::parseMessageInto(irc.get(), history, channel.get());
+    auto parse = [&](QByteArray id, QByteArray flag) {
+        const QByteArray data = "@tmi-sent-ts=1790452460376;id=raid-message;"
+            "room-id=11148817;user-id=" + id + ";display-name=FixtureUser;"
+            "badges=;badge-info=;flags=;user-type=;emotes=" + flag +
+            " :fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :fixture text";
+        std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
+        auto [parsed, alert] = MessageBuilder::makeIrcMessage(channel.get(), message.get(), {}, "fixture text", 0);
+        return std::ranges::count_if(parsed->elements, [](const auto &el) {
+            return dynamic_cast<const RaidOriginElement *>(el.get()) != nullptr;
+        });
+    };
+    EXPECT_EQ(parse("730001", {}), 1);
+    EXPECT_EQ(parse("730002", {}), 0);
+    EXPECT_EQ(parse("730002", ";is-raider=1"), 1);
+    EXPECT_EQ(parse("730001", ";is-raider=0"), 0);
+}
+
+TEST(IrcMessageHandler, DirectReplySoundUsesImmediateParentNotThreadRoot)
+{
+    MockApplication app(QString::fromUtf8(R"({"highlighting":{"thread":{"directReplySoundOnly":true,"enableSound":true,"enableTaskbarFlashing":true}}})"));
+    initializeHelix(&app.helix);
+    auto &accounts = app.getAccounts()->twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("fixture_account", "", "", "730001"));
+    accounts.load();
+    accounts.currentUsername = "fixture_account";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(), "730001");
+    ASSERT_TRUE(getSettings()->enableDirectReplySound.getValue());
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    auto root = std::make_shared<Message>();
+    root->id = "root-id";
+    root->userID = "730001";
+    root->loginName = "fixture_account";
+    root->displayName = "Fixture_Account";
+    root->messageText = "root";
+    auto thread = std::make_shared<MessageThread>(root);
+    thread->markSubscribed();
+    auto parse = [&](QByteArray parent, QByteArray sender, QByteArray extra,
+                     std::shared_ptr<MessageThread> replyThread) {
+        const QByteArray data = "@tmi-sent-ts=1790452460376;id=fixture-reply;"
+            "room-id=11148817;user-id=" + sender + ";display-name=FixtureUser;"
+            "badges=;badge-info=;flags=;user-type=;emotes=;"
+            "reply-parent-msg-id=parent-id;reply-parent-user-id=" + parent +
+            ";reply-thread-parent-msg-id=root-id;reply-thread-parent-user-login=fixture_account" + extra +
+            " :fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :fixture text";
+        std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
+        return MessageBuilder::makeIrcMessage(channel.get(), message.get(), {}, "fixture text", 0, replyThread);
+    };
+    const auto [direct, directAlert] = parse("730001", "730002", {}, thread);
+    EXPECT_TRUE(directAlert.playSound);
+    const auto [other, otherAlert] = parse("730002", "730003", {}, thread);
+    EXPECT_TRUE(other->flags.has(MessageFlag::SubscribedThread));
+    EXPECT_TRUE(other->flags.has(MessageFlag::Highlighted));
+    EXPECT_FALSE(otherAlert.playSound);
+    EXPECT_FALSE(otherAlert.windowAlert);
+    EXPECT_TRUE(parse("730001", "730002", {}, {}).second.playSound);
+    EXPECT_FALSE(parse("730001", "730001", {}, thread).second.playSound);
+    EXPECT_FALSE(parse("730001", "730002", ";historical=1", thread).second.playSound);
+    EXPECT_FALSE(parse("", "730002", {}, thread).second.playSound);
+    getSettings()->enableThreadHighlight = false;
+    EXPECT_TRUE(parse("730001", "730002", {}, thread).second.playSound);
+    EXPECT_FALSE(parse("730002", "730003", {}, thread).second.playSound);
+    getSettings()->enableThreadHighlight = true;
+    getSettings()->enableDirectReplySound = false;
+    EXPECT_TRUE(parse("730002", "730003", {}, thread).second.playSound);
+    EXPECT_TRUE(parse("730002", "730003", {}, thread).second.windowAlert);
+}
+
 TEST(IrcMessageHandler, SeparateSimilarMessagesRemainVisibleForAllRoles)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
@@ -1027,6 +1298,82 @@ TEST(IrcMessageHandler, SevenTVLiveAdditionUpdatesChatAndCatalogueOnce)
     EXPECT_TRUE(messages.back()->flags.has(MessageFlag::LiveUpdatesRemove));
 }
 
+TEST(IrcMessageHandler, SevenTVOwnPersonalSetRefreshesEveryMinuteWithoutChatOrRestart)
+{
+    MockApplication app(u"{}"_s);
+    initializeHelix(&app.helix);
+    app.settings.enableSevenTVPersonalEmotes=true;
+    auto &accounts=app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("fixtureuser","","","930001"));
+    accounts.load();accounts.currentUsername="fixtureuser";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(),"930001");
+    auto &lookup=SeventvPersonalLookup::instance();
+    lookup.setStorePath(QDir(app.getPaths().settingsDirectory).filePath("seven-refresh-fixture.json"));
+    qint64 clock=QDateTime::currentMSecsSinceEpoch();
+    int userCalls=0,setCalls=0;
+    QString name="old";
+    bool fail=false,empty=false;
+    lookup.setRefreshFixtureForTest(
+        [&](const QString &id,auto ok,auto error){
+            EXPECT_EQ(id,"930001");++userCalls;
+            if(fail){error(429);return;}
+            ok(QJsonObject{{"user",QJsonObject{{"id","fixture-user"},{"emote_sets",QJsonArray{QJsonObject{{"id","personal-set"},{"flags",4}}}}}}});
+        },[&](const QString &id,auto ok,auto){
+            EXPECT_EQ(id,"personal-set");++setCalls;
+            QJsonArray emotes;
+            if(!empty) emotes.append(QJsonObject{{"id",name+"-id"},{"name",name},
+                {"data",QJsonObject{{"name",name},{"listed",true},{"state",QJsonArray{"PERSONAL"}},
+                    {"owner",QJsonObject{{"display_name","fixture-owner"}}},
+                    {"host",QJsonObject{{"url","//127.0.0.1:9051"},{"files",QJsonArray{QJsonObject{{"name","1x.webp"},{"format","WEBP"},{"width",32},{"height",32}}}}}}}}});
+            ok(QJsonObject{{"id","personal-set"},{"flags",4},{"emotes",emotes}});
+        },[&]{return clock;});
+    lookup.noteCosmeticAccount("930001", "fixtureuser", false);
+    lookup.refreshOwn();
+    EXPECT_EQ(userCalls,1);EXPECT_EQ(setCalls,1);
+    ASSERT_TRUE(app.personalEmotes.getEmoteForTwitchUser("930001",EmoteName{"old"}));
+    name="200";clock+=59999;lookup.refreshOwn();
+    EXPECT_EQ(userCalls,1);EXPECT_FALSE(app.personalEmotes.getEmoteForTwitchUser("930001",EmoteName{"200"}));
+    ++clock;lookup.refreshOwn();
+    EXPECT_EQ(userCalls,2);EXPECT_EQ(setCalls,2);
+    EXPECT_TRUE(app.personalEmotes.getEmoteForTwitchUser("930001",EmoteName{"200"}));
+    EXPECT_FALSE(app.personalEmotes.getEmoteForTwitchUser("930001",EmoteName{"old"}));
+    lookup.refreshOwn();EXPECT_EQ(userCalls,2);
+    fail=true;clock+=60000;lookup.refreshOwn();
+    EXPECT_EQ(userCalls,3);EXPECT_EQ(setCalls,2);
+    EXPECT_TRUE(app.personalEmotes.getEmoteForTwitchUser("930001",EmoteName{"200"}));
+    fail=false;empty=true;clock+=60000;lookup.refreshOwn();
+    EXPECT_EQ(userCalls,4);EXPECT_EQ(setCalls,3);
+    EXPECT_FALSE(app.personalEmotes.getEmoteForTwitchUser("930001",EmoteName{"200"}));
+    lookup.setRefreshFixtureForTest({},{},{});
+    lookup.setStorePath({});
+}
+
+TEST(IrcMessageHandler, SevenTVCosmeticAbsenceCancelsOnlyPendingPersonalDiscovery)
+{
+    MockApplication app(u"{}"_s);
+    initializeHelix(&app.helix);
+    app.settings.enableSevenTVPersonalEmotes = true;
+    auto &lookup = SeventvPersonalLookup::instance();
+    lookup.setStorePath(QDir(app.getPaths().settingsDirectory).filePath("seven-cross-lookup-fixture.json"));
+    int calls = 0;
+    lookup.setRefreshFixtureForTest([&](const QString &, auto, auto error) { ++calls; error(404); },
+                                    [](const QString &, auto, auto) {},
+                                    [] { return QDateTime::currentMSecsSinceEpoch(); });
+    lookup.noteChatter("730001", "first");
+    EXPECT_EQ(calls, 1);
+    lookup.noteChatter("730002", "second");
+    EXPECT_EQ(lookup.queued(), 1);
+    lookup.noteCosmeticAccount("730002", "second", false);
+    EXPECT_EQ(lookup.queued(), 0);
+    lookup.noteChatter("730002", "second");
+    EXPECT_EQ(lookup.queued(), 0);
+    lookup.noteCosmeticAccount("730002", "second", true);
+    EXPECT_EQ(lookup.queued(), 1);
+    EXPECT_EQ(calls, 1);
+    lookup.setRefreshFixtureForTest({}, {}, {});
+    lookup.setStorePath({});
+}
+
 TEST(IrcMessageHandler, DuplicateChannelPointRewardIrcMessageIgnored)
 {
     MockApplication app(u"{}"_s);
@@ -1167,10 +1514,10 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     QThread::msleep(1050);
     incoming("live-word","alice","730003","fixture phrase");
     EXPECT_EQ(actions,1);
-    incoming("reward-mute","buyer","730005","@bob",mute.toUtf8());
+    incoming("reward-mute","buyer","730005","@bob alice thanks",mute.toUtf8());
     EXPECT_EQ(actions,2);
     QThread::msleep(1050);
-    incoming("reward-unmute","buyer","730005","Bob",unmute.toUtf8());
+    incoming("reward-unmute","buyer","730005","Bob thanks",unmute.toUtf8());
     EXPECT_EQ(actions,3);
     // A later permanent ban must invalidate an older finite event, even
     // when delivery order is reversed.
@@ -1196,7 +1543,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     QThread::msleep(1050);
     incoming("reward-unmute","buyer","730005","Bob",unmute.toUtf8());
     EXPECT_EQ(actions,3);
-    incoming("wrong-target","buyer","730005","bob alice",mute.toUtf8());
+    incoming("wrong-target","buyer","730005","@bob-invalid alice",mute.toUtf8());
     EXPECT_EQ(actions,3);
     // Actual dialog path: selecting Rewards fetches its eligible choices
     // automatically, then switching to test mode persists the configuration.

@@ -6,6 +6,7 @@
 
 #include "Application.hpp"
 #include "common/QLogging.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/kick/ModerationActions.hpp"
 #include "controllers/commands/CommandContext.hpp"
@@ -18,59 +19,58 @@ namespace {
 
 using namespace chatterino;
 
-QString formatBanTimeoutError(const char *operation, HelixBanUserError error,
+QString formatBanTimeoutError(bool timeout, HelixBanUserError error,
                               const QString &message, const QString &userTarget)
 {
     using Error = HelixBanUserError;
 
-    QString errorMessage = QString("Failed to %1 user - ").arg(operation);
+    QString errorMessage = uiText(timeout ? "Failed to timeout user - "
+                                         : "Failed to ban user - ");
 
     switch (error)
     {
         case Error::ConflictingOperation: {
-            errorMessage += "There was a conflicting ban operation on "
-                            "this user. Please try again.";
+            errorMessage += uiText("There was a conflicting ban operation on "
+                                   "this user. Please try again.");
         }
         break;
 
         case Error::Forwarded: {
-            errorMessage += message;
+            errorMessage += uiText(message);
         }
         break;
 
         case Error::Ratelimited: {
-            errorMessage += "You are being ratelimited by Twitch. Try "
-                            "again in a few seconds.";
+            errorMessage += uiText("You are being ratelimited by Twitch. Try "
+                                   "again in a few seconds.");
         }
         break;
 
         case Error::TargetBanned: {
-            errorMessage += QString("%1 is already banned in this channel.")
+            errorMessage += uiText("%1 is already banned in this channel.")
                                 .arg(userTarget);
         }
         break;
 
         case Error::CannotBanUser: {
-            errorMessage +=
-                QString("You cannot %1 %2.").arg(operation, userTarget);
+            errorMessage += uiText(timeout ? "You cannot timeout %1."
+                                           : "You cannot ban %1.").arg(userTarget);
         }
         break;
 
         case Error::UserMissingScope: {
-            errorMessage += "Missing required scope. "
-                            "Re-login with your "
-                            "account and try again.";
+            errorMessage += uiText("Missing required scope. "
+                                   "Re-login with your account and try again.");
         }
         break;
 
         case Error::UserNotAuthorized: {
-            errorMessage += "You don't have permission to "
-                            "perform that action.";
+            errorMessage += uiText("You don't have permission to perform that action.");
         }
         break;
 
         case Error::Unknown: {
-            errorMessage += "An unknown error has occurred.";
+            errorMessage += uiText("An unknown error has occurred.");
         }
         break;
     }
@@ -88,7 +88,7 @@ void banUserByID(const ChannelPtr &channel, const QString &channelID,
         },
         [channel, displayName](auto error, auto message) {
             auto errorMessage =
-                formatBanTimeoutError("ban", error, message, displayName);
+                formatBanTimeoutError(false, error, message, displayName);
             channel->addSystemMessage(errorMessage);
         });
 }
@@ -105,7 +105,7 @@ void timeoutUserByID(const ChannelPtr &channel, const QString &channelID,
         },
         [channel, displayName](auto error, auto message) {
             auto errorMessage =
-                formatBanTimeoutError("timeout", error, message, displayName);
+                formatBanTimeoutError(true, error, message, displayName);
             channel->addSystemMessage(errorMessage);
         });
 }
@@ -122,7 +122,7 @@ QString sendBan(const CommandContext &ctx)
     }
 
     const auto command = QStringLiteral("/ban");
-    const auto usage = QStringLiteral(
+    const auto usage = uiText(
         R"(Usage: "/ban [options...] <username> [reason]" - Permanently prevent a user from chatting via their username. Reason is optional and will be shown to the target user and other moderators. Options: --channel <channel> to override which channel the ban takes place in (can be specified multiple times).)");
     const auto actions = parseChannelAction(ctx, command, usage, false, true);
 
@@ -146,7 +146,7 @@ QString sendBan(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage("You must be logged in to ban someone!");
+        ctx.channel->addSystemMessage(uiText("You must be logged in to ban someone!"));
         return "";
     }
 
@@ -189,14 +189,14 @@ QString sendBan(const CommandContext &ctx)
                     if (!actionChannel.hydrateFrom(users))
                     {
                         channel->addSystemMessage(
-                            QString("Failed to ban, bad channel name: %1")
+                            uiText("Failed to ban, bad channel name: %1")
                                 .arg(actionChannel.login));
                         return;
                     }
                     if (!actionTarget.hydrateFrom(users))
                     {
                         channel->addSystemMessage(
-                            QString("Failed to ban, bad target name: %1")
+                            uiText("Failed to ban, bad target name: %1")
                                 .arg(actionTarget.login));
                         return;
                     }
@@ -207,7 +207,7 @@ QString sendBan(const CommandContext &ctx)
                 },
                 [channel{ctx.channel}, userLoginsToFetch] {
                     channel->addSystemMessage(
-                        QString("Failed to ban, bad username(s): %1")
+                        uiText("Failed to ban, bad username(s): %1")
                             .arg(userLoginsToFetch.join(", ")));
                 });
         }
@@ -235,7 +235,7 @@ QString sendBanById(const CommandContext &ctx)
     if (twitchChannel == nullptr)
     {
         channel->addSystemMessage(
-            "The /banid command only works in Twitch channels.");
+            uiText("The /banid command only works in Twitch channels."));
         return "";
     }
 
@@ -245,14 +245,14 @@ QString sendBanById(const CommandContext &ctx)
         "shown to the target user and other moderators.";
     if (words.size() < 2)
     {
-        channel->addSystemMessage(usageStr);
+        channel->addSystemMessage(uiText(usageStr));
         return "";
     }
 
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        channel->addSystemMessage("You must be logged in to ban someone!");
+        channel->addSystemMessage(uiText("You must be logged in to ban someone!"));
         return "";
     }
 
@@ -273,7 +273,7 @@ QString sendTimeout(const CommandContext &ctx)
     }
 
     const auto command = QStringLiteral("/timeout");
-    const auto usage = QStringLiteral(
+    const auto usage = uiText(
         R"(Usage: "/timeout [options...] <username> [duration][time unit] [reason]" - Temporarily prevent a user from chatting. Duration (optional, default=10 minutes) must be a positive integer; time unit (optional, default=s) must be one of s, m, h, d, w; maximum duration is 2 weeks. Combinations like 1d2h are also allowed. Reason is optional and will be shown to the target user and other moderators. Use "/untimeout" to remove a timeout. Options: --channel <channel> to override which channel the timeout takes place in (can be specified multiple times).)");
     const auto actions = parseChannelAction(ctx, command, usage, true, true);
 
@@ -298,7 +298,7 @@ QString sendTimeout(const CommandContext &ctx)
     if (currentUser->isAnon())
     {
         ctx.channel->addSystemMessage(
-            "You must be logged in to timeout someone!");
+            uiText("You must be logged in to timeout someone!"));
         return "";
     }
 
@@ -342,14 +342,14 @@ QString sendTimeout(const CommandContext &ctx)
                     if (!actionChannel.hydrateFrom(users))
                     {
                         channel->addSystemMessage(
-                            QString("Failed to timeout, bad channel name: %1")
+                            uiText("Failed to timeout, bad channel name: %1")
                                 .arg(actionChannel.login));
                         return;
                     }
                     if (!actionTarget.hydrateFrom(users))
                     {
                         channel->addSystemMessage(
-                            QString("Failed to timeout, bad target name: %1")
+                            uiText("Failed to timeout, bad target name: %1")
                                 .arg(actionTarget.login));
                         return;
                     }
@@ -360,7 +360,7 @@ QString sendTimeout(const CommandContext &ctx)
                 },
                 [channel{ctx.channel}, userLoginsToFetch] {
                     channel->addSystemMessage(
-                        QString("Failed to timeout, bad username(s): %1")
+                        uiText("Failed to timeout, bad username(s): %1")
                             .arg(userLoginsToFetch.join(", ")));
                 });
         }

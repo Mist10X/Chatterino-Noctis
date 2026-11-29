@@ -514,6 +514,11 @@ void Client::onEntitlementDelete(
                 entitlement.refID, entitlement.connections);
         }
         break;
+        case CosmeticKind::EmoteSet: {
+            app->getSeventvPersonalEmotes()->unassignUsersFromEmoteSet(
+                entitlement.refID,entitlement.connections);
+        }
+        break;
         default:
             break;
     }

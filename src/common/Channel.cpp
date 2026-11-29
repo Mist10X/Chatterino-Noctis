@@ -5,6 +5,7 @@
 #include "common/Channel.hpp"
 
 #include "Application.hpp"
+#include "messages/AutoModHeldDeduper.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Message.hpp"
 #include "messages/MessageBuilder.hpp"
@@ -175,6 +176,14 @@ MessagePtr Channel::getLastMessage() const
 void Channel::addMessage(MessagePtr message, MessageContext context,
                          std::optional<MessageFlags> overridingFlags)
 {
+    if (context == MessageContext::Original &&
+        message->channelNotice == Message::ChannelNotice::AutoModHeld)
+    {
+        if (!this->autoModHeldNotices_)
+            this->autoModHeldNotices_ = std::make_unique<AutoModHeldDeduper>();
+        if (!this->autoModHeldNotices_->shouldDisplay(message->id))
+            return;
+    }
     message->freeze();
 
     MessagePtr deleted;
@@ -203,6 +212,11 @@ void Channel::addMessage(MessagePtr message, MessageContext context,
 
     this->noteChatter(*message);
     this->messageAppended.invoke(message, overridingFlags);
+}
+
+void Channel::resetAutoModHeldNotices()
+{
+    this->autoModHeldNotices_.reset();
 }
 
 void Channel::noteChatter(const Message &message)
@@ -315,7 +329,10 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
     // First, collect the ids of every message already present in the channel
     for (const auto &msg : snapshot)
     {
-        if (msg->flags.has(MessageFlag::System) || msg->id.isEmpty())
+        // Persisted EventSub moderation notices have real, stable IDs even
+        // though they are presented as system messages.
+        if (msg->id.isEmpty() || (msg->flags.has(MessageFlag::System) &&
+            !msg->id.startsWith(QStringLiteral("eventsub-lift:"))))
         {
             continue;
         }
@@ -344,7 +361,10 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
         bool insertedFlag = false;
         for (const auto &snapshotMsg : snapshot)
         {
-            if (snapshotMsg->flags.has(MessageFlag::System))
+            if (snapshotMsg->flags.has(MessageFlag::System) &&
+                !snapshotMsg->id.startsWith(QStringLiteral("eventsub-lift:")) &&
+                !(msg->id.startsWith(QStringLiteral("eventsub-lift:")) &&
+                  snapshotMsg->serverReceivedTime.isValid()))
             {
                 continue;
             }

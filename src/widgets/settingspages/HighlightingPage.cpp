@@ -299,6 +299,10 @@ HighlightingPage::HighlightingPage()
             uiText("Play highlight sound even when Chatterino Noctis is focused"),
             getSettings()->highlightAlwaysPlaySound));
         layout.append(createCheckBox(
+            uiText("Sound only for direct replies to my messages"),
+            getSettings()->enableDirectReplySound,
+            uiText("Mute alerts from subscribed reply threads except direct replies to you. Other highlight rules are unchanged.")));
+        layout.append(createCheckBox(
             uiText("Flash taskbar only stops highlighting when Chatterino Noctis is focused"),
             getSettings()->longAlerts));
     }

@@ -5,6 +5,7 @@
 #include "messages/layouts/MessageLayout.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/moderationactions/ModerationAction.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
@@ -27,6 +28,7 @@
 #include <QImage>
 #include <QJsonObject>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QSvgRenderer>
 #include <QString>
 
@@ -544,6 +546,55 @@ TEST_F(PunishmentIndicatorTest,
     ASSERT_TRUE(deletion->flags.has(MessageFlag::Deletion));
     EXPECT_TRUE(deletion->toJson()["flags"].toString().endsWith("|Deletion"));
     EXPECT_FALSE(indicatorBounds(this->paint(deletion).image).isNull());
+}
+
+TEST_F(PunishmentIndicatorTest, RussianPunishmentsAndStackingKeepTheirMeaning)
+{
+    const auto language = activeUiLanguage();
+    const auto restoreLanguage = qScopeGuard([language] {
+        initializeUiLanguage(language);
+    });
+    initializeUiLanguage("ru");
+    const auto time = QDateTime::currentDateTimeUtc();
+    this->app.settings.timeoutStackStyle =
+        static_cast<int>(TimeoutStackStyle::StackHard);
+
+    auto timeout = MessageBuilder(timeoutMessage, "NickCase", "606", false,
+                                  time).release();
+    EXPECT_EQ(timeout->channelNotice, Message::ChannelNotice::ModerationTimeout);
+    EXPECT_TRUE(timeout->messageText.contains(
+        QStringLiteral("NickCase получил(а) мут на 10 мин 6 с.")));
+    EXPECT_FALSE(indicatorBounds(this->paint(timeout).image).isNull());
+
+    auto ban = MessageBuilder(timeoutMessage, "NickCase", {}, false,
+                              time).release();
+    EXPECT_EQ(ban->channelNotice, Message::ChannelNotice::ModerationBan);
+    EXPECT_TRUE(ban->messageText.contains(
+        QStringLiteral("NickCase забанен(а) навсегда.")));
+    std::vector<MessagePtr> messages{timeout};
+    addOrReplaceChannelTimeout(messages, ban, time,
+        [&](auto index, const auto &, const auto &replacement) {
+            messages.at(index) = replacement;
+        },
+        [&](const auto &added) {
+            messages.push_back(added);
+        }, false);
+    ASSERT_EQ(messages.size(), 1);
+    EXPECT_EQ(messages.front()->channelNotice, Message::ChannelNotice::ModerationBan);
+    EXPECT_EQ(messages.front()->count, 2U);
+    EXPECT_TRUE(messages.front()->messageText.contains(QStringLiteral("(×2)")));
+    EXPECT_FALSE(indicatorBounds(this->paint(messages.front()).image).isNull());
+
+    auto original = indicatorMessage({});
+    original->loginName = "nickcase";
+    original->displayName = "NickCase";
+    original->messageText = "Do not translate this";
+    auto deletion = MessageBuilder::makeDeletionMessageFromIRC(original);
+    EXPECT_TRUE(deletion->flags.has(MessageFlag::Deletion));
+    EXPECT_EQ(deletion->messageText, QStringLiteral("Сообщение от nickcase удалено: Do not translate this"));
+    auto clearChat = MessageBuilder::makeClearChatMessage(time, "ModCase", "channel", 2);
+    EXPECT_TRUE(clearChat->messageText.contains(QStringLiteral("ModCase очистил(а) чат.")));
+    EXPECT_TRUE(clearChat->messageText.contains(QStringLiteral("(×2)")));
 }
 
 }  // namespace

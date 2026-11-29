@@ -38,6 +38,7 @@
 #include <QQueue>
 #include <QSaveFile>
 #include <QScrollArea>
+#include <QScreen>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -474,7 +475,7 @@ void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
     }
     s->lastAction.start();
     const bool words = rule->kind == Kind::Words;
-    const auto target = words ? name : login(text);
+    const auto target = words ? name : rewardTargetLogin(text);
     if (!reserve(*s,key,channel.getName(),*rule,target,"Pending action")) return;
     if (target.isEmpty())
     { finish(s,key,"Invalid target login"); return; }
@@ -564,7 +565,7 @@ void openAutoModeration(QWidget *parent,
     tabs->setUsesScrollButtons(true);
     // The outer scroll area supplies overflow space; never let the
     // largest inactive tab dictate the minimum size of the whole window.
-    tabs->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Ignored);
+    tabs->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
     tabs->setMinimumHeight(235);
     layout->addWidget(tabs,1);
     auto setupPage = [&](const QString &title) {
@@ -589,7 +590,7 @@ void openAutoModeration(QWidget *parent,
     wordButtons->addWidget(addWord);wordButtons->addWidget(removeWord);wordButtons->addStretch();
     wordPage->addLayout(wordButtons);
     auto *rewardPage = setupPage(bundle.label("rewards","Rewards"));
-    auto *rewardHint = new QLabel(uiText("Choose a reward that requires a nickname as input. Enter only one exact Twitch login. Untimeout requires a confirmed active timeout; known permanent bans are excluded."),&dialog);
+    auto *rewardHint = new QLabel(uiText("Enter the target nickname first. Additional text is allowed; only the first nickname is used. Untimeout requires a confirmed active timeout; known permanent bans are excluded."),&dialog);
     rewardHint->setWordWrap(true);
     rewardPage->addWidget(rewardHint);
     auto *rewards = new AutoModerationTable(6,&dialog);
@@ -611,11 +612,21 @@ void openAutoModeration(QWidget *parent,
         tabs->tabBar()->moveTab(tabs->indexOf(pageById.value(bundle.moderationOrder[index])),index);
     QWidget *commands = commandPage ? commandPage(tabs) : nullptr;
     if (commands) tabs->addTab(commands,uiText("Commands"));
+    // Keep command actions outside the scrollable body. At the minimum window
+    // size the editor may scroll, but adding/removing/saving is always visible.
+    auto *commandFooter = commands ? commands->findChild<QWidget *>("RepeatCommandFooter") : nullptr;
+    if (commandFooter)
+    {
+        rootLayout->addWidget(commandFooter);
+        commandFooter->hide();
+    }
     tabs->setCurrentIndex(0);
     auto *history = new AutoModerationTable(4,&dialog);
     history->setObjectName("AutoModerationHistory");
     history->setHorizontalHeaderLabels({uiText("Time"),uiText("Action"),uiText("User"),uiText("Status")});
     history->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    history->setWordWrap(true);
+    history->setTextElideMode(Qt::ElideNone);
     historyPage->addWidget(history,1);
     auto *status = new QLabel(&dialog);
     status->setObjectName("AutoModerationStatus");
@@ -752,23 +763,28 @@ void openAutoModeration(QWidget *parent,
                 rewards->cellWidget(row,5)->property("moduleParams").value<QJsonObject>()});
         }
     };
+    QList<QStringList> displayedHistory;
     auto showHistory = [&] {
-        history->setRowCount(0);
-        for(auto it=s->journal.crbegin();it!=s->journal.crend() && history->rowCount()<200;++it)
+        QList<QStringList> rows;
+        for(auto it=s->journal.crbegin();it!=s->journal.crend() && rows.size()<200;++it)
         {
             if(it->value("channel").toString()!=selected) continue;
-            const int row=history->rowCount();history->insertRow(row);
             const auto at=QDateTime::fromMSecsSinceEpoch(it->value("at").toInteger()).toString("dd.MM HH:mm:ss");
-            history->setItem(row,0,new QTableWidgetItem(at));
-            history->setItem(row,1,new QTableWidgetItem(kindText(Kind(it->value("kind").toInt()))));
-            history->setItem(row,2,new QTableWidgetItem(it->value("target").toString()));
             auto result=uiText(it->value("status").toString());
             if(const auto seconds=it->value("duration").toInt();seconds>0)
                 result+=QStringLiteral(" · ")+QString::number(seconds)+uiText(" sec");
             if(!it->value("reply").toString().isEmpty())
                 result+=QStringLiteral(" · ")+it->value("reply").toString();
-            history->setItem(row,3,new QTableWidgetItem(result));
+            rows.append({at, kindText(Kind(it->value("kind").toInt())),
+                         it->value("target").toString(), result});
         }
+        if (rows == displayedHistory) return;
+        displayedHistory = rows;
+        history->setRowCount(rows.size());
+        for (int row=0; row<rows.size(); ++row)
+            for (int column=0; column<4; ++column)
+                history->setItem(row,column,new QTableWidgetItem(rows[row][column]));
+        history->fitHistoryContents();
     };
     auto requestRewards = [&](bool force) {
 #if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
@@ -880,6 +896,7 @@ void openAutoModeration(QWidget *parent,
                              static_cast<QWidget *>(status)})
             widget->setVisible(!commandTab);
         top->itemAt(0)->widget()->setVisible(!commandTab);
+        if (commandFooter) commandFooter->setVisible(commandTab);
         if(tabs->widget(index)==rewardPage->parentWidget()) requestRewards(false);
     });
     QObject::connect(saveButton,&QPushButton::clicked,&dialog,[&] {
@@ -968,8 +985,19 @@ QPushButton#SaveRules, QPushButton#RepeatCommandSave { background:%6;color:%1; }
             t->messages.textColors.system.name(),t->tabs.selected.line.regular.name()));
         for(auto *child:dialog.findChildren<QWidget *>())child->setFont(font);
         for(auto *table:{words,rewards,history})table->verticalHeader()->setDefaultSectionSize(table->fontMetrics().height()+18);
+        history->fitHistoryContents();
     });
-    dialog.resize(720,500);
+    // Open large enough for the widest localized table and for the entire
+    // editor at the active font scale. Only deliberate resizing / a small
+    // monitor should require scrolling through the form.
+    const int tableWidth = std::max({words->preferredReadableWidth(),
+        rewards->preferredReadableWidth(), history->preferredReadableWidth()});
+    const int naturalWidth = std::max(860, tableWidth + 72);
+    const int naturalHeight = std::max(650, dialog.fontMetrics().height() * 29 + 92);
+    auto *screen = parent ? parent->screen() : dialog.screen();
+    const auto area = screen ? screen->availableGeometry().size() : QSize(naturalWidth + 40, naturalHeight + 48);
+    dialog.resize(std::min(naturalWidth,std::max(540,area.width()-32)),
+                  std::min(naturalHeight,std::max(390,area.height()-48)));
     automationdialog::run(dialog);
     tick.stop();
     for(auto *child:dialog.findChildren<QWidget *>())QObject::disconnect(child,nullptr,&dialog,nullptr);

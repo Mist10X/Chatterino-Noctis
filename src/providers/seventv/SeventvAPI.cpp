@@ -75,11 +75,13 @@ namespace chatterino {
 void SeventvAPI::getUserByTwitchID(
     const QString &twitchID,
     SuccessCallback<const QJsonObject &, const QByteArray &> &&onSuccess,
-    ErrorCallback &&onError)
+    ErrorCallback &&onError, bool backgroundChatter)
 {
     auto sharedOnError = makeSharedErrorCallback(std::move(onError));
-    tuneSeventvRequest(
-        NetworkRequest(API_URL_USER.arg(twitchID), NetworkRequestType::Get))
+    auto request = tuneSeventvRequest(
+        NetworkRequest(API_URL_USER.arg(twitchID), NetworkRequestType::Get));
+    Q_UNUSED(backgroundChatter);
+    std::move(request)
         .timeout(CHANNEL_USER_TIMEOUT_MS)
         .onSuccess(makeJsonSuccessCallback(std::move(onSuccess), sharedOnError))
         .onError(makeNetworkErrorCallback(std::move(sharedOnError)))

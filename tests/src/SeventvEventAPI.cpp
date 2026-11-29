@@ -5,6 +5,7 @@
 #include "providers/seventv/SeventvEventAPI.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
 #include "providers/seventv/SeventvPaintLookupQueue.hpp"
+#include "providers/seventv/SeventvPersonalEmotes.hpp"
 
 #include "mocks/BaseApplication.hpp"
 #include "messages/Emote.hpp"
@@ -75,6 +76,64 @@ TEST(SeventvEventAPI, SnapshotDetectsOnlyActualMapChanges)
     EXPECT_TRUE(none.removed.empty());
 }
 
+TEST(SeventvPersonalSnapshot, ReloadsExistingSetAndRemovesOldEmotes)
+{
+    mock::BaseApplication app;
+    app.settings.enableSevenTVPersonalEmotes=true;
+    SeventvPersonalEmotes personal;
+    const auto make=[](QString name){
+        auto emote=std::make_shared<Emote>();
+        emote->name=EmoteName{name}; emote->id=EmoteId{name};
+        EmoteMap map;map.emplace(emote->name,emote);return map;
+    };
+    const auto snapshot=[&](const QString &id,EmoteMap emotes){
+        const auto userRevision=personal.beginTwitchSnapshot("42");
+        const auto setRevision=id.isEmpty()?0:personal.beginSetSnapshot(id);
+        return personal.applyTwitchSnapshot("42",userRevision,id,setRevision,std::move(emotes));
+    };
+    ASSERT_TRUE(snapshot("set",make("old")).applied);
+    EXPECT_TRUE(personal.getEmoteForTwitchUser("42",EmoteName{"old"}));
+    auto changed=snapshot("set",make("200"));
+    ASSERT_TRUE(changed.applied && changed.changed);
+    EXPECT_TRUE(personal.getEmoteForTwitchUser("42",EmoteName{"200"}));
+    EXPECT_FALSE(personal.getEmoteForTwitchUser("42",EmoteName{"old"}));
+    EXPECT_EQ(personal.getEmoteSetsForTwitchUser("42").size(),1);
+    auto same=snapshot("set",*changed.emotes);
+    EXPECT_TRUE(same.applied);EXPECT_FALSE(same.changed);
+    EXPECT_TRUE(snapshot("replacement",make("new")).changed);
+    EXPECT_FALSE(personal.getEmoteForTwitchUser("42",EmoteName{"200"}));
+    EXPECT_TRUE(personal.getEmoteForTwitchUser("42",EmoteName{"new"}));
+    EXPECT_TRUE(snapshot("replacement",{}).changed);
+    EXPECT_FALSE(personal.getEmoteForTwitchUser("42",EmoteName{"new"}));
+    EXPECT_TRUE(snapshot({},{}).changed);
+    EXPECT_TRUE(personal.getEmoteSetsForTwitchUser("42").isEmpty());
+}
+
+TEST(SeventvPersonalSnapshot, StaleSetAndEntitlementResponsesCannotOverwriteLiveEvents)
+{
+    mock::BaseApplication app;
+    app.settings.enableSevenTVPersonalEmotes=true;
+    SeventvPersonalEmotes personal;
+    auto rev=personal.beginTwitchSnapshot("42");
+    auto setRev=personal.beginSetSnapshot("set");
+    auto emote=std::make_shared<Emote>();emote->name=EmoteName{"200"};emote->id=EmoteId{"emote-id"};
+    EmoteMap map;map.emplace(emote->name,emote);
+    ASSERT_TRUE(personal.applyTwitchSnapshot("42",rev,"set",setRev,std::move(map)).applied);
+    rev=personal.beginTwitchSnapshot("42");setRev=personal.beginSetSnapshot("set");
+    const Dispatch dispatch(QJsonObject{{"type","emote_set.update"},{"body",QJsonObject{{"id","set"}}}});
+    const EmoteRemoveDispatch removed(dispatch,QJsonObject{{"id","emote-id"},{"name","200"}});
+    personal.updateEmoteSet("set",removed);
+    EmoteMap outdated;outdated.emplace(emote->name,emote);
+    EXPECT_FALSE(personal.applyTwitchSnapshot("42",rev,"set",setRev,std::move(outdated)).applied);
+    EXPECT_FALSE(personal.getEmoteForTwitchUser("42",EmoteName{"200"}));
+    rev=personal.beginTwitchSnapshot("42");setRev=personal.beginSetSnapshot("set");
+    const std::array<User,1> users{seventv::eventapi::TwitchUser(QJsonObject{{"id","42"},{"username","fixture"}})};
+    personal.unassignUsersFromEmoteSet("set",users);
+    EmoteMap stale;stale.emplace(emote->name,emote);
+    EXPECT_FALSE(personal.applyTwitchSnapshot("42",rev,"set",setRev,std::move(stale)).applied);
+    EXPECT_TRUE(personal.getEmoteSetsForTwitchUser("42").isEmpty());
+}
+
 TEST(SeventvPaintLookup, LivePromotesHistoryAndOwnComesFirst)
 {
     using namespace chatterino::seventv;
@@ -142,7 +201,7 @@ TEST(SeventvPaintLookup, FreshnessDependsOnActivityAndPaint)
     using namespace chatterino::seventv;
     EXPECT_EQ(PaintLookupQueue::refreshAfter(PaintLookupPriority::Own, true), 20);
     EXPECT_EQ(PaintLookupQueue::refreshAfter(PaintLookupPriority::Live, true), 30);
-    EXPECT_EQ(PaintLookupQueue::refreshAfter(PaintLookupPriority::Live, false), 120);
+    EXPECT_EQ(PaintLookupQueue::refreshAfter(PaintLookupPriority::Live, false), 60);
     EXPECT_EQ(PaintLookupQueue::refreshAfter(PaintLookupPriority::History, true), 300);
     EXPECT_EQ(PaintLookupQueue::refreshAfter(PaintLookupPriority::History, false), 300);
 }

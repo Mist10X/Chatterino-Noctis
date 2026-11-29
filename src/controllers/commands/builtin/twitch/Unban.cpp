@@ -7,6 +7,7 @@
 #include "Application.hpp"
 #include "common/Channel.hpp"
 #include "common/QLogging.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/kick/ModerationActions.hpp"
 #include "controllers/commands/CommandContext.hpp"
@@ -30,49 +31,47 @@ void unbanUserByID(const ChannelPtr &channel, const QString &channelID,
         [channel, displayName](auto error, auto message) {
             using Error = HelixUnbanUserError;
 
-            QString errorMessage = QString("Failed to unban user - ");
+            QString errorMessage = uiText("Failed to unban user - ");
 
             switch (error)
             {
                 case Error::ConflictingOperation: {
-                    errorMessage += "There was a conflicting ban operation on "
-                                    "this user. Please try again.";
+                    errorMessage += uiText("There was a conflicting ban operation on "
+                                           "this user. Please try again.");
                 }
                 break;
 
                 case Error::Forwarded: {
-                    errorMessage += message;
+                    errorMessage += uiText(message);
                 }
                 break;
 
                 case Error::Ratelimited: {
-                    errorMessage += "You are being ratelimited by Twitch. Try "
-                                    "again in a few seconds.";
+                    errorMessage += uiText("You are being ratelimited by Twitch. Try "
+                                           "again in a few seconds.");
                 }
                 break;
 
                 case Error::TargetNotBanned: {
                     errorMessage =
-                        QString("%1 is not banned from this channel.")
+                        uiText("%1 is not banned from this channel.")
                             .arg(displayName);
                 }
                 break;
 
                 case Error::UserMissingScope: {
-                    errorMessage += "Missing required scope. "
-                                    "Re-login with your "
-                                    "account and try again.";
+                    errorMessage += uiText("Missing required scope. "
+                                           "Re-login with your account and try again.");
                 }
                 break;
 
                 case Error::UserNotAuthorized: {
-                    errorMessage += "You don't have permission to "
-                                    "perform that action.";
+                    errorMessage += uiText("You don't have permission to perform that action.");
                 }
                 break;
 
                 case Error::Unknown: {
-                    errorMessage += "An unknown error has occurred.";
+                    errorMessage += uiText("An unknown error has occurred.");
                 }
                 break;
             }
@@ -93,7 +92,7 @@ QString unbanUser(const CommandContext &ctx)
     }
     const auto command = ctx.words.at(0).toLower();
     const auto usage =
-        QStringLiteral(
+        uiText(
             R"(Usage: "%1 <username> - Removes a ban on a user. Options: --channel <channel> to override which channel the unban takes place in (can be specified multiple times).)")
             .arg(command);
     const auto actions = parseChannelAction(ctx, command, usage, false, false);
@@ -118,7 +117,7 @@ QString unbanUser(const CommandContext &ctx)
     if (currentUser->isAnon())
     {
         ctx.channel->addSystemMessage(
-            "You must be logged in to unban someone!");
+            uiText("You must be logged in to unban someone!"));
         return "";
     }
 
@@ -161,14 +160,14 @@ QString unbanUser(const CommandContext &ctx)
                     if (!actionChannel.hydrateFrom(users))
                     {
                         channel->addSystemMessage(
-                            QString("Failed to timeout, bad channel name: %1")
+                            uiText("Failed to unban, bad channel name: %1")
                                 .arg(actionChannel.login));
                         return;
                     }
                     if (!actionTarget.hydrateFrom(users))
                     {
                         channel->addSystemMessage(
-                            QString("Failed to timeout, bad target name: %1")
+                            uiText("Failed to unban, bad target name: %1")
                                 .arg(actionTarget.login));
                         return;
                     }
@@ -179,7 +178,7 @@ QString unbanUser(const CommandContext &ctx)
                 },
                 [channel{ctx.channel}, userLoginsToFetch] {
                     channel->addSystemMessage(
-                        QString("Failed to timeout, bad username(s): %1")
+                        uiText("Failed to unban, bad username(s): %1")
                             .arg(userLoginsToFetch.join(", ")));
                 });
         }

@@ -2194,7 +2194,8 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
                std::optional<MessageFlags> overridingFlags) {
             if (this->shouldIncludeMessage(message))
             {
-                if (this->channel_->lastDate_ != QDate::currentDate())
+                if (this->context_ != Context::UserCard &&
+                    this->channel_->lastDate_ != QDate::currentDate())
                 {
                     // Day change message
                     this->channel_->lastDate_ = QDate::currentDate();
@@ -4290,7 +4291,8 @@ void ChannelView::addMessageContextMenuItems(QMenu *menu,
     // Pin / Unpin action (outside Moderate submenu)
     if (auto *twitchChannel = dynamic_cast<TwitchChannel *>(chan.get()))
     {
-        if (!layout->getMessage()->id.isEmpty() &&
+        if (!layout->getMessage()->flags.has(MessageFlag::Whisper) &&
+            !layout->getMessage()->id.isEmpty() &&
             twitchChannel->hasModRights() &&
             !getSettings()->movePinToModerateMenu)
         {
@@ -4343,7 +4345,8 @@ void ChannelView::addMessageContextMenuItems(QMenu *menu,
         }
     }
 
-    if (!layout->getMessage()->id.isEmpty() && chan->hasModRights())
+    if (!layout->getMessage()->flags.has(MessageFlag::Whisper) &&
+        !layout->getMessage()->id.isEmpty() && chan->hasModRights())
     {
         menu->addSeparator();
         auto *moderateAction = menu->addAction(uiText("Mo&derate"));
@@ -4812,6 +4815,8 @@ void ChannelView::handleLinkClick(QMouseEvent *event, const Link &link,
         break;
 
         case Link::UserAction: {
+            if (layout->getMessage()->flags.has(MessageFlag::Whisper))
+                return;
             QString value = link.value;
 
             ChannelPtr channel = this->effectiveSourceChannel();

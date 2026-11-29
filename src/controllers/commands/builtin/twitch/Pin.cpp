@@ -2,6 +2,7 @@
 
 #include "Application.hpp"
 #include "common/Channel.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/CommandContext.hpp"
 #include "messages/Message.hpp"
@@ -46,7 +47,7 @@ QString usage()
         forms.push_back(QStringLiteral("/pin <message text>"));
     }
 
-    return QStringLiteral("Usage: %1.").arg(forms.join(", "));
+    return uiText("Usage: %1.").arg(forms.join(", "));
 }
 
 QString pinTextDisabledMessage()
@@ -60,8 +61,8 @@ QString pinTextDisabledMessage()
                 : QStringLiteral("/pin <username> [duration]"));
     }
 
-    return QStringLiteral("/pin <message text> is disabled. Use %1.")
-        .arg(alternatives.join(QStringLiteral(" or ")));
+    return uiText("/pin <message text> is disabled. Use %1.")
+        .arg(alternatives.join(uiText(" or ")));
 }
 
 bool isMessageId(const QString &text)
@@ -87,7 +88,7 @@ bool isCurrentUserMessage(const MessagePtr &message, const QString &login,
 
 QString durationHelp()
 {
-    return QStringLiteral("Use seconds, 5m, 30m, 1h, or indefinite. Durations "
+    return uiText("Use seconds, 5m, 30m, 1h, or indefinite. Durations "
                           "over 30m are pinned indefinitely.");
 }
 
@@ -180,7 +181,7 @@ PinUserArgs parsePinUserArgs(const QStringList &words)
             {
                 return {
                     .matched = true,
-                    .error = QStringLiteral("Invalid username: %1").arg(target),
+                    .error = uiText("Invalid username: %1").arg(target),
                 };
             }
 
@@ -271,7 +272,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
                     if (!getSettings()->enablePinCommandMessages)
                     {
                         shared->addSystemMessage(
-                            QStringLiteral("Could not find a user named %1. %2")
+                            uiText("Could not find a user named %1. %2")
                                 .arg(login, pinTextDisabledMessage()));
                         return;
                     }
@@ -282,7 +283,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
                 }
 
                 shared->addSystemMessage(
-                    QStringLiteral("Could not find a user named %1.")
+                    uiText("Could not find a user named %1.")
                         .arg(login));
                 return;
             }
@@ -296,7 +297,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
             if (!auth.hasToken())
             {
                 shared->addSystemMessage(
-                    QStringLiteral("Could not search older messages for %1: %2")
+                    uiText("Could not search older messages for %1: %2")
                         .arg(displayName, authError));
                 return;
             }
@@ -315,7 +316,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
                     if (!message.has_value())
                     {
                         shared->addSystemMessage(
-                            QStringLiteral("Could not find a recent message "
+                            uiText("Could not find a recent message "
                                            "from %1 to pin.")
                                 .arg(displayName));
                         return;
@@ -334,8 +335,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
                             }
 
                             shared->addSystemMessage(
-                                QStringLiteral(
-                                    "Failed to pin latest message from %1: %2")
+                                uiText("Failed to pin latest message from %1: %2")
                                     .arg(displayName,
                                          MoltorinoAuth::normalizeAuthError(
                                              "pinning messages", error)));
@@ -350,8 +350,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
                     }
 
                     shared->addSystemMessage(
-                        QStringLiteral(
-                            "Could not search older messages for %1: %2")
+                        uiText("Could not search older messages for %1: %2")
                             .arg(displayName,
                                  MoltorinoAuth::normalizeAuthError(
                                      "searching older messages", error)));
@@ -365,7 +364,7 @@ void pinLatestMessageFromUser(TwitchChannel *channel, const QString &login,
             }
 
             shared->addSystemMessage(
-                QStringLiteral("Could not look up user %1: %2")
+                uiText("Could not look up user %1: %2")
                     .arg(login, MoltorinoAuth::normalizeAuthError(
                                     "looking up users", error)));
         });
@@ -378,7 +377,7 @@ void sendAndPinMessage(TwitchChannel *channel, const QString &messageText,
     if (currentUser->isAnon())
     {
         channel->addSystemMessage(
-            "You must be logged in to send and pin a message.");
+            uiText("You must be logged in to send and pin a message."));
         return;
     }
 
@@ -389,7 +388,7 @@ void sendAndPinMessage(TwitchChannel *channel, const QString &messageText,
     if (pendingMessages.contains(key))
     {
         channel->addSystemMessage(
-            "Already waiting for that sent message to appear in chat.");
+            uiText("Already waiting for that sent message to appear in chat."));
         return;
     }
     pendingMessages.insert(key);
@@ -448,7 +447,7 @@ void sendAndPinMessage(TwitchChannel *channel, const QString &messageText,
         }
 
         shared->addSystemMessage(
-            "Could not find the sent message to pin. Try again.");
+            uiText("Could not find the sent message to pin. Try again."));
     });
 
     channel->sendMessage(messageText);
@@ -530,7 +529,7 @@ QString pinMessage(const CommandContext &ctx)
 
     if (ctx.twitchChannel == nullptr)
     {
-        ctx.channel->addSystemMessage("/pin only works in Twitch channels.");
+        ctx.channel->addSystemMessage(uiText("/pin only works in Twitch channels."));
         return "";
     }
 
@@ -604,13 +603,13 @@ QString unpinMessage(const CommandContext &ctx)
 
     if (ctx.twitchChannel == nullptr)
     {
-        ctx.channel->addSystemMessage("/unpin only works in Twitch channels.");
+        ctx.channel->addSystemMessage(uiText("/unpin only works in Twitch channels."));
         return "";
     }
 
     if (ctx.words.size() > 1)
     {
-        ctx.channel->addSystemMessage("Usage: /unpin");
+        ctx.channel->addSystemMessage(uiText("Usage: /unpin"));
         return "";
     }
 

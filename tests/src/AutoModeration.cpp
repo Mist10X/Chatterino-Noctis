@@ -1,7 +1,44 @@
 #include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/RaidOriginTracker.hpp"
 #include "Test.hpp"
 
 using namespace chatterino::automoderation;
+
+TEST(RaidOriginTracker, RequiresExplicitMarkerAndUniqueSource)
+{
+    chatterino::RaidOriginTracker tracker;
+    tracker.remember("source", "Source", 10000);
+    EXPECT_FALSE(tracker.resolve({}, {}, 10001));
+    EXPECT_FALSE(tracker.resolve("0", {}, 10001));
+    EXPECT_FALSE(tracker.resolve("1", "false", 10001));
+    ASSERT_TRUE(tracker.resolve("1", {}, 10001));
+    EXPECT_EQ(tracker.resolve("1", {}, 10001)->login, "source");
+    EXPECT_EQ(tracker.resolve({}, "true", 10001)->displayName, "Source");
+    EXPECT_TRUE(tracker.resolve("1", {}, 9999)->login.isEmpty());
+    tracker.remember("other", "Other", 20000);
+    EXPECT_TRUE(tracker.resolve("1", {}, 20001)->login.isEmpty());
+    EXPECT_EQ(tracker.resolve("1", {}, 20000 + chatterino::RaidOriginTracker::WindowMs)->login,
+              "other");
+    EXPECT_TRUE(tracker.resolve("1", {}, 20001 + chatterino::RaidOriginTracker::WindowMs)->login.isEmpty());
+}
+
+TEST(RaidOriginTracker, IdentifiedInitiatorWithoutViewerMarker)
+{
+    chatterino::RaidOriginTracker tracker;
+    tracker.remember("source", "Source", 10000, "12345");
+    tracker.remember("other", "Other", 20000, "67890");
+    // Replayed raid notices cannot consume capacity or erase their UID.
+    for (int i = 0; i < 100; ++i)
+        tracker.remember("source", "Source", 10000);
+    ASSERT_TRUE(tracker.resolve({}, {}, 20001, "12345"));
+    EXPECT_EQ(tracker.resolve({}, {}, 20001, "12345")->login, "source");
+    EXPECT_EQ(tracker.resolve("1", {}, 20001, "67890")->login, "other");
+    EXPECT_FALSE(tracker.resolve({}, {}, 20001, "unrelated"));
+    EXPECT_FALSE(tracker.resolve("0", {}, 20001, "12345"));
+    EXPECT_FALSE(tracker.resolve({}, {}, 9999, "12345"));
+    EXPECT_FALSE(tracker.resolve({}, {}, 10001 + chatterino::RaidOriginTracker::WindowMs, "12345"));
+    EXPECT_TRUE(tracker.resolve("1", {}, 20001, "unrelated")->login.isEmpty());
+}
 
 TEST(AutoModeration, LiteralWordsAndRewardRouting)
 {
@@ -37,6 +74,21 @@ TEST(AutoModeration, ValidatesNicknameRolesAndFiniteTimeout)
     EXPECT_FALSE(freshEvent(1000,32000));
     EXPECT_TRUE(freshEvent(1000,1001));
     EXPECT_FALSE(freshEvent(8000,1000));
+}
+TEST(AutoModeration, RewardTargetUsesOnlyFirstNickname)
+{
+    EXPECT_EQ(rewardTargetLogin("  @ExAmPlE_1 спасибо"), "example_1");
+    EXPECT_EQ(rewardTargetLogin("example, second"), "example");
+    EXPECT_EQ(rewardTargetLogin("@example @second"), "example");
+    EXPECT_EQ(rewardTargetLogin("@example,@second"), "example");
+    EXPECT_EQ(rewardTargetLogin("example,second"), "example");
+    EXPECT_EQ(rewardTargetLogin("example second"), "example");
+    EXPECT_EQ(rewardTargetLogin(QStringLiteral("замуть @example, пожалуйста")), "example");
+    EXPECT_TRUE(rewardTargetLogin("@invalid-name @second").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin("https://example.com").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin("email@example.com").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin("@abcdefghijklmnopqrstuvwxyz @second").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin(QStringLiteral("просто текст")).isEmpty());
 }
 TEST(AutoModeration, ProfileRoundTripAndDuplicateRules)
 {

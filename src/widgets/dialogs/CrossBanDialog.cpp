@@ -1,8 +1,10 @@
 #include "common/UiLanguage.hpp"
 #include "widgets/dialogs/CrossBanDialog.hpp"
 
+#include "Application.hpp"
 #include "common/Channel.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "singletons/Fonts.hpp"
 #include "singletons/Settings.hpp"
 #include "widgets/dialogs/MoltorinoDialogTheme.hpp"
 
@@ -19,6 +21,7 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QTreeWidget>
@@ -86,11 +89,11 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
     this->setWindowTitle(uiText(QStringLiteral("Cross %1 %2"))
                              .arg(this->actionVerb(true), targetLogin_));
     this->setMinimumSize(420, 330);
-    this->resize(460, action_ == CrossChannelAction::Ban ? 380 : 350);
+    this->setSizeGripEnabled(true);
 
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(8, 8, 8, 8);
-    root->setSpacing(6);
+    root->setContentsMargins(14, 12, 14, 12);
+    root->setSpacing(9);
 
     const auto displayName =
         targetDisplayName_.isEmpty() ? targetLogin_ : targetDisplayName_;
@@ -100,6 +103,7 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
                             actingLogin_.toHtmlEscaped()),
                    this);
     root->addWidget(account);
+    account->setWordWrap(true);
 
     auto *tools = new QHBoxLayout;
     tools->setSpacing(6);
@@ -122,8 +126,8 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
     this->channels_->setSelectionMode(QAbstractItemView::NoSelection);
     this->channels_->header()->setStretchLastSection(false);
     this->channels_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    this->channels_->header()->setSectionResizeMode(1, QHeaderView::Fixed);
-    this->channels_->setColumnWidth(1, 105);
+    this->channels_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    this->channels_->header()->setTextElideMode(Qt::ElideNone);
     root->addWidget(this->channels_, 1);
 
     QHash<QString, MoltorinoAuthChannel> unique;
@@ -147,7 +151,7 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
     {
         auto *item = new QTreeWidgetItem(this->channels_);
         item->setText(0, channelLabel(channel));
-        item->setText(1, "Checking...");
+        item->setText(1, uiText("Checking..."));
         item->setData(0, ChannelIdRole, channel.id);
         item->setData(0, ChannelLoginRole, channel.login);
         item->setData(0, CurrentChannelRole, channel.id == currentChannelId);
@@ -161,7 +165,7 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
             0, isCurrent
                    ? uiText(QStringLiteral("%1\nCurrent channel")).arg(channel.login)
                    : item->text(0).compare(channel.login, Qt::CaseInsensitive) == 0
-                       ? item->text(0)
+                       ? QString{}
                        : channel.login);
         if (isCurrent)
         {
@@ -180,7 +184,7 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
         reasonRow->addWidget(new QLabel(uiText("Reason:"), this));
         this->reason_ = new QLineEdit(this);
         this->reason_->setPlaceholderText(
-            uiText("Optional reason shown to the user and other mods"));
+            uiText("Optional reason"));
         this->reason_->setMaxLength(500);
         reasonRow->addWidget(this->reason_, 1);
         root->addLayout(reasonRow);
@@ -193,9 +197,10 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
     footer->addWidget(this->selectionStatus_, 1);
 
     this->progress_ = new QProgressBar(this);
-    this->progress_->setFixedWidth(132);
+    this->progress_->setMinimumWidth(132);
     this->progress_->setTextVisible(true);
-    footer->addWidget(this->progress_);
+    footer->addWidget(this->progress_, 1);
+    root->addLayout(footer);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
     this->cancel_ = buttons->button(QDialogButtonBox::Cancel);
@@ -205,8 +210,9 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
         action_ == CrossChannelAction::Ban ? QDialogButtonBox::DestructiveRole
                                            : QDialogButtonBox::AcceptRole);
     this->actionButton_->setMinimumWidth(122);
-    footer->addWidget(buttons);
-    root->addLayout(footer);
+    this->actionButton_->setObjectName(action_ == CrossChannelAction::Ban
+                                           ? "CrossBanConfirm" : "CrossUnbanConfirm");
+    root->addWidget(buttons);
 
     QObject::connect(this->search_, &QLineEdit::textChanged, this,
                      &CrossBanDialog::filterChannels);
@@ -235,7 +241,51 @@ CrossBanDialog::CrossBanDialog(CrossChannelAction action, QString targetId,
     QObject::connect(this->actionButton_, &QPushButton::clicked, this,
                      &CrossBanDialog::beginAction);
 
-    installMoltorinoDialogTheme(this);
+    installMoltorinoDialogTheme(this, [this] {
+        const auto *t = getTheme();
+        auto font = getApp()->getFonts()->getFont(FontStyle::ChatMedium,
+            std::clamp(getSettings()->getClampedUiScale(), 1.F, 1.3F));
+        font.setWeight(std::max(font.weight(), QFont::Medium));
+        this->setFont(font);
+        for (auto *child : this->findChildren<QWidget *>()) child->setFont(font);
+        this->setStyleSheet(QStringLiteral(R"(
+QDialog { background:%1; color:%2; }
+QLabel { background:transparent; color:%2; }
+QLineEdit, QPushButton, QTreeWidget, QProgressBar { background:%3; color:%2; border:1px solid %4; border-radius:6px; padding:5px 8px; }
+QTreeWidget { padding:2px; alternate-background-color:%1; }
+QTreeWidget::item { padding:4px; }
+QTreeWidget::item:hover { background:%5; }
+QHeaderView::section { background:%3; color:%2; padding:6px; border:0; border-bottom:1px solid %4; }
+QPushButton:hover, QLineEdit:focus { border-color:%6; }
+QPushButton:disabled { color:%7; border-color:%4; }
+QPushButton#CrossBanConfirm:enabled { color:%8; border-color:%8; }
+QPushButton#CrossUnbanConfirm:enabled { color:%9; border-color:%9; }
+QProgressBar { text-align:center; }
+QProgressBar::chunk { background:%5; border-radius:4px; }
+)").arg(t->messages.backgrounds.regular.name(), t->messages.textColors.regular.name(),
+            t->messages.backgrounds.alternate.name(), t->tabs.dividerLine.name(),
+            t->tabs.selected.backgrounds.regular.name(), t->accent.name(),
+            t->messages.textColors.system.name(), t->isLightTheme() ? QStringLiteral("#a93d48") : QStringLiteral("#e69198"),
+            t->isLightTheme() ? QStringLiteral("#267b62") : QStringLiteral("#82c9b0")));
+    });
+    // Size the window from its actual channel rows, visible controls and font
+    // instead of always reserving the same height for the channel list.
+    const auto fm = this->channels_->fontMetrics();
+    int nameWidth = fm.horizontalAdvance(uiText("Channel")) + 36;
+    for (int row = 0; row < this->channels_->topLevelItemCount(); ++row)
+        nameWidth = std::max(nameWidth, fm.horizontalAdvance(this->channels_->topLevelItem(row)->text(0)) + 40);
+    const int statusWidth = std::max({fm.horizontalAdvance(uiText("Not banned")),
+        fm.horizontalAdvance(uiText("Already banned")), fm.horizontalAdvance(uiText("Login required"))}) + 30;
+    const int naturalWidth = std::max({550, nameWidth + statusWidth + 56, this->minimumSizeHint().width()});
+    const int rowHeight = std::max(fm.height()+12, this->channels_->sizeHintForRow(0));
+    const int rowsHeight = rowHeight * std::max(1,this->channels_->topLevelItemCount()) +
+        this->channels_->header()->sizeHint().height() + 12;
+    const int controlsHeight = root->sizeHint().height() - this->channels_->sizeHint().height();
+    const int naturalHeight = std::max(330, rowsHeight + controlsHeight + 10);
+    auto *screen = parent ? parent->screen() : this->screen();
+    const auto area = screen ? screen->availableGeometry().size() : QSize(naturalWidth+32,naturalHeight+48);
+    this->resize(std::min(naturalWidth,std::max(420,area.width()-32)),
+                 std::min(naturalHeight,std::max(330,area.height()-48)));
     this->updateActionState();
     QTimer::singleShot(0, this, &CrossBanDialog::beginStatusCheck);
 }
@@ -413,7 +463,7 @@ void CrossBanDialog::beginStatusCheck()
     this->progress_->setRange(
         0, std::max(1, static_cast<int>(this->statusChannelIds_.size())));
     this->progress_->setValue(0);
-    this->progress_->setFormat("Checking %m channels");
+    this->progress_->setFormat(uiText("Checking %m channels"));
     this->progress_->setToolTip(
         uiText("Checking whether this user is banned in each channel"));
     this->updateActionState();
@@ -513,9 +563,9 @@ void CrossBanDialog::applyStatusResult(const QVector<QString> &channelIds,
 
         if (!known)
         {
-            item->setText(1, this->authenticationError_.isEmpty()
+            item->setText(1, uiText(this->authenticationError_.isEmpty()
                                  ? "Unknown"
-                                 : "Login required");
+                                 : "Login required"));
             const auto detail =
                 error.isEmpty()
                     ? uiText(QStringLiteral("Twitch did not return a ban status"))
@@ -527,8 +577,8 @@ void CrossBanDialog::applyStatusResult(const QVector<QString> &channelIds,
         }
         else
         {
-            item->setText(1, banned ? (eligible ? "Banned" : "Already banned")
-                                    : "Not banned");
+            item->setText(1, uiText(banned ? (eligible ? "Banned" : "Already banned")
+                                    : "Not banned"));
             item->setToolTip(1, {});
         }
     }
@@ -543,10 +593,10 @@ void CrossBanDialog::finishStatusCheck()
     this->statusCheckInFlight_ = false;
     this->progress_->setRange(0, 1);
     this->progress_->setValue(0);
-    this->progress_->setFormat("Ready");
+    this->progress_->setFormat(uiText("Ready"));
     if (!this->authenticationError_.isEmpty())
     {
-        this->progress_->setFormat("Login required");
+        this->progress_->setFormat(uiText("Login required"));
         this->progress_->setToolTip(this->authenticationError_);
     }
     else if (this->statusCheckFailures_ > 0)
@@ -596,9 +646,9 @@ bool CrossBanDialog::checkAuthentication()
         });
     if (!available)
     {
-        this->authenticationError_ =
+        this->authenticationError_ = uiText(
             "The account used for this action has changed. Reopen the dialog "
-            "to choose an available account.";
+            "to choose an available account.");
     }
     return available && this->authenticationError_.isEmpty();
 }
@@ -679,9 +729,9 @@ void CrossBanDialog::beginAction()
     this->channels_->setEnabled(false);
     this->progress_->setRange(0, this->actionTotal_);
     this->progress_->setValue(0);
-    this->progress_->setFormat(this->action_ == CrossChannelAction::Ban
+    this->progress_->setFormat(uiText(this->action_ == CrossChannelAction::Ban
                                    ? "Banning %m channels"
-                                   : "Unbanning %m channels");
+                                   : "Unbanning %m channels"));
     this->progress_->setToolTip(uiText("Select Stop to finish the current request and "
                                 "leave the rest selected"));
     this->updateActionState();
@@ -703,8 +753,8 @@ void CrossBanDialog::processNextChannel()
 
     auto *item = this->pendingItems_.takeFirst();
     const auto channelId = item->data(0, ChannelIdRole).toString();
-    item->setText(1, this->action_ == CrossChannelAction::Ban ? "Banning..."
-                                                              : "Unbanning...");
+    item->setText(1, uiText(this->action_ == CrossChannelAction::Ban ? "Banning..."
+                                                              : "Unbanning..."));
 
     const QPointer<CrossBanDialog> self(this);
     const auto success = [self, item] {
@@ -713,9 +763,9 @@ void CrossBanDialog::processNextChannel()
             return;
         }
         self->completed_++;
-        item->setText(1, self->action_ == CrossChannelAction::Ban
+        item->setText(1, uiText(self->action_ == CrossChannelAction::Ban
                              ? "Banned"
-                             : "Not banned");
+                             : "Not banned"));
         item->setToolTip(1, {});
         item->setData(0, OperationFailedRole, false);
         item->setCheckState(0, Qt::Unchecked);
@@ -731,7 +781,7 @@ void CrossBanDialog::processNextChannel()
             uiText(QStringLiteral("running a cross %1")).arg(self->actionVerb()),
             error);
         self->failed_++;
-        item->setText(1, "Failed");
+        item->setText(1, uiText("Failed"));
         item->setToolTip(1, normalized);
         item->setData(0, OperationFailedRole, true);
         if (normalized != error)
@@ -785,7 +835,7 @@ void CrossBanDialog::finishAction(bool stopped)
     {
         for (auto *item : this->pendingItems_)
         {
-            item->setText(1, "Not tried");
+            item->setText(1, uiText("Not tried"));
             item->setToolTip(1, {});
             item->setData(0, OperationFailedRole, false);
         }
@@ -798,7 +848,7 @@ void CrossBanDialog::finishAction(bool stopped)
     this->progress_->setValue(this->completed_ + this->failed_);
     if (!this->authenticationError_.isEmpty())
     {
-        this->progress_->setFormat("Login required");
+        this->progress_->setFormat(uiText("Login required"));
     }
     else if (stopped)
     {
@@ -874,7 +924,7 @@ void CrossBanDialog::requestStop()
         return;
     }
     this->stopRequested_ = true;
-    this->progress_->setFormat("Stopping...");
+    this->progress_->setFormat(uiText("Stopping..."));
     this->progress_->setToolTip(uiText("The current request will finish. Remaining "
                                 "channels will stay selected."));
     this->updateActionState();

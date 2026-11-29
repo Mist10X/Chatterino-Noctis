@@ -5,6 +5,7 @@
 #include "controllers/commands/builtin/twitch/ChatSettings.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/CommandContext.hpp"
 #include "providers/twitch/api/Helix.hpp"
@@ -22,27 +23,27 @@ QString formatError(const HelixUpdateChatSettingsError error,
 {
     static const QRegularExpression invalidRange("(\\d+) through (\\d+)");
 
-    QString errorMessage = QString("Failed to update - ");
+    QString errorMessage = uiText("Failed to update - ");
     using Error = HelixUpdateChatSettingsError;
     switch (error)
     {
         case Error::UserMissingScope: {
-            errorMessage += "Missing required scope. "
+            errorMessage += uiText("Missing required scope. "
                             "Re-login with your "
-                            "account and try again.";
+                            "account and try again.");
         }
         break;
 
         case Error::UserNotAuthorized:
         case Error::Forbidden: {
-            errorMessage += "You don't have permission to "
-                            "perform that action.";
+            errorMessage += uiText("You don't have permission to "
+                            "perform that action.");
         }
         break;
 
         case Error::Ratelimited: {
-            errorMessage += "You are being ratelimited by Twitch. Try "
-                            "again in a few seconds.";
+            errorMessage += uiText("You are being ratelimited by Twitch. Try "
+                            "again in a few seconds.");
         }
         break;
 
@@ -53,29 +54,29 @@ QString formatError(const HelixUpdateChatSettingsError error,
                 auto from = matched.captured(1).toInt();
                 auto to = matched.captured(2).toInt();
                 errorMessage +=
-                    QString("The duration is out of the valid range: "
+                    uiText("The duration is out of the valid range: "
                             "%1 through %2.")
                         .arg(from == 0
-                                 ? "0s"
-                                 : formatTime(from * durationUnitMultiplier),
-                             to == 0 ? "0s"
-                                     : formatTime(to * durationUnitMultiplier));
+                                 ? uiText("0s")
+                                 : formatUiTime(from * durationUnitMultiplier),
+                             to == 0 ? uiText("0s")
+                                     : formatUiTime(to * durationUnitMultiplier));
             }
             else
             {
-                errorMessage += message;
+                errorMessage += uiText(message);
             }
         }
         break;
 
         case Error::Forwarded: {
-            errorMessage = message;
+            errorMessage = uiText(message);
         }
         break;
 
         case Error::Unknown:
         default: {
-            errorMessage += "An unknown error has occurred.";
+            errorMessage += uiText("An unknown error has occurred.");
         }
         break;
     }
@@ -104,21 +105,21 @@ QString emoteOnly(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /emoteonly command only works in Twitch channels.");
+            uiText("The /emoteonly command only works in Twitch channels."));
         return "";
     }
 
     if (ctx.twitchChannel->accessRoomModes()->emoteOnly)
     {
         ctx.channel->addSystemMessage(
-            "This room is already in emote-only mode.");
+            uiText("This room is already in emote-only mode."));
         return "";
     }
 
@@ -134,19 +135,19 @@ QString emoteOnlyOff(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /emoteonlyoff command only works in Twitch channels.");
+            uiText("The /emoteonlyoff command only works in Twitch channels."));
         return "";
     }
 
     if (!ctx.twitchChannel->accessRoomModes()->emoteOnly)
     {
-        ctx.channel->addSystemMessage("This room is not in emote-only mode.");
+        ctx.channel->addSystemMessage(uiText("This room is not in emote-only mode."));
         return "";
     }
 
@@ -162,21 +163,21 @@ QString subscribers(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /subscribers command only works in Twitch channels.");
+            uiText("The /subscribers command only works in Twitch channels."));
         return "";
     }
 
     if (ctx.twitchChannel->accessRoomModes()->submode)
     {
         ctx.channel->addSystemMessage(
-            "This room is already in subscribers-only mode.");
+            uiText("This room is already in subscribers-only mode."));
         return "";
     }
 
@@ -192,21 +193,21 @@ QString subscribersOff(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /subscribersoff command only works in Twitch channels.");
+            uiText("The /subscribersoff command only works in Twitch channels."));
         return "";
     }
 
     if (!ctx.twitchChannel->accessRoomModes()->submode)
     {
         ctx.channel->addSystemMessage(
-            "This room is not in subscribers-only mode.");
+            uiText("This room is not in subscribers-only mode."));
         return "";
     }
 
@@ -222,14 +223,14 @@ QString slow(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /slow command only works in Twitch channels.");
+            uiText("The /slow command only works in Twitch channels."));
         return "";
     }
 
@@ -241,10 +242,10 @@ QString slow(const CommandContext &ctx)
         if (!ok || duration <= 0)
         {
             ctx.channel->addSystemMessage(
-                "Usage: \"/slow [duration]\" - Enables slow mode (limit how "
+                uiText("Usage: \"/slow [duration]\" - Enables slow mode (limit how "
                 "often users may send messages). Duration (optional, "
                 "default=30) must be a positive number of seconds. Use "
-                "\"slowoff\" to disable.");
+                "\"slowoff\" to disable."));
             return "";
         }
     }
@@ -252,7 +253,7 @@ QString slow(const CommandContext &ctx)
     if (ctx.twitchChannel->accessRoomModes()->slowMode == duration)
     {
         ctx.channel->addSystemMessage(
-            QString("This room is already in %1-second slow mode.")
+            uiText("This room is already in %1-second slow mode.")
                 .arg(duration));
         return "";
     }
@@ -269,20 +270,20 @@ QString slowOff(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /slowoff command only works in Twitch channels.");
+            uiText("The /slowoff command only works in Twitch channels."));
         return "";
     }
 
     if (ctx.twitchChannel->accessRoomModes()->slowMode <= 0)
     {
-        ctx.channel->addSystemMessage("This room is not in slow mode.");
+        ctx.channel->addSystemMessage(uiText("This room is not in slow mode."));
         return "";
     }
 
@@ -298,14 +299,14 @@ QString followers(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /followers command only works in Twitch channels.");
+            uiText("The /followers command only works in Twitch channels."));
         return "";
     }
 
@@ -318,10 +319,10 @@ QString followers(const CommandContext &ctx)
         if (parsed < 0)
         {
             ctx.channel->addSystemMessage(
-                "Usage: \"/followers [duration]\" - Enables followers-only "
+                uiText("Usage: \"/followers [duration]\" - Enables followers-only "
                 "mode (only users who have followed for 'duration' may chat). "
                 "Examples: \"30m\", \"1 week\", \"5 days 12 hours\". Must be "
-                "less than 3 months.");
+                "less than 3 months."));
             return "";
         }
     }
@@ -329,8 +330,8 @@ QString followers(const CommandContext &ctx)
     if (ctx.twitchChannel->accessRoomModes()->followerOnly == duration)
     {
         ctx.channel->addSystemMessage(
-            QString("This room is already in %1 followers-only mode.")
-                .arg(formatTime(duration * 60)));
+            uiText("This room is already in %1 followers-only mode.")
+                .arg(formatUiTime(duration * 60)));
         return "";
     }
 
@@ -346,21 +347,21 @@ QString followersOff(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /followersoff command only works in Twitch channels.");
+            uiText("The /followersoff command only works in Twitch channels."));
         return "";
     }
 
     if (ctx.twitchChannel->accessRoomModes()->followerOnly < 0)
     {
         ctx.channel->addSystemMessage(
-            "This room is not in followers-only mode. ");
+            uiText("This room is not in followers-only mode. "));
         return "";
     }
 
@@ -376,21 +377,21 @@ QString uniqueChat(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /uniquechat command only works in Twitch channels.");
+            uiText("The /uniquechat command only works in Twitch channels."));
         return "";
     }
 
     if (ctx.twitchChannel->accessRoomModes()->r9k)
     {
         ctx.channel->addSystemMessage(
-            "This room is already in unique-chat mode.");
+            uiText("This room is already in unique-chat mode."));
         return "";
     }
 
@@ -406,20 +407,20 @@ QString uniqueChatOff(const CommandContext &ctx)
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage(P_NOT_LOGGED_IN);
+        ctx.channel->addSystemMessage(uiText(P_NOT_LOGGED_IN));
         return "";
     }
 
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /uniquechatoff command only works in Twitch channels.");
+            uiText("The /uniquechatoff command only works in Twitch channels."));
         return "";
     }
 
     if (!ctx.twitchChannel->accessRoomModes()->r9k)
     {
-        ctx.channel->addSystemMessage("This room is not in unique-chat mode.");
+        ctx.channel->addSystemMessage(uiText("This room is not in unique-chat mode."));
         return "";
     }
 

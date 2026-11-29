@@ -140,6 +140,15 @@ bool isImageLink(const QString &url, const QStringList &sites)
     {
         return false;  // the site's main page
     }
+    // image-club shares screenshots as /i/<hex id>, not a direct .png URL.
+    // Recognize the exact public host and post shape for existing profiles too.
+    if (host == QStringLiteral("image-club.abrdns.com") &&
+        parts.size() == 2 && parts.front() == QStringLiteral("i"))
+    {
+        static const QRegularExpression imageClubId(
+            QStringLiteral("^[0-9a-fA-F]{10,64}$"));
+        return imageClubId.match(parts.back()).hasMatch();
+    }
     for (const auto &site : sites)
     {
         if (host == site || host.endsWith(u'.' + site))

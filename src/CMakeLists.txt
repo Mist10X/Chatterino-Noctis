@@ -13,6 +13,7 @@ set(CHATTERINO_MIN_QT_VERSION 0x060403)
 # registers the native messageing host
 option(CHATTERINO_DEBUG_NATIVE_MESSAGES "Debug native messages" OFF)
 option(CHATTERINO_STATIC_QT_BUILD "Static link Qt" OFF)
+option(NOCTIS_PUBLIC_RELAY "Build public Noctis relay access (Windows)" OFF)
 
 set(SOURCE_FILES
         Application.cpp
@@ -1614,6 +1615,13 @@ if (WIN32)
     target_link_libraries(${LIBRARY_PROJECT}
         PUBLIC
         WinToast)
+    if (NOCTIS_PUBLIC_RELAY)
+        target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp)
+        target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
+        set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
+            widgets/settingspages/MoltorinoPage.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS NOCTIS_PUBLIC_RELAY=1)
+    endif()
 endif ()
 
 target_link_libraries(${LIBRARY_PROJECT}

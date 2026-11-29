@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/Command.hpp"
 #include "controllers/commands/CommandContext.hpp"
@@ -15,6 +16,7 @@
 #include "mocks/TwitchIrcServer.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
+#include "messages/Message.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
@@ -27,6 +29,7 @@
 #include <QApplication>
 #include <QLabel>
 #include <QLineEdit>
+#include <QScopeGuard>
 #include <QStringBuilder>
 
 #include <algorithm>
@@ -1093,6 +1096,30 @@ TEST(Commands, E2E)
     getApp()->getCommands()->execCommand(
         "/unban --channel id:11148817 --channel testaccount_420 forsen",
         channel, false);
+
+    // Test the normal command/Helix failure route in Russian, preserving the
+    // lookup result's display-name casing.
+    const auto language = activeUiLanguage();
+    const auto restoreLanguage = qScopeGuard([language] {
+        initializeUiLanguage(language);
+    });
+    initializeUiLanguage("ru");
+    EXPECT_CALL(mockHelix, fetchUsers(QStringList{"11148817"},
+                                      QStringList{"forsen"}, _, _))
+        .WillOnce([=](auto, auto, auto success, auto) {
+            success(std::vector<HelixUser>{HelixUser(pajlada), HelixUser(forsen)});
+        });
+    EXPECT_CALL(mockHelix, banUser(pajlada["id"].toString(),
+                                   testaccount420["id"].toString(),
+                                   forsen["id"].toString(),
+                                   std::optional<int>{}, QString(""), _, _))
+        .WillOnce([](auto, auto, auto, auto, auto, auto, auto failure) {
+            failure(HelixBanUserError::CannotBanUser, QString("Protected user"));
+        });
+    getApp()->getCommands()->execCommand("/ban forsen", channel, false);
+    ASSERT_TRUE(channel->getLastMessage());
+    EXPECT_EQ(channel->getLastMessage()->messageText,
+              QStringLiteral("Не удалось забанить · Нельзя забанить Forsen."));
 }
 
 TEST(Commands, ChannelBadgeCatalogSurvivesRestart)

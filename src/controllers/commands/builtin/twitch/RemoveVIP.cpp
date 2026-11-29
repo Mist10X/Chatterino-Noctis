@@ -1,6 +1,7 @@
 #include "controllers/commands/builtin/twitch/RemoveVIP.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "common/Channel.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/twitch/ModVipActions.hpp"
@@ -23,14 +24,14 @@ QString removeVIP(const CommandContext &ctx)
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /unvip command only works in Twitch channels.");
+            uiText("The /unvip command only works in Twitch channels."));
         return "";
     }
     if (ctx.words.size() < 2)
     {
         ctx.channel->addSystemMessage(
-            "Usage: \"/unvip <username>\" - Revoke VIP status from a user. "
-            "Use \"/vips\" to list the VIPs of this channel.");
+            uiText("Usage: \"/unvip <username>\" - Revoke VIP status from a user. "
+            "Use \"/vips\" to list the VIPs of this channel."));
         return "";
     }
 
@@ -38,7 +39,7 @@ QString removeVIP(const CommandContext &ctx)
     if (currentUser->isAnon())
     {
         ctx.channel->addSystemMessage(
-            "You must be logged in to UnVIP someone!");
+            uiText("You must be logged in to UnVIP someone!"));
         return "";
     }
 
@@ -57,40 +58,40 @@ QString removeVIP(const CommandContext &ctx)
             getHelix()->removeChannelVIP(
                 twitchChannel->roomId(), targetUser.id, [] {},
                 [channel](auto error, auto message) {
-                    QString errorMessage = QString("Failed to remove VIP - ");
+                    QString errorMessage = uiText("Failed to remove VIP - ");
 
                     using Error = HelixRemoveChannelVIPError;
 
                     switch (error)
                     {
                         case Error::UserMissingScope: {
-                            errorMessage += "Missing required scope. "
+                            errorMessage += uiText("Missing required scope. "
                                             "Re-login with your "
-                                            "account and try again.";
+                                            "account and try again.");
                         }
                         break;
 
                         case Error::UserNotAuthorized: {
-                            errorMessage += "You don't have permission to "
-                                            "perform that action.";
+                            errorMessage += uiText("You don't have permission to "
+                                            "perform that action.");
                         }
                         break;
 
                         case Error::Ratelimited: {
                             errorMessage +=
-                                "You are being ratelimited by Twitch. Try "
-                                "again in a few seconds.";
+                                uiText("You are being ratelimited by Twitch. Try "
+                                "again in a few seconds.");
                         }
                         break;
 
                         case Error::Forwarded: {
-                            errorMessage = message;
+                            errorMessage = uiText(message);
                         }
                         break;
 
                         case Error::Unknown:
                         default: {
-                            errorMessage += "An unknown error has occurred.";
+                            errorMessage += uiText("An unknown error has occurred.");
                         }
                         break;
                     }
@@ -99,7 +100,7 @@ QString removeVIP(const CommandContext &ctx)
         },
         [channel{ctx.channel}, target] {
             channel->addSystemMessage(
-                QString("Could not look up user: %1. Check the username or log "
+                uiText("Could not look up user: %1. Check the username or log "
                         "in again.")
                     .arg(target));
         });

@@ -33,7 +33,7 @@ public:
     void getUserByTwitchID(
         const QString &twitchID,
         SuccessCallback<const QJsonObject &, const QByteArray &> &&onSuccess,
-        ErrorCallback &&onError);
+        ErrorCallback &&onError, bool backgroundChatter = false);
     void getUserByKickID(
         uint64_t userID,
         SuccessCallback<const QJsonObject &, const QByteArray &> &&onSuccess,

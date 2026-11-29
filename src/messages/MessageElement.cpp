@@ -30,6 +30,8 @@
 #include "util/DebugCount.hpp"
 #include "util/Variant.hpp"
 #include "widgets/helper/ModerationChrome.hpp"
+#include "widgets/helper/TabAvatars.hpp"
+#include "common/network/NetworkManager.hpp"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -2296,6 +2298,8 @@ TwitchModerationElement::TwitchModerationElement(bool canModerateUser,
 void TwitchModerationElement::addToContainer(MessageLayoutContainer &container,
                                              const MessageLayoutContext &ctx)
 {
+    if (ctx.message.flags.has(MessageFlag::Whisper))
+        return;
     const bool inModerationMode =
         ctx.flags.has(MessageElementFlag::ModeratorTools);
     auto *settings = getSettings();
@@ -2600,6 +2604,94 @@ QJsonObject ClipCardElement::toJson() const
 std::string_view ClipCardElement::type() const
 {
     return std::remove_pointer_t<decltype(this)>::TYPE;
+}
+
+namespace {
+class RaidOriginLayoutElement final : public ImageLayoutElement
+{
+public:
+    RaidOriginLayoutElement(MessageElement &creator, QString login, QSizeF size)
+        : ImageLayoutElement(creator, nullptr, size)
+        , login_(std::move(login))
+    {
+    }
+
+    void paint(QPainter &painter, const MessageColors &) override
+    {
+        const auto rect = this->getRect();
+        if (!this->login_.isEmpty() && NetworkManager::workerThread)
+        {
+            auto &avatars = TabAvatars::instance();
+            static QSet<QString> pending;
+            static const auto connection = QObject::connect(
+                &avatars, &TabAvatars::loaded, &avatars, [](const QString &login) {
+                    if (pending.remove(login))
+                        getApp()->getWindows()->invalidateChannelViewBuffers();
+                });
+            const auto ratio = painter.device()->devicePixelRatioF();
+            const auto pixmap = avatars.circle(this->login_,
+                                                qMax(1, qRound(rect.width() * ratio)));
+            if (!pixmap.isNull())
+            {
+                painter.save();
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.drawPixmap(rect, pixmap, QRectF(pixmap.rect()));
+                painter.restore();
+                return;
+            }
+            // A single pending entry per channel, not per chat message.
+            if (pending.size() < 128)
+                pending.insert(this->login_);
+        }
+        NoticeIconLayoutElement::paintIcon(
+            painter, NoticeIconLayoutElement::Icon::Raid, getTheme()->accent, rect);
+    }
+
+private:
+    QString login_;
+};
+}  // namespace
+
+RaidOriginElement::RaidOriginElement(QString login, QString displayName)
+    : MessageElement(MessageElementFlag::AlwaysShow)
+    , login_(std::move(login))
+    , displayName_(std::move(displayName))
+{
+    this->setTooltip(this->login_.isEmpty()
+                         ? uiText("Arrived with a raid · source channel unknown")
+                         : uiText("Arrived with a raid from %1").arg(
+                               this->displayName_));
+}
+
+void RaidOriginElement::addToContainer(MessageLayoutContainer &container,
+                                        const MessageLayoutContext &ctx)
+{
+    if (this->matchesFlags(ctx.flags))
+    {
+        const auto side = 16.0 * container.getScale();
+        container.addElement(new RaidOriginLayoutElement(*this, this->login_,
+                                                          QSizeF(side, side)));
+    }
+}
+
+std::unique_ptr<MessageElement> RaidOriginElement::clone() const
+{
+    auto el = std::make_unique<RaidOriginElement>(this->login_, this->displayName_);
+    el->cloneFrom(*this);
+    return el;
+}
+
+QJsonObject RaidOriginElement::toJson() const
+{
+    auto base = MessageElement::toJson();
+    base["type"_L1] = u"RaidOriginElement"_s;
+    base["channel"_L1] = this->login_;
+    return base;
+}
+
+std::string_view RaidOriginElement::type() const
+{
+    return TYPE;
 }
 
 NoticeIconElement::NoticeIconElement(uint8_t icon, QColor color)

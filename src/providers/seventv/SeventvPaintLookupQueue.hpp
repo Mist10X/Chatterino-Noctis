@@ -37,7 +37,7 @@ public:
         }
         if (priority == PaintLookupPriority::Live)
         {
-            return hasPaint ? 30 : 120;
+            return hasPaint ? 30 : 60;
         }
         return 300;
     }

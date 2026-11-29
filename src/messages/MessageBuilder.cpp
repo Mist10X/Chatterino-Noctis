@@ -23,6 +23,7 @@
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "messages/ast/Parser.hpp"
 #include "messages/Emote.hpp"
+#include "messages/EmoteModifierEffects.hpp"
 #include "messages/Image.hpp"
 #include "messages/Message.hpp"
 #include "messages/MessageColor.hpp"
@@ -356,24 +357,24 @@ void appendLiveUpdateAddRemoveElements(
 {
     if (isAdd)
     {
-        builder.emplaceSystemTextAndUpdate(isFirstWord ? "Added" : "added",
+        builder.emplaceSystemTextAndUpdate(uiText(isFirstWord ? "Added" : "added"),
                                            messageText);
     }
     else
     {
-        builder.emplaceSystemTextAndUpdate(isFirstWord ? "Removed" : "removed",
+        builder.emplaceSystemTextAndUpdate(uiText(isFirstWord ? "Removed" : "removed"),
                                            messageText);
     }
 
     if (emotes.size() == 1)
     {
-        builder.emplaceSystemTextAndUpdate(QString(" %1 emote ").arg(platform),
+        builder.emplaceSystemTextAndUpdate(uiText(" %1 emote ").arg(platform),
                                            messageText);
     }
     else
     {
         builder.emplaceSystemTextAndUpdate(
-            QString(" %1 %2 emotes ").arg(emotes.size()).arg(platform),
+            uiText(" %1 %2 emotes ").arg(emotes.size()).arg(platform),
             messageText);
     }
 
@@ -382,7 +383,7 @@ void appendLiveUpdateAddRemoveElements(
         if (i > 0)
         {
             const auto sep =
-                (i == emotes.size() - 1) ? QString(" and ") : QString(", ");
+                (i == emotes.size() - 1) ? uiText(" and ") : QString(", ");
             builder.emplaceSystemTextAndUpdate(sep, messageText);
         }
 
@@ -715,6 +716,37 @@ EmotePtr parseEmote(TwitchChannel *twitchChannel, const QString &userID,
     const auto *globalBttvEmotes = getApp()->getBttvEmotes();
     const auto *globalSeventvEmotes = getApp()->getSeventvEmotes();
 
+    // These are reserved syntax tokens, not ordinary emote aliases. Use the
+    // provider icon when available, but effect recognition must not depend on
+    // a network request, cold history reload, or an unrelated channel alias.
+    if (const auto *spec = emote_modifiers::effectSpec(name.string))
+    {
+        const auto actual = spec->source == EmoteModifierSource::BetterTTV
+                                ? globalBttvEmotes->emote(name)
+                                : globalFfzEmotes->emote(name);
+        if (actual && (*actual)->modifierPlacement != EmoteModifierPlacement::None)
+            return *actual;
+        static const auto builtins = [] {
+            EmoteMap result;
+            for (const auto &effect : emote_modifiers::EFFECT_SPECS)
+            {
+                Emote emote;
+                emote.name = EmoteName{effect.name.toString()};
+                emote.tooltip = Tooltip{uiText(effect.description)};
+                emote.modifierFlags = effect.flags;
+                emote.modifierSource = effect.source;
+                emote.modifierPlacement = effect.source == EmoteModifierSource::BetterTTV
+                                              ? EmoteModifierPlacement::Prefix : EmoteModifierPlacement::Suffix;
+                auto key = emote.name;
+                result.emplace(std::move(key), std::make_shared<const Emote>(std::move(emote)));
+            }
+            return result;
+        }();
+        const auto found = builtins.find(EmoteName{spec->name.toString()});
+        if (found != builtins.end() && getSettings()->enableEmoteModifiers)
+            return found->second;
+    }
+
     std::optional<EmotePtr> emote{};
 
     if (twitchChannel != nullptr)
@@ -969,13 +1001,22 @@ MessagePtr tryMakeAutoModHeldNotice(const QString &reason, const QString &code,
         return nullptr;
     }
 
+    return makeAutoModHeldNotice(QDateTime(QDate::currentDate(), time));
+}
+
+MessagePtr makeAutoModHeldNotice(const QDateTime &time,
+                                 const QString &eventMessageId)
+{
     const auto text = uiText("Your message has been held for review by AutoMod.");
     MessageBuilder builder;
-    builder.emplace<TimestampElement>(time);
+    builder.emplace<TimestampElement>(time.toLocalTime().time());
     builder.emplace<TextElement>(text, MessageElementFlag::Text,
                                  MessageColor::Text, FontStyle::ChatMediumBold);
     builder->flags.set(MessageFlag::System, MessageFlag::DoNotTriggerNotification);
     builder->channelNotice = Message::ChannelNotice::AutoModHeld;
+    builder->serverReceivedTime = time;
+    if (!eventMessageId.isEmpty())
+        builder->id = QStringLiteral("automod_") + eventMessageId;
     builder->messageText = text;
     builder->searchText = text;
     return builder.release();
@@ -1223,7 +1264,7 @@ MessageBuilder::MessageBuilder(TimeoutMessageTag, const QString &timeoutUser,
     }
 
     this->emplaceSystemTextAndUpdate(
-        QString("%1 (%2 times)").arg(remainder.trimmed()).arg(times),
+        uiText("%1 (%2 times)").arg(remainder.trimmed()).arg(times),
         messageText);
 
     this->message().messageText = messageText;
@@ -1245,28 +1286,30 @@ MessageBuilder::MessageBuilder(TimeoutMessageTag, const QString &username,
 
     if (!durationInSeconds.isEmpty())
     {
-        text.append("has been timed out");
+        this->message().channelNotice = Message::ChannelNotice::ModerationTimeout;
+        text.append(uiText("has been timed out"));
 
         // TODO: Implement who timed the user out
 
-        text.append(" for ");
+        text.append(' ' + uiText("for") + ' ');
         bool ok = true;
         int timeoutSeconds = durationInSeconds.toInt(&ok);
         if (ok)
         {
-            text.append(formatTime(timeoutSeconds));
+            text.append(formatUiTime(timeoutSeconds));
         }
     }
     else
     {
-        text.append("has been permanently banned");
+        this->message().channelNotice = Message::ChannelNotice::ModerationBan;
+        text.append(uiText("has been permanently banned"));
     }
 
     text.append(".");
 
     if (multipleTimes)
     {
-        text.append(" (multiple times)");
+        text.append(' ' + uiText("(multiple times)"));
     }
 
     this->message().flags.set(MessageFlag::System);
@@ -1373,13 +1416,13 @@ MessageBuilder::MessageBuilder(LiveUpdatesUpdateEmoteMessageTag /*unused*/,
                                    MessageColor::System)
             ->setLink({Link::UserInfo, actor});
     }
-    this->emplaceSystemTextAndUpdate(actor.isEmpty() ? "Renamed" : "renamed",
+    this->emplaceSystemTextAndUpdate(uiText(actor.isEmpty() ? "Renamed" : "renamed"),
                                      messageText);
-    this->emplaceSystemTextAndUpdate(QString(" %1 emote ").arg(platform),
+    this->emplaceSystemTextAndUpdate(uiText(" %1 emote ").arg(platform),
                                      messageText);
     appendLiveUpdateEmoteName(*this, oldEmoteName, emote, messageText)
         ->setTrailingSpace(false);
-    this->emplaceSystemTextAndUpdate(" to ", messageText);
+    this->emplaceSystemTextAndUpdate(uiText(" to "), messageText);
     appendLiveUpdateEmoteName(*this, emoteName, emote, messageText)
         ->setTrailingSpace(false);
     this->emplaceSystemTextAndUpdate(".", messageText);
@@ -1408,7 +1451,7 @@ MessageBuilder::MessageBuilder(LiveUpdatesUpdateEmoteSetMessageTag /*unused*/,
                                const QString &emoteSetName)
     : MessageBuilder()
 {
-    auto text = QString("switched the active %1 Emote Set to \"%2\".")
+    auto text = uiText("switched the active %1 Emote Set to \"%2\".")
                     .arg(platform, emoteSetName);
 
     this->emplace<TimestampElement>();
@@ -1449,7 +1492,7 @@ MessageBuilder::MessageBuilder(ImageUploaderResultTag /*unused*/,
         return this->emplace<TextElement>(text, MEF::Text, color);
     };
 
-    addText("Your image has been uploaded to");
+    addText(uiText("Your image has been uploaded to"));
 
     // ASSUMPTION: the user gave this uploader configuration to the program
     // therefore they trust that the host is not wrong/malicious. This doesn't obey getSettings()->lowercaseDomains.
@@ -1473,7 +1516,7 @@ MessageBuilder::MessageBuilder(ImageUploaderResultTag /*unused*/,
         return;
     }
 
-    addText(QString("%1 left. Please wait until all of them are uploaded. "
+    addText(uiText("%1 left. Please wait until all of them are uploaded. "
                     "About %2 seconds left.")
                 .arg(imagesStillQueued)
                 .arg(secondsLeft));
@@ -1716,7 +1759,7 @@ void MessageBuilder::appendChannelPointRewardMessage(
     }
 
     this->emplace<TimestampElement>();
-    QString redeemed = "Redeemed";
+    QString redeemed = uiText("Redeemed");
     QStringList textList;
     if (!reward.isUserInputRequired)
     {
@@ -1724,7 +1767,7 @@ void MessageBuilder::appendChannelPointRewardMessage(
                 reward.user.login, MessageElementFlag::ChannelPointReward,
                 MessageColor::Text, FontStyle::ChatMediumBold)
             ->setLink({Link::UserInfo, reward.user.login});
-        redeemed = "redeemed";
+        redeemed = uiText("redeemed");
         textList.append(reward.user.login);
     }
     this->emplace<TextElement>(redeemed,
@@ -1749,7 +1792,7 @@ void MessageBuilder::appendChannelPointRewardMessage(
     if (reward.isBits)
     {
         this->emplace<TextElement>(
-            "bits", MessageElementFlag::ChannelPointReward, MessageColor::Text,
+            uiText("bits"), MessageElementFlag::ChannelPointReward, MessageColor::Text,
             FontStyle::ChatMediumBold);
     }
     if (reward.isUserInputRequired)
@@ -1883,7 +1926,7 @@ MessagePtr MessageBuilder::makeDeletionMessageFromIRC(
     builder.message().flags.set(MessageFlag::Deletion);
     // TODO(mm2pl): If or when jumping to a single message gets implemented a link,
     // add a link to the originalMessage
-    builder.emplace<TextElement>("A message from", MessageElementFlag::Text,
+    builder.emplace<TextElement>(uiText("A message from"), MessageElementFlag::Text,
                                  MessageColor::System);
     // YouTube stores channel IDs in loginName; UserInfo links expect the
     // display name (same as normal YouTube chat messages).
@@ -1897,7 +1940,7 @@ MessagePtr MessageBuilder::makeDeletionMessageFromIRC(
                               MessageElementFlag::Username,
                               MessageColor::System, FontStyle::ChatMediumBold)
         ->setLink({Link::UserInfo, userInfoName});
-    builder.emplace<TextElement>("was deleted:", MessageElementFlag::Text,
+    builder.emplace<TextElement>(uiText("was deleted:"), MessageElementFlag::Text,
                                  MessageColor::System);
 
     auto deletedMessageText = originalMessage->messageText;
@@ -1915,7 +1958,7 @@ MessagePtr MessageBuilder::makeDeletionMessageFromIRC(
     builder.message().timeoutUserID = originalMessage->userID;
 
     const auto deletionText =
-        QString("A message from %1 was deleted: %2")
+        uiText("A message from %1 was deleted: %2")
             .arg(originalMessage->loginName, deletedMessageText);
     builder.message().messageText = deletionText;
     builder.message().searchText = deletionText;
@@ -2080,7 +2123,7 @@ MessagePtrMut MessageBuilder::makeClearChatMessage(const QDateTime &now,
     if (actor.isEmpty())
     {
         builder.emplaceSystemTextAndUpdate(
-            "Chat has been cleared by a moderator.", messageText);
+            uiText("Chat has been cleared by a moderator."), messageText);
     }
     else
     {
@@ -2088,14 +2131,14 @@ MessagePtrMut MessageBuilder::makeClearChatMessage(const QDateTime &now,
         builder.emplace<MentionElement>(actor, actor, MessageColor::System,
                                         MessageColor::System);
         messageText = actor + ' ';
-        builder.emplaceSystemTextAndUpdate("cleared the chat.", messageText);
+        builder.emplaceSystemTextAndUpdate(uiText("cleared the chat."), messageText);
         builder->timeoutUser = actor;
     }
 
     if (count > 1)
     {
         builder.appendOrEmplaceSystemTextAndUpdate(
-            '(' % QString::number(count) % u" times)", messageText);
+            uiText("(%1 times)").arg(count), messageText);
     }
 
     builder->messageText = messageText;
@@ -2281,7 +2324,8 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
 
             return true;
         }();
-        if (canModerateUser || senderIsModOrBroadcaster || senderIsCurrentUser)
+        if (!args.isReceivedWhisper && !args.isSentWhisper &&
+            (canModerateUser || senderIsModOrBroadcaster || senderIsCurrentUser))
         {
             builder.emplace<TwitchModerationElement>(
                 canModerateUser, senderIsModOrBroadcaster, senderIsCurrentUser);
@@ -2290,6 +2334,19 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
         builder.appendTwitchBadges(tags, twitchChannel);
 
         builder.appendGlobalBadges(userID, twitchChannel);
+
+        if (auto *receiver = dynamic_cast<TwitchChannel *>(channel);
+            receiver && !args.isReceivedWhisper && !args.isSentWhisper &&
+            !builder->flags.has(MessageFlag::SharedMessage))
+        {
+            if (auto origin = receiver->raidOrigins.resolve(
+                    tags.getOrEmpty("is-raider"), tags.getOrEmpty("is_raider"),
+                    tags.getOrEmpty("tmi-sent-ts").toLongLong(), userID))
+            {
+                builder.emplace<RaidOriginElement>(origin->login,
+                                                    origin->displayName);
+            }
+        }
 
         builder.appendUsername(tags, args);
 
@@ -2970,7 +3027,7 @@ void MessageBuilder::parseMessageTags(Communi::TagsRef tags,
                 ->exhaustiveFlags = true;
 
             this->emplace<TextElement>(
-                    "Announcement",
+                    uiText("Announcement"),
                     MessageElementFlags({
                         MessageElementFlag::Text,
                         MessageElementFlag::AnnouncementHeader,
@@ -3184,7 +3241,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
 
         // construct reply elements
         this->emplace<TextElement>(
-                "Replying to", MessageElementFlag::RepliedMessage,
+                uiText("Replying to"), MessageElementFlag::RepliedMessage,
                 MessageColor::System, FontStyle::ChatMediumSmall)
             ->setLink({Link::ViewThread, thread->rootId()});
 
@@ -3221,7 +3278,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
 
             this->emplace<ReplyCurveElement>();
             this->emplace<TextElement>(
-                "Replying to", MessageElementFlag::RepliedMessage,
+                uiText("Replying to"), MessageElementFlag::RepliedMessage,
                 MessageColor::System, FontStyle::ChatMediumSmall);
 
             bool ignored = MessageBuilder::isIgnored(
@@ -3229,7 +3286,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
                 channel);
             if (ignored)
             {
-                body = QString("[Blocked user]");
+                body = uiText("[Blocked user]");
             }
             else
             {
@@ -3261,6 +3318,20 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
         return {};
     }
 
+    // The thread root is not necessarily the author of the immediate parent.
+    bool directReplySound = false;
+    if (getSettings()->enableDirectReplySound && !args.isReceivedWhisper &&
+        !args.isSentWhisper && this->message().platform == MessagePlatform::AnyOrTwitch &&
+        !tags.getOrEmpty("reply-parent-msg-id").isEmpty())
+    {
+        const auto current = getApp()->getAccounts()->twitch.getCurrent();
+        const auto &myId = current->getUserId();
+        directReplySound = !current->isAnon() && !myId.isEmpty() &&
+                           tags.getOrEmpty("reply-parent-user-id") == myId &&
+                           !this->message().userID.isEmpty() &&
+                           this->message().userID != myId;
+    }
+
     auto badges = parseBadgeTag(tags);
     auto [highlighted, highlightResult] = getApp()->getHighlights()->check(
         args, badges, this->message().loginName, originalMessage,
@@ -3268,7 +3339,7 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
 
     if (!highlighted)
     {
-        return {};
+        return {.playSound = directReplySound};
     }
 
     // This message triggered one or more highlights, act upon the highlight result
@@ -3291,7 +3362,7 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
     }();
     return {
         .customSound = customSound,
-        .playSound = highlightResult.playSound,
+        .playSound = highlightResult.playSound || directReplySound,
         .windowAlert = highlightResult.alert,
     };
 }
@@ -3379,6 +3450,11 @@ Outcome MessageBuilder::tryAppendEmote(TwitchChannel *twitchChannel,
     {
         if (this->appendModifier(emote))
         {
+            return Success;
+        }
+        if (emote->images.getImage1()->isEmpty())
+        {
+            this->emplace<TextElement>(emote->getCopyString(), MessageElementFlag::Text, this->textColor_);
             return Success;
         }
     }
@@ -3665,7 +3741,6 @@ void MessageBuilder::addWords(
     {
         if (word.isEmpty())
         {
-            this->flushPendingModifiers();
             cursor++;
             continue;
         }
@@ -3765,9 +3840,7 @@ void MessageBuilder::addWords(
             [&](const TokenizedGif &gif) {
                 this->addTwitchGif(gif.id, gif.originalText);
             },
-            [&](const TokenizedBreak &) {
-                this->flushPendingModifiers();
-            },
+            [&](const TokenizedBreak &) {},
         });
     this->flushPendingModifiers();
 }
@@ -3776,6 +3849,11 @@ void MessageBuilder::makeWhisperCard(Message &message, const QString &title,
                                      const QString &replyTo)
 {
     auto &elements = message.elements;
+    // Inline whispers may start as cloned chat layouts. Never inherit
+    // channel-scoped actions when turning one into a private message.
+    std::erase_if(elements, [](const auto &element) {
+        return dynamic_cast<TwitchModerationElement *>(element.get()) != nullptr;
+    });
     std::unique_ptr<MessageElement> timestamp;
     if (auto it = std::ranges::find_if(elements,
                                        [](const auto &element) {

@@ -5,6 +5,7 @@
 #include "util/FormatTime.hpp"
 
 #include "common/QLogging.hpp"
+#include "common/UiLanguage.hpp"
 #include "util/Helpers.hpp"
 
 #include <boost/date_time/gregorian/gregorian.hpp>
@@ -19,14 +20,29 @@ namespace {
 
 using namespace Qt::Literals::StringLiterals;
 
-void appendShortDuration(int count, QChar suffix, QString &out)
+void appendShortDuration(int count, QChar suffix, QString &out,
+                         bool localized = false)
 {
     if (!out.isEmpty())
     {
         out.append(' ');
     }
-    out.append(QString::number(count));
-    out.append(suffix);
+    if (localized)
+    {
+        auto value = QString::number(count);
+        switch (suffix.unicode())
+        {
+            case u'd': out.append(uiText("%1 d").arg(value)); break;
+            case u'h': out.append(uiText("%1 h").arg(value)); break;
+            case u'm': out.append(uiText("%1 min").arg(value)); break;
+            default: out.append(uiText("%1 s").arg(value)); break;
+        }
+    }
+    else
+    {
+        out.append(QString::number(count));
+        out.append(suffix);
+    }
 }
 
 std::pair<uint16_t, boost::gregorian::date> yearsBetween(
@@ -126,7 +142,7 @@ BalancedDuration durationBetween(const QDateTime &a, const QDateTime &b)
 
 }  // namespace
 
-QString formatTime(int totalSeconds, int components)
+static QString formatTimeImpl(int totalSeconds, int components, bool localized)
 {
     QString res;
 
@@ -138,25 +154,35 @@ QString formatTime(int totalSeconds, int components)
     int days = timeoutHours / 24;
     if (days > 0 && components > 0)
     {
-        appendShortDuration(days, 'd', res);
+        appendShortDuration(days, 'd', res, localized);
         components--;
     }
     if (hours > 0 && components > 0)
     {
-        appendShortDuration(hours, 'h', res);
+        appendShortDuration(hours, 'h', res, localized);
         components--;
     }
     if (minutes > 0 && components > 0)
     {
-        appendShortDuration(minutes, 'm', res);
+        appendShortDuration(minutes, 'm', res, localized);
         components--;
     }
     if (seconds > 0 && components > 0)
     {
-        appendShortDuration(seconds, 's', res);
+        appendShortDuration(seconds, 's', res, localized);
         components--;
     }
     return res;
+}
+
+QString formatTime(int totalSeconds, int components)
+{
+    return formatTimeImpl(totalSeconds, components, false);
+}
+
+QString formatUiTime(int totalSeconds, int components)
+{
+    return formatTimeImpl(totalSeconds, components, activeUiLanguage() != u"en");
 }
 
 QString formatTime(const QString &totalSecondsString, int components)

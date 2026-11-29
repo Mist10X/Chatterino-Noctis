@@ -82,6 +82,8 @@ MessagePtr makeSystemMessage(const QString &text);
 MessagePtr makeSystemMessage(const QString &text, const QTime &time);
 MessagePtr makeRaidMessage(const QString &text);
 /// A delivery status, emitted only when Twitch reports that it held a message.
+MessagePtr makeAutoModHeldNotice(const QDateTime &time,
+                                 const QString &eventMessageId = {});
 MessagePtr tryMakeAutoModHeldNotice(const QString &reason, const QString &code,
                                     const QTime &time = QTime::currentTime());
 MessagePtr makeChatSendDropMessage(const QString &reason, const QString &code);

@@ -14,12 +14,15 @@
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "providers/repetitions/RepeatedMessageDetector.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
+#include "common/Channel.hpp"
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
 #include "widgets/buttons/Button.hpp"
 #include "widgets/Scrollbar.hpp"
 
 #include <QJsonArray>
+#include <QTemporaryDir>
 
 #include <algorithm>
 
@@ -126,6 +129,66 @@ TEST(ChannelViewTest, TwitchUsercardCountsAreAuthoritativeOrUnavailable)
     EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(
         response(connection(-1, false), connection(0, false))));
     EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(QJsonObject{}));
+}
+
+TEST(ChannelViewTest, TwitchPermanentBanStatusIsAuthoritative)
+{
+    const auto result = [](QJsonValue value) {
+        return QJsonObject{{"data", QJsonObject{{"chatRoomBanStatus", value}}}};
+    };
+    EXPECT_EQ(TwitchGql::parseChatBanStatus(result(QJsonValue::Null)), false);
+    EXPECT_EQ(TwitchGql::parseChatBanStatus(result(QJsonObject{{"createdAt", "2026-11-29T12:00:00Z"}, {"expiresAt", QJsonValue::Null}})), true);
+    EXPECT_EQ(TwitchGql::parseChatBanStatus(result(QJsonObject{{"createdAt", "2026-11-29T12:00:00Z"}, {"expiresAt", "2026-11-29T12:10:00Z"}})), false);
+    EXPECT_FALSE(TwitchGql::parseChatBanStatus(result(QJsonObject{{"createdAt", "2026-11-29T12:00:00Z"}})).has_value());
+    EXPECT_FALSE(TwitchGql::parseChatBanStatus(QJsonObject{}).has_value());
+    EXPECT_FALSE(TwitchGql::parseChatBanStatus(QJsonObject{{"data", QJsonObject{{"chatRoomBanStatus", QJsonValue::Null}}}, {"errors", QJsonArray{QJsonObject{{"message", "Unauthorized"}}}}}).has_value());
+}
+
+TEST(ChannelViewTest, ModerationLiftHistoryPersistsSortedAndDeduplicated)
+{
+    MockApplication app;
+    namespace history = eventsub::liftHistory;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto now = QDateTime::currentDateTimeUtc();
+    const auto path = dir.filePath(history::fileName("123", "456"));
+    const auto makeRow = [&](const char *id, const char *kind, int seconds) {
+        return QJsonObject{{"id", QStringLiteral("eventsub-lift:") + QString::fromLatin1(id)},
+            {"kind", QString::fromLatin1(kind)}, {"time", now.addSecs(seconds).toString(Qt::ISODateWithMs)},
+            {"target", "target"}, {"targetId", "789"}, {"actor", "moderator"}};
+    };
+    const auto unban = makeRow("one", "unban", -40);
+    const auto untimeout = makeRow("two", "untimeout", -20);
+    ASSERT_TRUE(history::append(path, untimeout, now));
+    ASSERT_TRUE(history::append(path, unban, now));
+    ASSERT_TRUE(history::append(path, unban, now));
+    const auto rows = history::read(path, now);
+    ASSERT_EQ(rows.size(), 2);
+    EXPECT_EQ(rows[0], unban);
+    EXPECT_EQ(rows[1], untimeout);
+    EXPECT_TRUE(history::read(path, now.addDays(31)).empty());
+    EXPECT_TRUE(history::read(dir.filePath(history::fileName("124", "456")), now).empty());
+    EXPECT_TRUE(history::fileName("../123", "456").isEmpty());
+    auto channel = std::make_shared<Channel>("fixture", Channel::Type::Twitch);
+    const auto message = [&](const QDateTime &stamp, const QString &id, bool lift) {
+        auto row = std::make_shared<Message>();
+        row->id = id;
+        row->serverReceivedTime = stamp;
+        if (lift)
+            row->flags.set(MessageFlag::System, MessageFlag::EventSub, MessageFlag::ModerationAction, MessageFlag::Untimeout);
+        return row;
+    };
+    auto normal = message(now.addSecs(-30), "normal", false);
+    auto first = message(history::time(unban), unban.value("id").toString(), true);
+    auto second = message(history::time(untimeout), untimeout.value("id").toString(), true);
+    channel->addMessagesAtStart({normal});
+    channel->fillInMissingMessages({first, second});
+    channel->fillInMissingMessages({first, second});
+    const auto snapshot = channel->getMessageSnapshot();
+    ASSERT_EQ(snapshot.size(), 3);
+    EXPECT_EQ(snapshot[0], first);
+    EXPECT_EQ(snapshot[1], normal);
+    EXPECT_EQ(snapshot[2], second);
 }
 
 TEST(ChannelViewTest, RepetitionCounterVisibilityAndSimilarityFilter)

@@ -1,6 +1,7 @@
 #include "controllers/commands/builtin/twitch/AddVIP.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/twitch/ModVipActions.hpp"
 #include "controllers/commands/CommandContext.hpp"
@@ -21,21 +22,21 @@ QString addVIP(const CommandContext &ctx)
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /vip command only works in Twitch channels.");
+            uiText("The /vip command only works in Twitch channels."));
         return "";
     }
     if (ctx.words.size() < 2)
     {
         ctx.channel->addSystemMessage(
-            "Usage: \"/vip <username>\" - Grant VIP status to a user. Use "
-            "\"/vips\" to list the VIPs of this channel.");
+            uiText("Usage: \"/vip <username>\" - Grant VIP status to a user. Use "
+            "\"/vips\" to list the VIPs of this channel."));
         return "";
     }
 
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage("You must be logged in to VIP someone!");
+        ctx.channel->addSystemMessage(uiText("You must be logged in to VIP someone!"));
         return "";
     }
 
@@ -54,40 +55,40 @@ QString addVIP(const CommandContext &ctx)
             getHelix()->addChannelVIP(
                 twitchChannel->roomId(), targetUser.id, [] {},
                 [channel](auto error, auto message) {
-                    QString errorMessage = QString("Failed to add VIP - ");
+                    QString errorMessage = uiText("Failed to add VIP - ");
 
                     using Error = HelixAddChannelVIPError;
 
                     switch (error)
                     {
                         case Error::UserMissingScope: {
-                            errorMessage += "Missing required scope. "
+                            errorMessage += uiText("Missing required scope. "
                                             "Re-login with your "
-                                            "account and try again.";
+                                            "account and try again.");
                         }
                         break;
 
                         case Error::UserNotAuthorized: {
-                            errorMessage += "You don't have permission to "
-                                            "perform that action.";
+                            errorMessage += uiText("You don't have permission to "
+                                            "perform that action.");
                         }
                         break;
 
                         case Error::Ratelimited: {
                             errorMessage +=
-                                "You are being ratelimited by Twitch. Try "
-                                "again in a few seconds.";
+                                uiText("You are being ratelimited by Twitch. Try "
+                                "again in a few seconds.");
                         }
                         break;
 
                         case Error::Forwarded: {
-                            errorMessage = message;
+                            errorMessage = uiText(message);
                         }
                         break;
 
                         case Error::Unknown:
                         default: {
-                            errorMessage += "An unknown error has occurred.";
+                            errorMessage += uiText("An unknown error has occurred.");
                         }
                         break;
                     }
@@ -96,7 +97,7 @@ QString addVIP(const CommandContext &ctx)
         },
         [channel{ctx.channel}, target] {
             channel->addSystemMessage(
-                QString("Could not look up user: %1. Check the username or log "
+                uiText("Could not look up user: %1. Check the username or log "
                         "in again.")
                     .arg(target));
         });

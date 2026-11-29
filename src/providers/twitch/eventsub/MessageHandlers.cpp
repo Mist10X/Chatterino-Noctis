@@ -5,6 +5,7 @@
 #include "providers/twitch/eventsub/MessageHandlers.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "messages/Message.hpp"
 #include "messages/MessageBuilder.hpp"
 #include "messages/MessageElement.hpp"
@@ -50,25 +51,26 @@ void handleModerateMessage(
 
     builder->flags.set(MessageFlag::PubSub, MessageFlag::Timeout,
                        MessageFlag::ModerationAction);
+    builder->channelNotice = Message::ChannelNotice::ModerationTimeout;
 
     QString text;
     bool isShared = event.isFromSharedChat();
 
     builder.emplaceSystemTextAndUpdate(event.moderatorUserLogin.qt(), text)
         ->setLink({Link::UserInfo, event.moderatorUserLogin.qt()});
-    builder.emplaceSystemTextAndUpdate("timed out", text);
+    builder.emplaceSystemTextAndUpdate(uiText("timed out"), text);
     builder.emplaceSystemTextAndUpdate(action.userLogin.qt(), text)
         ->setLink({Link::UserInfo, action.userLogin.qt()});
 
-    builder.emplaceSystemTextAndUpdate("for", text);
+    builder.emplaceSystemTextAndUpdate(uiText("for"), text);
     builder
         .emplaceSystemTextAndUpdate(
-            formatTime(static_cast<int>(duration.count())), text)
+            formatUiTime(static_cast<int>(duration.count())), text)
         ->setTrailingSpace(isShared);
 
     if (isShared)
     {
-        builder.emplaceSystemTextAndUpdate("in", text);
+        builder.emplaceSystemTextAndUpdate(uiText("in"), text);
         builder
             .emplaceSystemTextAndUpdate(event.sourceBroadcasterUserLogin->qt(),
                                         text)
@@ -111,17 +113,18 @@ void handleModerateMessage(
 
     builder->flags.set(MessageFlag::PubSub, MessageFlag::Timeout,
                        MessageFlag::ModerationAction);
+    builder->channelNotice = Message::ChannelNotice::ModerationBan;
 
     QString text;
     bool isShared = event.isFromSharedChat();
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate("banned", text);
+    builder.emplaceSystemTextAndUpdate(uiText("banned"), text);
     builder.appendUser(action.userName, action.userLogin, text, isShared);
 
     if (isShared)
     {
-        builder.emplaceSystemTextAndUpdate("in", text);
+        builder.emplaceSystemTextAndUpdate(uiText("in"), text);
         builder.appendUser(*event.sourceBroadcasterUserName,
                            *event.sourceBroadcasterUserLogin, text, false);
         builder->flags.set(MessageFlag::SharedMessage);

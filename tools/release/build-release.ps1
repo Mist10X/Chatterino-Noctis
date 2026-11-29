@@ -161,11 +161,6 @@ $expectedPortable = Join-Path (Resolve-Path -LiteralPath $Out).Path $portableNam
 if ($resolvedPortable -ne $expectedPortable) { throw "Unexpected portable staging path: $resolvedPortable" }
 Remove-Item -LiteralPath $resolvedPortable -Recurse -Force
 
-# Keep transitional asset names so versions published before Noctis can update
-# normally. Both names point to the same verified installer or portable ZIP.
-Copy-Item (Join-Path $dist "ChatterinoNoctis-Setup-$Version.exe") (Join-Path $dist "ChatterinoByMist1X-Setup-$Version.exe")
-Copy-Item (Join-Path $dist "$portableName.zip") (Join-Path $dist "ChatterinoByMist1X-$Version-portable.zip")
-
 # 6. Checksums.
 Copy-Item -LiteralPath $QtSourceBundle -Destination $dist
 $sums = Get-ChildItem $dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object {

@@ -160,13 +160,11 @@ private:
     void ensureExpandedBadgeFit();
     void fitVerticalProfile();
     void resetUsercardMessageLoader();
-    void updateLoadMoreMessagesButton();
     bool canLoadMoreUsercardMessages() const;
     void maybeStartUsercardMessageAutoLoad();
-    void requestMoreUsercardMessages(bool enableLazyLoadOnSuccess);
+    void requestMoreUsercardMessages(bool manual);
     void maybeLoadMoreUsercardMessagesFromScroll();
-    void fetchMoreUsercardMessages(int emptyPageSkipsLeft,
-                                   bool enableLazyLoadOnSuccess);
+    void fetchMoreUsercardMessages(int emptyPageSkipsLeft);
     void updateNotes();
     void refreshSevenTVUserButtonVisibility();
     void refreshSeventvPaint();
@@ -312,7 +310,6 @@ private:
     uint64_t usercardMessagesRequestGeneration_ = 0;
     bool usercardMessagesLoading_ = false;
     bool usercardMessagesHasNextPage_ = true;
-    bool usercardMessagesLazyLoadEnabled_ = false;
     QJsonObject publicHistoryCursor_;
     std::vector<MessagePtr> publicHistoryMessages_;
     // History rows can omit display name or color. Retain their source by ID
@@ -459,7 +456,6 @@ private:
 
         Label *noMessagesLabel = nullptr;
         ChannelView *latestMessages = nullptr;
-        LabelButton *loadMoreMessages = nullptr;
 
         LabelButton *usercardLabel = nullptr;
         LabelButton *userlogsLabel = nullptr;
@@ -511,6 +507,7 @@ private:
         void setCrossVisible(bool visible);
         void setActionsEnabled(bool localEnabled, bool crossEnabled);
         void setPunishmentCounts(const QString &text);
+        void setPunishmentStatus(const QString &text, bool banned = false);
 
     protected:
         void paintEvent(QPaintEvent *event) override;
@@ -527,6 +524,7 @@ private:
         QWidget *localActionsGroup_ = nullptr;
         QWidget *crossActionsGroup_ = nullptr;
         QLabel *punishmentCounts_ = nullptr;
+        QLabel *punishmentStatus_ = nullptr;
         bool moderationVisible_ = true;
         int minTimeoutSecs_ = 0;
         std::vector<std::pair<QWidget *, int>> timeoutButtons;

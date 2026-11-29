@@ -5,6 +5,7 @@
 #include "messages/layouts/MessageLayout.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "messages/layouts/MessageLayoutContainer.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
@@ -71,6 +72,10 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
             return NoticeIcon::WatchStreak;
         case ChannelNotice::AutoModHeld:
             return NoticeIcon::AutoModHeld;
+        case ChannelNotice::ModerationBan:
+            return NoticeIcon::Ban;
+        case ChannelNotice::ModerationTimeout:
+            return NoticeIcon::Timeout;
         case ChannelNotice::None:
             break;
     }
@@ -102,13 +107,15 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
     // server reconnect notices predate the explicit connection-state flags.
     if (flags.has(MessageFlag::DisconnectedMessage) ||
         (flags.has(MessageFlag::System) &&
-         message.messageText == u"Twitch Servers requested us to reconnect, reconnecting"))
+         (message.messageText == u"Twitch Servers requested us to reconnect, reconnecting" ||
+          message.messageText == uiText("Twitch Servers requested us to reconnect, reconnecting"))))
     {
         return NoticeIcon::ConnectionInterrupted;
     }
     if (flags.has(MessageFlag::ConnectedMessage) ||
         (flags.has(MessageFlag::System) &&
-         message.messageText == u"joined channel"))
+         (message.messageText == u"joined channel" ||
+          message.messageText == uiText("joined channel"))))
     {
         return NoticeIcon::ConnectionReady;
     }
@@ -848,7 +855,9 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
             auto fill = noticeColor(*kind);
             auto edge = fill;
             const bool channelEvent =
-                this->message_->channelNotice != Message::ChannelNotice::None ||
+                (this->message_->channelNotice != Message::ChannelNotice::None &&
+                 this->message_->channelNotice != Message::ChannelNotice::ModerationBan &&
+                 this->message_->channelNotice != Message::ChannelNotice::ModerationTimeout) ||
                 kind == NoticeIcon::Raid;
             const bool connection = kind == NoticeIcon::ConnectionReady ||
                                     kind == NoticeIcon::ConnectionInterrupted;

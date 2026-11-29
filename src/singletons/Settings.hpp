@@ -956,6 +956,8 @@ public:
         "/highlighting/thread/showSelfHighlightInMentions", true};
     BoolSetting enableThreadHighlightSound = {
         "/highlighting/thread/enableSound", true};
+    BoolSetting enableDirectReplySound = {
+        "/highlighting/thread/directReplySoundOnly", false};
     BoolSetting enableThreadHighlightTaskbar = {
         "/highlighting/thread/enableTaskbarFlashing", true};
     QStringSetting threadHighlightSoundUrl = {

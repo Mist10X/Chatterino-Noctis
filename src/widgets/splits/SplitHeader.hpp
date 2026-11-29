@@ -10,9 +10,12 @@
 #include <QElapsedTimer>
 #include <QMenu>
 #include <QPoint>
+#include <QPointer>
 
 #include <memory>
 #include <vector>
+
+class QDialog;
 
 namespace chatterino {
 
@@ -63,7 +66,6 @@ public:
 private:
     void initializeLayout();
     std::unique_ptr<QMenu> createMainMenu();
-    std::unique_ptr<QMenu> createChatModeMenu();
 
     void resetThumbnail();
 
@@ -82,15 +84,12 @@ private:
     Label *titleLabel_{};
 
     LabelButton *modeButton_{};
-    QAction *modeActionSetEmote{};
-    QAction *modeActionSetSub{};
-    QAction *modeActionSetSlow{};
-    QAction *modeActionSetR9k{};
-    QAction *modeActionSetFollowers{};
 
     SvgButton *manageChannelButton_{};
 
     SvgButton *moderationButton_{};
+    SvgButton *chatModesButton_{};
+    QPointer<QDialog> chatModesDialog_;
     SvgButton *chattersButton_{};
     SvgButton *statsButton_{};
     SvgButton *youtubeRefreshButton_{};

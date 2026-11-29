@@ -1207,6 +1207,48 @@ int main(int argc, char **argv)
         markAppAboutToQuit();
         return failures ? 1 : 0;
     }
+    if (argc > 2 && QByteArray(argv[2]) == "--modifier-previews")
+    {
+        initializeUiLanguage("ru");
+        app.settings.chatFontFamily.setValue(QStringLiteral("Noctis Montserrat"));
+        app.settings.chatFontSize.setValue(10);
+        app.settings.uiScale.setValue(1.3F);
+        MoltorinoPage page;
+        QPushButton *choose = nullptr;
+        for (auto *button : page.findChildren<QPushButton *>())
+        {
+            if (button->text() != uiText("Choose...")) continue;
+            for (auto *checkBox : button->parentWidget()->findChildren<QCheckBox *>())
+                if (checkBox->text() == uiText("FFZ and BTTV emote modifiers")) choose = button;
+        }
+        check(choose != nullptr, "real modifier settings button");
+        if (choose)
+        {
+            QTimer::singleShot(200, [&] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                check(dialog != nullptr, "real modifier preview dialog opens");
+                if (!dialog) return;
+                const auto previews = dialog->findChildren<QWidget *>("NoctisModifierPreview");
+                check(previews.size() >= 21, "every known effect has a preview widget");
+                check(dialog->grab().save(output + "/modifier-previews.png"), "modifier dialog rendered");
+                QWidget *shake = nullptr;
+                for (auto *preview : previews)
+                    if (preview->accessibleName().startsWith("s!")) shake = preview;
+                const auto firstFrame = shake ? shake->grab().toImage() : QImage{};
+                QTimer::singleShot(125, dialog, [&, dialog, shake, firstFrame] {
+                    check(shake && !firstFrame.isNull() && firstFrame != shake->grab().toImage(), "animated modifier preview advances");
+                    check(dialog->grab().save(output + "/modifier-previews-second.png"), "second animation frame rendered");
+                    dialog->reject();
+                });
+            });
+            choose->click();
+        }
+        QFile result(output + "/modifier-preview-results.json");
+        if (result.open(QIODevice::WriteOnly)) result.write(QJsonDocument(checks).toJson());
+        markAppAboutToQuit();
+        return failures ? 1 : 0;
+    }
+
     if (argc > 2 && QByteArray(argv[2]) == "--settings-zoom-matrix")
     {
         initializeUiLanguage("ru");

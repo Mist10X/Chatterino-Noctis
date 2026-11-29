@@ -6,6 +6,7 @@
 #include "common/QLogging.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/seventv/SeventvBadges.hpp"
+#include "providers/seventv/SeventvPersonalLookup.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/api/Helix.hpp"
@@ -225,7 +226,7 @@ void SeventvPaints::refreshOwn()
 
 void SeventvPaints::refreshActive()
 {
-    if (!getSettings()->displaySevenTVPaints)
+    if (!getSettings()->displaySevenTVPaints && !getSettings()->showBadgesSevenTV)
     {
         return;
     }
@@ -241,14 +242,12 @@ void SeventvPaints::refreshActive()
             active.emplace_back(login, entry.first);
         }
     }
-    // Only known wearers are periodically refreshed. Unpainted chatters are
-    // checked on new messages, not polled forever after one message.
+    // Refresh recent chatters, including people who just enabled a paint.
+    // The per-user freshness, bounded batch queue and active lifetime limit
+    // preserve the network rate; inactive users are never polled forever.
     for (const auto &[login, userID] : active)
     {
-        if (this->getPaint(login, false))
-        {
-            this->queueLookup(login, userID);
-        }
+        this->queueLookup(login, userID);
     }
 }
 
@@ -673,6 +672,11 @@ void SeventvPaints::applyLookup(
         const auto &[login, userID, priority] = batch[i];
         const auto value = data[QStringLiteral("u%1").arg(i)];
         const auto user = value.toObject();
+        if (!partial && priority == seventv::PaintLookupPriority::Live &&
+            (value.isNull() || !user.isEmpty()))
+        {
+            SeventvPersonalLookup::instance().noteCosmeticAccount(userID, login, !user.isEmpty());
+        }
         if (user.isEmpty())
         {
             // Explicit absence is a successful negative lookup. Missing or

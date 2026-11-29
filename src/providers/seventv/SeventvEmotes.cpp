@@ -343,21 +343,36 @@ void SeventvEmotes::loadGlobalEmotes()
 {
     if (!Settings::instance().enableSevenTVGlobalEmotes)
     {
+        ++this->globalRequest_;
+        this->globalInFlight_=false;
+        this->globalCacheLoaded_=false;
+        this->globalAttempt_.invalidate();
         this->setGlobalEmotes(EMPTY_EMOTE_MAP);
         return;
     }
-
-    readProviderEmotesCache("global", "seventv", [this](auto jsonDoc) {
-        auto emoteMap = parseEmotes(jsonDoc.object()["emotes"].toArray(),
-                                    SeventvEmoteSetKind::Global);
-        this->setGlobalEmotes(std::make_shared<EmoteMap>(std::move(emoteMap)));
-    });
+    if (this->globalInFlight_ || isAppAboutToQuit()) return;
+    if (!this->globalCacheLoaded_)
+    {
+        this->globalCacheLoaded_=true;
+        readProviderEmotesCache("global", "seventv", [this](auto jsonDoc) {
+            if (!jsonDoc.object()["emotes"].isArray()) return;
+            auto emoteMap = parseEmotes(jsonDoc.object()["emotes"].toArray(),
+                                        SeventvEmoteSetKind::Global);
+            this->setGlobalEmotes(std::make_shared<EmoteMap>(std::move(emoteMap)));
+        });
+    }
+    this->globalAttempt_.start();
+    this->globalInFlight_=true;
+    const auto request=++this->globalRequest_;
 
     qCDebug(chatterinoSeventv) << "Loading 7TV Global Emotes";
 
     getApp()->getSeventvAPI()->getEmoteSet(
         u"global"_s,
-        [this](const auto &json, const auto &raw) {
+        [this,request](const auto &json, const auto &raw) {
+            if (isAppAboutToQuit() || this->globalRequest_!=request) return;
+            this->globalInFlight_=false;
+            if (!getSettings()->enableSevenTVGlobalEmotes || !json["emotes"].isArray()) return;
             writeProviderEmotesCache("global", "seventv", raw);
             QJsonArray parsedEmotes = json["emotes"].toArray();
 
@@ -368,10 +383,19 @@ void SeventvEmotes::loadGlobalEmotes()
             this->setGlobalEmotes(
                 std::make_shared<EmoteMap>(std::move(emoteMap)));
         },
-        [](const auto &result) {
+        [this,request](const auto &result) {
+            if (isAppAboutToQuit() || this->globalRequest_!=request) return;
+            this->globalInFlight_=false;
             qCWarning(chatterinoSeventv)
                 << "Couldn't load 7TV global emotes" << result.getData();
         });
+}
+
+void SeventvEmotes::refreshGlobalEmotesIfDue()
+{
+    if (getSettings()->enableSevenTVGlobalEmotes && !this->globalInFlight_ &&
+        (!this->globalAttempt_.isValid() || this->globalAttempt_.elapsed()>=60000))
+        this->loadGlobalEmotes();
 }
 
 void SeventvEmotes::setGlobalEmotes(std::shared_ptr<const EmoteMap> emotes)

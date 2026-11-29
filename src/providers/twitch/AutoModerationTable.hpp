@@ -28,6 +28,17 @@ public:
         this->viewport()->installEventFilter(this);
     }
 
+    void fitHistoryContents()
+    {
+        this->fitColumns();
+    }
+
+    int preferredReadableWidth() const
+    {
+        const auto widths = this->baseColumnWidths();
+        return std::accumulate(widths.begin(), widths.end(), 0);
+    }
+
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override
     {
@@ -63,7 +74,7 @@ private:
 
     bool fitScheduled_ = false;
 
-    void fitColumns()
+    std::vector<int> baseColumnWidths() const
     {
         auto *header = this->horizontalHeader();
         const QFontMetrics metrics(header->font());
@@ -74,6 +85,24 @@ private:
             const int caption = item ? metrics.horizontalAdvance(item->text()) : 0;
             widths.push_back(std::max(header->minimumSectionSize(), caption + 18));
         }
+        if (widths.size() == 4)
+        {
+            // History cells are read-only. Preserve the complete timestamp,
+            // action and login rather than assigning all spare space to status.
+            const QFontMetrics cellMetrics(this->font());
+            for (int column = 0; column < 3; ++column)
+                for (int row = 0; row < this->rowCount(); ++row)
+                    if (const auto *item = this->item(row, column))
+                        widths[column] = std::max(widths[column],
+                            cellMetrics.horizontalAdvance(item->text()) + 20);
+            widths[3] = std::max(widths[3], cellMetrics.horizontalAdvance(QStringLiteral("MMMMMMMMMMMMMM")) + 20);
+        }
+        return widths;
+    }
+
+    void fitColumns()
+    {
+        auto widths = this->baseColumnWidths();
         if (widths.empty())
             return;
         const int extra = std::max(0, this->viewport()->width() - 2 -
@@ -93,6 +122,8 @@ private:
         for (int column = 0; column < this->columnCount(); ++column)
             if (this->columnWidth(column) != widths[column])
                 this->setColumnWidth(column, widths[column]);
+        if (widths.size() == 4)
+            this->resizeRowsToContents();
         this->updateGeometries();
     }
 };

@@ -330,9 +330,10 @@ void getChatRoomBanStatuses(
     const QString &oauthToken,
     std::function<void(QHash<QString, bool>)> successCallback,
     std::function<void(const QString &)> failureCallback);
-/// Whether `userId` (the account the token belongs to) is permanently banned
-/// in `channelId`. A timeout is not a ban here: Twitch still shows the chat.
-void getOwnChatBan(const QString &channelId, const QString &userId,
+/// Whether `userId` is permanently banned in `channelId`. The account must
+/// be authorized to view this status. A timeout is not a permanent ban.
+std::optional<bool> parseChatBanStatus(const QJsonValue &response);
+void getChatBanStatus(const QString &channelId, const QString &userId,
                    const QString &oauthToken,
                    std::function<void(bool banned)> successCallback,
                    std::function<void(const QString &)> failureCallback);

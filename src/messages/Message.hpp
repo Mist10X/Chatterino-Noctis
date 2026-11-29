@@ -138,6 +138,8 @@ struct Message {
         PredictionRefund,
         WatchStreak,
         AutoModHeld,
+        ModerationBan,
+        ModerationTimeout,
     };
     ChannelNotice channelNotice = ChannelNotice::None;
     /// A quiet event notice, not a highlighted subscription header.

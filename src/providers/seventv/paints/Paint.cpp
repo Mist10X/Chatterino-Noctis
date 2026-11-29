@@ -125,13 +125,21 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
 
     const QSizeF canvasSize(drawSize.width() + 2 * pad,
                             drawSize.height() + 2 * pad);
-    QPixmap pixmap((canvasSize * dpr).toSize());
-    pixmap.setDevicePixelRatio(dpr);
-    pixmap.fill(Qt::transparent);
+    // Render a grayscale glyph mask on a transparent raster image first.
+    // Windows' subpixel text rasterization assumes an opaque backing surface;
+    // its RGB coverage must not become the alpha source for the glow.
+    QImage glyphImage((canvasSize * dpr).toSize(),
+                      QImage::Format_ARGB32_Premultiplied);
+    glyphImage.setDevicePixelRatio(dpr);
+    glyphImage.fill(Qt::transparent);
 
-    QPainter pixmapPainter(&pixmap);
+    QPainter pixmapPainter(&glyphImage);
     pixmapPainter.setRenderHint(QPainter::SmoothPixmapTransform);
-    pixmapPainter.setFont(font);
+    pixmapPainter.setRenderHint(QPainter::TextAntialiasing);
+    auto maskFont = font;
+    maskFont.setStyleStrategy(static_cast<QFont::StyleStrategy>(
+        maskFont.styleStrategy() | QFont::NoSubpixelAntialias));
+    pixmapPainter.setFont(maskFont);
     pixmapPainter.translate(pad, pad);
 
     const QRectF pixmapRect(QPointF{}, drawSize);
@@ -154,10 +162,8 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
                    centerVertically ? textRect.height() : pixmapRect.height());
     }
 
-    QPen pen;
     const QBrush brush = this->asBrush(userColor, nametagBoundingRect);
-    pen.setBrush(brush);
-    pixmapPainter.setPen(pen);
+    pixmapPainter.setPen(Qt::white);
 
     if (centerVertically)
     {
@@ -170,7 +176,12 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
         pixmapPainter.drawText(QPointF(nametagBoundingRect.left(), baseline),
                                nametagText);
     }
+    pixmapPainter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    pixmapPainter.fillRect(QRectF(-pad, -pad, canvasSize.width(),
+                                 canvasSize.height()), brush);
     pixmapPainter.end();
+    QPixmap pixmap = QPixmap::fromImage(std::move(glyphImage));
+    pixmap.setDevicePixelRatio(dpr);
 
     if (!this->getDropShadows().empty() &&
         getSettings()->displaySevenTVPaintShadows)

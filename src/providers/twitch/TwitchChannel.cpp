@@ -45,6 +45,8 @@
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "providers/twitch/ChannelPointReward.hpp"
 #include "providers/twitch/eventsub/Controller.hpp"
+#include "providers/twitch/eventsub/MessageBuilder.hpp"
+#include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/PubSubManager.hpp"
@@ -142,7 +144,7 @@ QString helixSendMessageErrorText(HelixSendMessageError error, QString message)
 {
     if (message.isEmpty())
     {
-        message = "(empty message)";
+        message = uiText("(empty message)");
     }
 
     switch (error)
@@ -150,21 +152,21 @@ QString helixSendMessageErrorText(HelixSendMessageError error, QString message)
         case HelixSendMessageError::DeliveryUnknown:
             return uiText("Message delivery to Twitch could not be confirmed. No automatic resend.");
         case HelixSendMessageError::MissingText:
-            return "You can't send an empty message.";
+            return uiText("You can't send an empty message.");
         case HelixSendMessageError::BadRequest:
-            return "Failed to send message: " + message;
+            return uiText("Failed to send message: %1").arg(uiText(message));
         case HelixSendMessageError::Forbidden:
-            return "You are not allowed to send messages in this channel.";
+            return uiText("You are not allowed to send messages in this channel.");
         case HelixSendMessageError::MessageTooLarge:
-            return "Your message was too long.";
+            return uiText("Your message was too long.");
         case HelixSendMessageError::UserMissingScope:
-            return "Missing required scope. Re-login with your account and "
-                   "try again.";
+            return uiText("Missing required scope. Re-login with your account and "
+                          "try again.");
         case HelixSendMessageError::Forwarded:
-            return message;
+            return uiText(message);
         case HelixSendMessageError::Unknown:
         default:
-            return "Unknown error: " + message;
+            return uiText("Unknown error: %1").arg(uiText(message));
     }
 }
 
@@ -731,6 +733,7 @@ TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
     this->bSignals_.emplace_back(
         getApp()->getAccounts()->twitch.currentUserChanged.connect(
             [this, clearPersonalAuthState] {
+                this->resetAutoModHeldNotices();
                 // Queued user actions belong to the former account; do not
                 // release them later under a different login.
                 this->slowQueue_.clear();
@@ -1152,7 +1155,7 @@ void TwitchChannel::refreshTwitchChannelEmotes(bool manualRefresh)
                     {
                         return;
                     }
-                    self->addSystemMessage("Failed to load follower emotes.");
+                    self->addSystemMessage(uiText("Failed to load follower emotes."));
                 });
         },
         [](const auto &error) {
@@ -1244,20 +1247,20 @@ void TwitchChannel::refreshFFZChannelEmotes(bool manualRefresh)
 void TwitchChannel::refreshBadgesProviders()
 {
     getApp()->getHomiesBadges()->loadHomiesBadges();
-    this->addSystemMessage("Homies badges reloaded.");
+    this->addSystemMessage(uiText("Homies badges reloaded."));
     getApp()->getFolhinhaBadges()->loadFolhinhaBadges();
-    this->addSystemMessage("FolhinhaBot badges reloaded.");
+    this->addSystemMessage(uiText("FolhinhaBot badges reloaded."));
     if (auto *badges = getApp()->getMoltorinoSupporterBadges())
     {
         badges->refreshNow();
-        this->addSystemMessage("Moltorino badges reloaded.");
+        this->addSystemMessage(uiText("Moltorino badges reloaded."));
     }
 }
 
 bool TwitchChannel::isSevenTVSnapshotDue() const
 {
     return !this->roomId().isEmpty() && getSettings()->enableSevenTVChannelEmotes &&
-           (!this->seventvSnapshotAttempt_.isValid() || this->seventvSnapshotAttempt_.hasExpired(90000));
+           (!this->seventvSnapshotAttempt_.isValid() || this->seventvSnapshotAttempt_.elapsed()>=60000);
 }
 
 void TwitchChannel::requestSevenTVSnapshot()
@@ -1690,7 +1693,7 @@ void TwitchChannel::showLoginMessage()
 
 void TwitchChannel::showAnonymousReadOnlyMessage()
 {
-    this->addSystemMessage("Anonymous channels are read only.");
+    this->addSystemMessage(uiText("Anonymous channels are read only."));
 }
 
 void TwitchChannel::roomIdChanged()
@@ -1736,7 +1739,7 @@ void TwitchChannel::checkOwnBan()
     {
         return;
     }
-    TwitchGql::getOwnChatBan(
+    TwitchGql::getChatBanStatus(
         this->roomId(), current->getUserId(), token.token,
         [weak = this->weakFromThis(), userId = current->getUserId()](
             bool banned) {
@@ -1939,7 +1942,7 @@ bool TwitchChannel::sendSpamMessageViaHelix(
             if (*sharedCallback)
             {
                 auto errorText = helixSendMessageErrorText(error, message);
-                if (isWarningAcknowledgeNotice(errorText))
+                if (isWarningAcknowledgeNotice(message))
                 {
                     channel->handleChatWarningNotice();
                 }
@@ -2217,6 +2220,7 @@ void TwitchChannel::setMod(bool value)
         {
             // Gained mod privileges - fetch the current pin
             this->refreshPinnedMessage();
+            this->restoreModerationLiftHistory();
         }
     }
 }
@@ -2564,8 +2568,8 @@ void TwitchChannel::pinMessage(const QString &messageId, int durationSeconds)
                 return;
             }
             shared->addSystemMessage(
-                "Failed to pin message: " +
-                normalizeMoltorinoAuthError("pinning messages", error));
+                uiText("Failed to pin message: %1").arg(
+                    uiText(normalizeMoltorinoAuthError("pinning messages", error))));
         });
 }
 
@@ -2583,7 +2587,7 @@ void TwitchChannel::unpinMessage()
     auto pinGuard = this->accessPinnedMessage();
     if (!pinGuard->has_value())
     {
-        this->addSystemMessage("No message is currently pinned to unpin.");
+        this->addSystemMessage(uiText("No message is currently pinned to unpin."));
         return;
     }
     QString pinId = (*pinGuard)->pinId;
@@ -2598,8 +2602,8 @@ void TwitchChannel::unpinMessage()
                 return;
             }
             shared->addSystemMessage(
-                "Failed to unpin message: " +
-                normalizeMoltorinoAuthError("unpinning messages", error));
+                uiText("Failed to unpin message: %1").arg(
+                    uiText(normalizeMoltorinoAuthError("unpinning messages", error))));
         });
 }
 
@@ -2631,8 +2635,8 @@ void TwitchChannel::keepPinned()
                 return;
             }
             shared->addSystemMessage(
-                "Failed to keep message pinned: " +
-                normalizeMoltorinoAuthError("changing pin duration", error));
+                uiText("Failed to keep message pinned: %1").arg(
+                    uiText(normalizeMoltorinoAuthError("changing pin duration", error))));
         });
 }
 
@@ -3210,11 +3214,67 @@ void TwitchChannel::loadRecentMessages()
 void TwitchChannel::finishRecentMessages()
 {
     this->loadingRecentMessages_.clear();
+    this->restoreModerationLiftHistory();
     if (auto pending = std::exchange(this->pendingReconnectHistory_, {});
         pending && !isAppAboutToQuit())
     {
         this->loadRecentMessagesReconnect(*pending);
     }
+}
+
+void TwitchChannel::restoreModerationLiftHistory()
+{
+    if (getApp()->isTest() || isAppAboutToQuit() || this->loadingRecentMessages_.test() ||
+        !getSettings()->loadTwitchMessageHistoryOnConnect || !this->hasModRights())
+        return;
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    if (!account || account->isAnon())
+        return;
+    const auto name = eventsub::liftHistory::fileName(account->getUserId(), this->roomId());
+    if (name.isEmpty())
+        return;
+    const auto rows = eventsub::liftHistory::read(getApp()->getPaths().cacheFilePath(name), QDateTime::currentDateTimeUtc());
+    QSet<QString> existing;
+    for (const auto &message : this->getMessageSnapshot())
+    {
+        if (!message->id.isEmpty())
+            existing.insert(message->id);
+    }
+    std::vector<MessagePtr> messages;
+    for (const auto &record : rows)
+    {
+        const auto id = record.value("id").toString();
+        if (existing.contains(id))
+            continue;
+        eventsub::EventSubMessageBuilder builder(this, eventsub::liftHistory::time(record).toLocalTime());
+        builder->flags.set(MessageFlag::ModerationAction, MessageFlag::Untimeout, MessageFlag::RecentMessage);
+        builder->id = id;
+        builder->loginName = record.value("actor").toString();
+        builder->timeoutUser = record.value("target").toString();
+        builder->timeoutUserID = record.value("targetId").toString();
+        QString text;
+        const auto appendUser = [&](const QString &login, const QString &displayName, bool trailing) {
+            auto *el = builder.emplace<MentionElement>(displayName.isEmpty() ? login : displayName,
+                login, MessageColor::System, this->getUserColor(login));
+            el->setTrailingSpace(trailing);
+            text += login;
+            if (trailing)
+                text += u' ';
+        };
+        appendUser(builder->loginName, record.value("actorName").toString(), true);
+        builder.emplaceSystemTextAndUpdate(uiText(record.value("kind").toString() == QStringLiteral("unban") ? "unbanned" : "untimedout"), text);
+        const auto source = record.value("source").toString();
+        appendUser(builder->timeoutUser, record.value("targetName").toString(), !source.isEmpty());
+        if (!source.isEmpty())
+        {
+            builder.emplaceSystemTextAndUpdate(uiText("in"), text);
+            appendUser(source, record.value("sourceName").toString(), false);
+        }
+        builder.emplaceSystemTextAndUpdate(".", text);
+        builder.setMessageAndSearchText(text);
+        messages.push_back(builder.release());
+    }
+    this->fillInMissingMessages(messages);
 }
 
 void TwitchChannel::loadRecentMessagesReconnect(HistoryRange range)
@@ -4248,7 +4308,7 @@ void TwitchChannel::createClip(const QString &title,
         return;
     }
 
-    this->addSystemMessage("Creating clip...");
+    this->addSystemMessage(uiText("Creating clip..."));
     this->isClipCreationInProgress = true;
 
     getHelix()->createClip(
@@ -4256,7 +4316,7 @@ void TwitchChannel::createClip(const QString &title,
         // successCallback
         [this](const HelixClip &clip) {
             MessageBuilder builder;
-            QString text(
+            QString text = uiText(
                 "Clip created! Copy link to clipboard or edit it in browser.");
             builder.message().messageText = text;
             builder.message().searchText = text;
@@ -4264,21 +4324,21 @@ void TwitchChannel::createClip(const QString &title,
 
             builder.emplace<TimestampElement>();
             // text
-            builder.emplace<TextElement>("Clip created!",
+            builder.emplace<TextElement>(uiText("Clip created!"),
                                          MessageElementFlag::Text,
                                          MessageColor::System);
             // clip link
             builder
-                .emplace<TextElement>("Copy link to clipboard",
+                .emplace<TextElement>(uiText("Copy link to clipboard"),
                                       MessageElementFlag::Text,
                                       MessageColor::Link)
                 ->setLink(Link(Link::CopyToClipboard, CLIPS_LINK.arg(clip.id)));
             // separator text
-            builder.emplace<TextElement>("or", MessageElementFlag::Text,
+            builder.emplace<TextElement>(uiText("or"), MessageElementFlag::Text,
                                          MessageColor::System);
             // edit link
             builder
-                .emplace<TextElement>("edit it in browser.",
+                .emplace<TextElement>(uiText("edit it in browser."),
                                       MessageElementFlag::Text,
                                       MessageColor::Link)
                 ->setLink(Link(Link::Url, clip.editUrl));
@@ -4297,49 +4357,49 @@ void TwitchChannel::createClip(const QString &title,
             {
                 case HelixClipError::ClipsUnavailable: {
                     builder.emplace<TextElement>(
-                        CLIPS_FAILURE_CLIPS_UNAVAILABLE_TEXT.arg(errorMessage),
+                        uiText(CLIPS_FAILURE_CLIPS_UNAVAILABLE_TEXT).arg(errorMessage),
                         MessageElementFlag::Text, MessageColor::System);
                     text =
-                        CLIPS_FAILURE_CLIPS_UNAVAILABLE_TEXT.arg(errorMessage);
+                        uiText(CLIPS_FAILURE_CLIPS_UNAVAILABLE_TEXT).arg(errorMessage);
                 }
                 break;
 
                 case HelixClipError::ClipsDisabled: {
                     builder.emplace<TextElement>(
-                        CLIPS_FAILURE_CLIPS_DISABLED_TEXT,
+                        uiText(CLIPS_FAILURE_CLIPS_DISABLED_TEXT),
                         MessageElementFlag::Text, MessageColor::System);
-                    text = CLIPS_FAILURE_CLIPS_DISABLED_TEXT;
+                    text = uiText(CLIPS_FAILURE_CLIPS_DISABLED_TEXT);
                 }
                 break;
 
                 case HelixClipError::ClipsRestricted: {
                     builder.emplace<TextElement>(
-                        CLIPS_FAILURE_CLIPS_RESTRICTED_TEXT,
+                        uiText(CLIPS_FAILURE_CLIPS_RESTRICTED_TEXT),
                         MessageElementFlag::Text, MessageColor::System);
-                    text = CLIPS_FAILURE_CLIPS_RESTRICTED_TEXT;
+                    text = uiText(CLIPS_FAILURE_CLIPS_RESTRICTED_TEXT);
                 }
                 break;
 
                 case HelixClipError::ClipsRestrictedCategory: {
                     builder.emplace<TextElement>(
-                        CLIPS_FAILURE_CLIPS_RESTRICTED_CATEGORY_TEXT,
+                        uiText(CLIPS_FAILURE_CLIPS_RESTRICTED_CATEGORY_TEXT),
                         MessageElementFlag::Text, MessageColor::System);
-                    text = CLIPS_FAILURE_CLIPS_RESTRICTED_CATEGORY_TEXT;
+                    text = uiText(CLIPS_FAILURE_CLIPS_RESTRICTED_CATEGORY_TEXT);
                 }
                 break;
 
                 case HelixClipError::UserNotAuthenticated: {
                     builder.emplace<TextElement>(
-                        CLIPS_FAILURE_NOT_AUTHENTICATED_TEXT,
+                        uiText(CLIPS_FAILURE_NOT_AUTHENTICATED_TEXT),
                         MessageElementFlag::Text, MessageColor::System);
                     builder
-                        .emplace<TextElement>(LOGIN_PROMPT_TEXT,
+                        .emplace<TextElement>(uiText(LOGIN_PROMPT_TEXT),
                                               MessageElementFlag::Text,
                                               MessageColor::Link)
                         ->setLink(ACCOUNTS_LINK);
                     text = QString("%1 %2").arg(
-                        CLIPS_FAILURE_NOT_AUTHENTICATED_TEXT,
-                        LOGIN_PROMPT_TEXT);
+                        uiText(CLIPS_FAILURE_NOT_AUTHENTICATED_TEXT),
+                        uiText(LOGIN_PROMPT_TEXT));
                 }
                 break;
 
@@ -4347,9 +4407,9 @@ void TwitchChannel::createClip(const QString &title,
                 case HelixClipError::Unknown:
                 default: {
                     builder.emplace<TextElement>(
-                        CLIPS_FAILURE_UNKNOWN_ERROR_TEXT.arg(errorMessage),
+                        uiText(CLIPS_FAILURE_UNKNOWN_ERROR_TEXT).arg(errorMessage),
                         MessageElementFlag::Text, MessageColor::System);
-                    text = CLIPS_FAILURE_UNKNOWN_ERROR_TEXT.arg(errorMessage);
+                    text = uiText(CLIPS_FAILURE_UNKNOWN_ERROR_TEXT).arg(errorMessage);
                 }
                 break;
             }
@@ -4383,45 +4443,44 @@ void TwitchChannel::deleteMessagesAs(const QString &messageID,
                 return;
             }
 
-            QString errorMessage = QString("Failed to delete chat messages - ");
+            QString errorMessage = uiText("Failed to delete chat messages - ");
 
             switch (error)
             {
                 case HelixDeleteChatMessagesError::UserMissingScope: {
-                    errorMessage +=
+                    errorMessage += uiText(
                         "Missing required scope. Re-login with your "
-                        "account and try again.";
+                        "account and try again.");
                 }
                 break;
 
                 case HelixDeleteChatMessagesError::UserNotAuthorized: {
-                    errorMessage +=
-                        "you don't have permission to perform that action.";
+                    errorMessage += uiText("You don't have permission to perform that action.");
                 }
                 break;
 
                 case HelixDeleteChatMessagesError::MessageUnavailable: {
                     // Override default message prefix to match with IRC message format
                     errorMessage =
-                        QString("The message %1 does not exist, was deleted, "
+                        uiText("The message %1 does not exist, was deleted, "
                                 "or is too old to be deleted.")
                             .arg(messageID);
                 }
                 break;
 
                 case HelixDeleteChatMessagesError::UserNotAuthenticated: {
-                    errorMessage += "you need to re-authenticate.";
+                    errorMessage += uiText("You need to re-authenticate.");
                 }
                 break;
 
                 case HelixDeleteChatMessagesError::Forwarded: {
-                    errorMessage += message;
+                    errorMessage += uiText(message);
                 }
                 break;
 
                 case HelixDeleteChatMessagesError::Unknown:
                 default: {
-                    errorMessage += "An unknown error has occurred.";
+                    errorMessage += uiText("An unknown error has occurred.");
                 }
                 break;
             }
@@ -6390,9 +6449,9 @@ void TwitchChannel::refreshChatWarningIfStale(bool force, bool notifyOnError)
                 if (shouldNotify)
                 {
                     shared->addSystemMessage(
-                        "Failed to load warning: " +
-                        normalizeMoltorinoAuthError("viewing Twitch warnings",
-                                                    error));
+                        uiText("Failed to load warning: %1").arg(
+                            uiText(normalizeMoltorinoAuthError("viewing Twitch warnings",
+                                                               error))));
                 }
             });
         });
@@ -6450,9 +6509,9 @@ void TwitchChannel::acknowledgeChatWarning()
 
                 shared->chatWarningAckInFlight_.store(false);
                 shared->addSystemMessage(
-                    "Failed to acknowledge warning: " +
-                    normalizeMoltorinoAuthError("acknowledging Twitch warnings",
-                                                error));
+                    uiText("Failed to acknowledge warning: %1").arg(
+                        uiText(normalizeMoltorinoAuthError("acknowledging Twitch warnings",
+                                                           error))));
                 shared->showPendingChatWarningIfVisible();
             });
         });

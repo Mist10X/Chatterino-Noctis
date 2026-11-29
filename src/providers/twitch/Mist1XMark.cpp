@@ -244,32 +244,7 @@ bool isMarked(QStringView nonce)
 
 void remember(const QString &userID)
 {
-    if (userID.isEmpty())
-    {
-        return;
-    }
-    auto &k = known();
-    bool queue = false;
-    {
-        QMutexLocker lock(&k.mutex);
-        loadLocked(k);
-        const auto now = QDateTime::currentSecsSinceEpoch();
-        const auto previous = k.lastSeen.value(userID, 0);
-        k.lastSeen.insert(userID, now);
-        // a new person, or a day since the stored time: write it down
-        if (k.disk && (previous == 0 || now - previous > 24 * 60 * 60) &&
-            !k.saveQueued)
-        {
-            k.saveQueued = true;
-            queue = true;
-        }
-    }
-    if (queue && QCoreApplication::instance() != nullptr)
-    {
-        QTimer::singleShot(5000, QCoreApplication::instance(), [] {
-            save();
-        });
-    }
+    Q_UNUSED(userID);
 }
 
 bool isKnown(const QString &userID)
@@ -349,18 +324,16 @@ void startOnline()
         return;
     }
     started = true;
-    fetchIds();
     sayHello();
-    auto *ids = new QTimer(QCoreApplication::instance());
-    QObject::connect(ids, &QTimer::timeout, [] {
-        fetchIds();
-    });
-    ids->start(IDS_EVERY_MS);
     auto *hello = new QTimer(QCoreApplication::instance());
     QObject::connect(hello, &QTimer::timeout, [] {
         sayHello();
     });
     hello->start(HELLO_EVERY_MS);
+    getSettings()->mist1xShareId.connect([](bool enabled) {
+        if (enabled)
+            sayHello();
+    }, false);
     std::ignore = app->getAccounts()->twitch.currentUserChanged.connect([] {
         QTimer::singleShot(2000, QCoreApplication::instance(), [] {
             sayHello();
@@ -370,14 +343,7 @@ void startOnline()
 
 std::optional<EmotePtr> badgeFor(const QString &userID)
 {
-    if (!getSettings()->mist1xShowBadge || !isKnown(userID))
-    {
-        return std::nullopt;
-    }
-    if (auto value = badge())
-    {
-        return value;
-    }
+    Q_UNUSED(userID);
     return std::nullopt;
 }
 

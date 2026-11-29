@@ -1,6 +1,7 @@
 #include "controllers/commands/builtin/twitch/ModVipActions.hpp"
 
 #include "common/Channel.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/commands/CommandContext.hpp"
 #include "providers/moltorino/MoltorinoAuth.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
@@ -78,13 +79,12 @@ ModVipActionInfo actionInfo(ModVipAction action)
 
 QString permissionMessage()
 {
-    return QStringLiteral(
-        "This action needs broadcaster or lead mod permission.");
+    return uiText("This action needs broadcaster or lead mod permission.");
 }
 
 QString broadcasterPermissionMessage()
 {
-    return QStringLiteral("This action needs the broadcaster account.");
+    return uiText("This action needs the broadcaster account.");
 }
 
 QString normalizeGqlRoleError(ModVipAction action, const QString &target,
@@ -116,12 +116,12 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
         case ModVipAction::AddModerator:
             if (upper.contains("ALREADY") && upper.contains("MOD"))
             {
-                return QString("%1 is already a moderator of this channel.")
+                return uiText("%1 is already a moderator of this channel.")
                     .arg(target);
             }
             if (upper.contains("VIP"))
             {
-                return QString("%1 is currently a VIP, \"/unvip\" them and "
+                return uiText("%1 is currently a VIP, \"/unvip\" them and "
                                "retry this command.")
                     .arg(target);
             }
@@ -131,7 +131,7 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
             if ((upper.contains("NOT") || upper.contains("MISSING")) &&
                 upper.contains("MOD"))
             {
-                return QString("%1 is not a moderator of this channel.")
+                return uiText("%1 is not a moderator of this channel.")
                     .arg(target);
             }
             break;
@@ -139,12 +139,12 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
         case ModVipAction::AddVIP:
             if (upper.contains("ALREADY") && upper.contains("VIP"))
             {
-                return QString("%1 is already a VIP of this channel.")
+                return uiText("%1 is already a VIP of this channel.")
                     .arg(target);
             }
             if (upper.contains("MODERATOR") || upper.contains("TARGET_IS_MOD"))
             {
-                return QString("%1 is currently a moderator. Remove moderator "
+                return uiText("%1 is currently a moderator. Remove moderator "
                                "status before adding VIP.")
                     .arg(target);
             }
@@ -154,15 +154,14 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
             if ((upper.contains("NOT") || upper.contains("MISSING")) &&
                 upper.contains("VIP"))
             {
-                return QString("%1 is not a VIP of this channel.").arg(target);
+                return uiText("%1 is not a VIP of this channel.").arg(target);
             }
             break;
 
         case ModVipAction::AddLeadModerator:
             if (upper.contains("ALREADY") || upper.contains("ROLE_ASSIGNED"))
             {
-                return QString(
-                           "%1 is already a lead moderator of this channel.")
+                return uiText("%1 is already a lead moderator of this channel.")
                     .arg(target);
             }
             break;
@@ -174,7 +173,7 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
                  (upper.contains("LEAD") || upper.contains("ROLE") ||
                   upper.contains("MOD"))))
             {
-                return QString("%1 is not a lead moderator of this channel.")
+                return uiText("%1 is not a lead moderator of this channel.")
                     .arg(target);
             }
             break;
@@ -183,7 +182,7 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
             if ((upper.contains("ALREADY") || upper.contains("EXISTS")) &&
                 upper.contains("EDITOR"))
             {
-                return QString("%1 is already an editor of this channel.")
+                return uiText("%1 is already an editor of this channel.")
                     .arg(target);
             }
             break;
@@ -193,13 +192,13 @@ QString normalizeGqlRoleError(ModVipAction action, const QString &target,
                  upper.contains("DOES_NOT_EXIST")) &&
                 upper.contains("EDITOR"))
             {
-                return QString("%1 is not an editor of this channel.")
+                return uiText("%1 is not an editor of this channel.")
                     .arg(target);
             }
             break;
     }
 
-    return normalized;
+    return uiText(normalized);
 }
 
 void runGqlRoleMutation(ModVipAction action, const QString &channelId,
@@ -264,13 +263,13 @@ QString successMessage(ModVipAction action, const QString &target)
     switch (action)
     {
         case ModVipAction::AddLeadModerator:
-            return QString("Added %1 as lead moderator.").arg(target);
+            return uiText("Added %1 as lead moderator.").arg(target);
         case ModVipAction::RemoveLeadModerator:
-            return QString("Removed lead moderator from %1.").arg(target);
+            return uiText("Removed lead moderator from %1.").arg(target);
         case ModVipAction::AddEditor:
-            return QString("Added %1 as editor.").arg(target);
+            return uiText("Added %1 as editor.").arg(target);
         case ModVipAction::RemoveEditor:
-            return QString("Removed editor from %1.").arg(target);
+            return uiText("Removed editor from %1.").arg(target);
         default:
             return {};
     }
@@ -281,17 +280,15 @@ QString usageForAction(ModVipAction action)
     switch (action)
     {
         case ModVipAction::AddLeadModerator:
-            return QStringLiteral("Usage: \"/leadmod <username>\" - Grant lead "
+            return uiText("Usage: \"/leadmod <username>\" - Grant lead "
                                   "moderator status.");
         case ModVipAction::RemoveLeadModerator:
-            return QStringLiteral("Usage: \"/unleadmod <username>\" - Revoke "
+            return uiText("Usage: \"/unleadmod <username>\" - Revoke "
                                   "lead moderator status.");
         case ModVipAction::AddEditor:
-            return QStringLiteral(
-                "Usage: \"/editor <username>\" - Add a channel editor.");
+            return uiText("Usage: \"/editor <username>\" - Add a channel editor.");
         case ModVipAction::RemoveEditor:
-            return QStringLiteral(
-                "Usage: \"/uneditor <username>\" - Remove a channel editor.");
+            return uiText("Usage: \"/uneditor <username>\" - Remove a channel editor.");
         default:
             return {};
     }
@@ -311,7 +308,7 @@ void addRoleFailureMessage(const ChannelPtr &channel, ModVipAction action,
         {
             const auto info = actionInfo(action);
             channel->addSystemMessage(
-                info.failurePrefix +
+                uiText(info.failurePrefix) +
                 normalizeGqlRoleError(action, target, error));
         }
     });
@@ -348,7 +345,7 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "This role command only works in Twitch channels.");
+            uiText("This role command only works in Twitch channels."));
         return "";
     }
 
@@ -362,7 +359,7 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
     if (channelId.isEmpty())
     {
         ctx.channel->addSystemMessage(
-            "Channel ID is still loading. Try again in a moment.");
+            uiText("Channel ID is still loading. Try again in a moment."));
         return "";
     }
 
@@ -400,7 +397,7 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
         if (!twitchUserNameRegexp().match(targetLogin).hasMatch())
         {
             ctx.channel->addSystemMessage(
-                QString("Invalid Twitch username: %1").arg(targetLogin));
+                uiText("Invalid Twitch username: %1").arg(targetLogin));
             return "";
         }
     }
@@ -412,7 +409,7 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
             if (targetUserId == channelId)
             {
                 ctx.channel->addSystemMessage(
-                    "The broadcaster already owns the channel.");
+                    uiText("The broadcaster already owns the channel."));
                 return "";
             }
 
@@ -431,7 +428,7 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
                         if (channel != nullptr)
                         {
                             channel->addSystemMessage(
-                                QString("Could not look up user: %1.")
+                                uiText("Could not look up user: %1.")
                                     .arg(targetLogin));
                         }
                     });
@@ -444,7 +441,7 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
                         if (channel != nullptr)
                         {
                             channel->addSystemMessage(
-                                "The broadcaster already owns the channel.");
+                                uiText("The broadcaster already owns the channel."));
                         }
                     });
                     return;
@@ -464,14 +461,14 @@ QString runElevatedRoleCommand(const CommandContext &ctx, ModVipAction action)
 
     if (targetLogin.isEmpty())
     {
-        ctx.channel->addSystemMessage("This command needs a Twitch username.");
+        ctx.channel->addSystemMessage(uiText("This command needs a Twitch username."));
         return "";
     }
 
     if (targetLogin.compare(channelName, Qt::CaseInsensitive) == 0)
     {
         ctx.channel->addSystemMessage(
-            "The broadcaster already owns the channel.");
+            uiText("The broadcaster already owns the channel."));
         return "";
     }
 
@@ -499,7 +496,7 @@ bool tryRunModVipActionWithLeadModGql(const CommandContext &ctx,
     if (ctx.twitchChannel->roomId().isEmpty())
     {
         ctx.channel->addSystemMessage(
-            "Channel ID is still loading. Try again in a moment.");
+            uiText("Channel ID is still loading. Try again in a moment."));
         return true;
     }
 

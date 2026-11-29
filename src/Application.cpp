@@ -1,5 +1,8 @@
 #include "Application.hpp"
 #include "providers/twitch/Mist1XMark.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#endif
 
 #include "common/Args.hpp"
 #include "common/Channel.hpp"
@@ -319,6 +322,9 @@ void Application::initialize(Settings &settings, const Paths &paths)
     this->folhinhaBadges->loadFolhinhaBadges();
     this->twitchBadges->loadTwitchBadges();
     mist1xmark::startOnline();
+#ifdef NOCTIS_PUBLIC_RELAY
+    noctis::startPublicServerAccess();
+#endif
 
 #ifdef CHATTERINO_HAVE_PLUGINS
     this->plugins->initialize(settings);

@@ -16,11 +16,14 @@
 #include "providers/twitch/eventsub/Controller.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "providers/twitch/eventsub/MessageHandlers.hpp"
+#include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
 #include "providers/twitch/PubSubManager.hpp"
+#include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "singletons/Settings.hpp"
+#include "singletons/Paths.hpp"
 #include "singletons/StreamerMode.hpp"
 #include "singletons/WindowManager.hpp"
 #include "util/Helpers.hpp"
@@ -312,7 +315,51 @@ void Connection::onChannelModerate(
                 builder->loginName = payload.event.moderatorUserLogin.qt();
                 makeModerateMessage(builder, payload.event, action);
                 auto msg = builder.release();
-                if constexpr (std::is_same_v<Action, channel_moderate::Mod>)
+                if constexpr (std::is_base_of_v<channel_moderate::Unban, Action> ||
+                              std::is_base_of_v<channel_moderate::Untimeout, Action>)
+                {
+                    const auto eventId = QString::fromStdString(metadata.messageID);
+                    const auto accountId = this->twitchUserID;
+                    const auto room = payload.event.broadcasterUserID.qt();
+                    const auto &event = payload.event;
+                    const auto id = eventId.isEmpty() ? QString{} : QStringLiteral("eventsub-lift:") + eventId;
+                    QJsonObject record{{"id", id}, {"time", now.toUTC().toString(Qt::ISODateWithMs)},
+                        {"kind", std::is_base_of_v<channel_moderate::Unban, Action> ? QStringLiteral("unban") : QStringLiteral("untimeout")},
+                        {"actor", event.moderatorUserLogin.qt()}, {"actorName", event.moderatorUserName.qt()},
+                        {"targetId", action.userID.qt()}, {"target", action.userLogin.qt()}, {"targetName", action.userName.qt()}};
+                    if (event.isFromSharedChat())
+                    {
+                        record.insert("source", event.sourceBroadcasterUserLogin->qt());
+                        record.insert("sourceName", event.sourceBroadcasterUserName->qt());
+                    }
+                    runInGuiThread([channelPtr, msg, record, accountId, room, id] {
+                        auto *source = dynamic_cast<TwitchChannel *>(channelPtr.get());
+                        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+                        if (!source || source->isEmpty())
+                            return;
+                        // Keep the established live-display path for events without
+                        // a bound subscription (including snapshot fixtures). Only
+                        // confirmed account/room deliveries receive a persistent ID.
+                        if (accountId.isEmpty())
+                        {
+                            source->addMessage(msg, MessageContext::Original);
+                            return;
+                        }
+                        if (!account || account->isAnon() || account->getUserId() != accountId ||
+                            source->roomId() != room)
+                            return;
+                        msg->id = id;
+                        const auto name = liftHistory::fileName(accountId, room);
+                        if (!id.isEmpty() && !name.isEmpty() && !getApp()->isTest())
+                        {
+                            if (!liftHistory::append(getApp()->getPaths().cacheFilePath(name), record, QDateTime::currentDateTimeUtc()))
+                                qCWarning(LOG) << "Failed to save moderation lift history";
+                        }
+                        if (id.isEmpty() || !source->findMessageByID(id))
+                            source->addMessage(msg, MessageContext::Original);
+                    });
+                }
+                else if constexpr (std::is_same_v<Action, channel_moderate::Mod>)
                 {
                     const auto key =
                         roleEventKey(payload.event, action.userLogin);
@@ -504,11 +551,9 @@ void Connection::onChannelChatUserMessageHold(
     const lib::messages::Metadata &metadata,
     const lib::payload::channel_chat_user_message_hold::v1::Payload &payload)
 {
-    auto *channel = dynamic_cast<TwitchChannel *>(
-        getApp()
-            ->getTwitch()
-            ->getChannelOrEmpty(payload.event.broadcasterUserLogin.qt())
-            .get());
+    auto channel = std::dynamic_pointer_cast<TwitchChannel>(
+        getApp()->getTwitch()->getChannelOrEmpty(
+            payload.event.broadcasterUserLogin.qt()));
     if (!channel || channel->isEmpty())
     {
         qCDebug(LOG) << "Channel Chat User Message Hold for broadcaster we're "
@@ -518,10 +563,12 @@ void Connection::onChannelChatUserMessageHold(
     }
 
     auto time = chronoToQDateTime(metadata.messageTimestamp);
-    auto message = makeUserMessageHeldMessage(channel, time, payload.event);
+    auto message = makeUserMessageHeldMessage(channel.get(), time, payload.event);
 
-    runInGuiThread([channel, message] {
-        channel->addMessage(message, MessageContext::Original);
+    runInGuiThread([channel, message, userId = payload.event.userID.qt()] {
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        if (account && !account->isAnon() && account->getUserId() == userId)
+            channel->addMessage(message, MessageContext::Original);
     });
 }
 

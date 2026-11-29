@@ -14,6 +14,8 @@ namespace chatterino {
 QString formatTime(int totalSeconds, int components = 4);
 QString formatTime(const QString &totalSecondsString, int components = 4);
 QString formatTime(std::chrono::seconds totalSeconds, int components = 4);
+/// Human-readable duration using the selected UI language.
+QString formatUiTime(int totalSeconds, int components = 4);
 
 QString formatDurationExact(std::chrono::seconds seconds);
 

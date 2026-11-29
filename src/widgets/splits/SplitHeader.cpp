@@ -43,20 +43,28 @@
 #include "widgets/dialogs/ChannelManagementDialog.hpp"
 #include "widgets/dialogs/PredictionDialog.hpp"
 #include "widgets/dialogs/SettingsDialog.hpp"
+#include "widgets/dialogs/MoltorinoDialogTheme.hpp"
 #include "widgets/helper/CommonTexts.hpp"
+#include "widgets/helper/ChannelAvatarLabel.hpp"
 #include "widgets/Label.hpp"
 #include "widgets/splits/Split.hpp"
 #include "widgets/splits/SplitContainer.hpp"
 #include "widgets/TooltipWidget.hpp"
 
 #include <QDrag>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QFormLayout>
 #include <QHBoxLayout>
-#include <QInputDialog>
+#include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPainter>
 #include <QPointer>
+#include <QSignalBlocker>
+#include <QVBoxLayout>
 
 #include <cmath>
 #include <ranges>
@@ -111,6 +119,246 @@ QString formatRoomModeDuration(std::chrono::seconds duration)
         default: return uiText("%1 s").arg(value);
     }
 }
+
+class ChatModesDialog final : public QDialog
+{
+public:
+    ChatModesDialog(std::shared_ptr<TwitchChannel> channel, Split *split)
+        : QDialog(split, Qt::Window)
+        , channel_(std::move(channel))
+        , split_(split)
+        , actor_(getApp()->getAccounts()->twitch.getCurrent()->getUserId())
+        , room_(this->channel_->roomId())
+    {
+        this->setObjectName("NoctisChatModesDialog");
+        this->setAttribute(Qt::WA_DeleteOnClose);
+        this->setWindowTitle(uiText("Chat modes"));
+        this->setFont(getApp()->getFonts()->getFont(
+            FontStyle::UiTabs, std::max(1.F, getSettings()->getClampedUiScale())));
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(14, 14, 14, 14);
+        layout->setSpacing(12);
+
+        auto *identity = new QHBoxLayout;
+        auto *name = new QLabel(this->channel_->getName(), this);
+        name->setTextFormat(Qt::PlainText);
+        name->setFont(getApp()->getFonts()->getFont(
+            FontStyle::UiMediumBold, std::max(1.F, getSettings()->getClampedUiScale())));
+        auto *avatar = new ChannelAvatarLabel(name, this);
+        avatar->setChannel(this->channel_->getName());
+        identity->addWidget(avatar);
+        identity->addWidget(name);
+        identity->addStretch(1);
+        layout->addLayout(identity);
+
+        this->controls_ = new QWidget(this);
+        this->controls_->setObjectName("ChatModeControls");
+        auto *form = new QFormLayout(this->controls_);
+        form->setContentsMargins(12, 10, 12, 10);
+        form->setHorizontalSpacing(18);
+        form->setVerticalSpacing(12);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        this->sub_ = new QCheckBox(uiText("Subscriber only"), this->controls_);
+        this->emote_ = new QCheckBox(uiText("Emote only"), this->controls_);
+        this->unique_ = new QCheckBox(uiText("Unique chat (R9K)"), this->controls_);
+        form->addRow(this->sub_);
+        form->addRow(this->emote_);
+        form->addRow(this->unique_);
+        this->slow_ = new QComboBox(this->controls_);
+        this->followers_ = new QComboBox(this->controls_);
+        this->slow_->setObjectName("ChatModeSlow");
+        this->followers_->setObjectName("ChatModeFollowers");
+        this->slow_->addItem(uiText("Off"), 0);
+        for (const auto seconds : {3, 5, 10, 15, 20, 30, 45, 60, 90, 120})
+            this->slow_->addItem(formatRoomModeDuration(std::chrono::seconds{seconds}), seconds);
+        this->followers_->addItem(uiText("Off"), -1);
+        this->followers_->addItem(uiText("No minimum follow time"), 0);
+        for (const auto minutes : {1, 5, 10, 15, 30, 60, 120, 360, 720, 1440,
+                                   10080, 43200, 129600})
+            this->followers_->addItem(formatRoomModeDuration(std::chrono::minutes{minutes}), minutes);
+        form->addRow(uiText("Slow mode"), this->slow_);
+        form->addRow(uiText("Followers only"), this->followers_);
+        layout->addWidget(this->controls_);
+        this->status_ = new QLabel(this);
+        this->status_->setObjectName("SecondaryText");
+        this->status_->setMinimumHeight(this->fontMetrics().height() * 2 + 4);
+        this->status_->setWordWrap(true);
+        layout->addWidget(this->status_);
+        this->status_->setText(uiText("Changes take effect immediately."));
+        installMoltorinoDialogTheme(this, [this] {
+            this->setStyleSheet(moltorinoDialogStyleSheet() + QStringLiteral(R"(
+                QWidget#ChatModeControls {
+                    background: palette(base);
+                    border: 1px solid palette(mid);
+                    border-radius: 8px;
+                }
+                QComboBox {
+                    background: palette(window);
+                    border: 1px solid palette(mid);
+                    border-radius: 5px;
+                    padding: 5px 24px 5px 9px;
+                }
+                QComboBox:hover, QComboBox:focus { border-color: palette(link); }
+                QComboBox::drop-down { border: none; width: 24px; }
+                QComboBox::down-arrow {
+                    image: url(:/buttons/settings-chevron.svg);
+                    width: 12px; height: 12px;
+                }
+                QCheckBox { spacing: 9px; }
+                QCheckBox::indicator {
+                    width: 15px; height: 15px;
+                    background: palette(window);
+                    border: 1px solid palette(placeholder-text);
+                    border-radius: 4px;
+                }
+                QCheckBox::indicator:hover { border-color: palette(link); }
+                QCheckBox::indicator:checked {
+                    background: palette(highlight);
+                    border-color: palette(link);
+                    image: url(:/buttons/menu-check-%1.svg);
+                }
+                QComboBox QAbstractItemView {
+                    background: palette(base);
+                    border: 1px solid palette(mid);
+                    padding: 3px;
+                }
+            )").arg(getTheme()->isLightTheme() ? "light" : "dark"));
+        });
+        this->refresh();
+        this->connections_.managedConnect(this->channel_->roomModesChanged, [this] {
+            ++this->revision_;
+            this->refresh();
+        });
+        QObject::connect(this->sub_, &QCheckBox::clicked, this,
+                         [this](bool on) { this->change(Mode::Sub, on); });
+        QObject::connect(this->emote_, &QCheckBox::clicked, this,
+                         [this](bool on) { this->change(Mode::Emote, on); });
+        QObject::connect(this->unique_, &QCheckBox::clicked, this,
+                         [this](bool on) { this->change(Mode::Unique, on); });
+        QObject::connect(this->slow_, qOverload<int>(&QComboBox::activated), this,
+                         [this](int) { this->change(Mode::Slow, this->slow_->currentData().toInt()); });
+        QObject::connect(this->followers_, qOverload<int>(&QComboBox::activated), this,
+                         [this](int) { this->change(Mode::Followers, this->followers_->currentData().toInt()); });
+        this->setMinimumWidth(this->sizeHint().width());
+        this->adjustSize();
+    }
+
+    bool validContext() const
+    {
+        const auto actor = getApp()->getAccounts()->twitch.getCurrent();
+        return this->split_ && this->split_->getModerationMode() &&
+               this->split_->getSelectedChannel() == this->channel_ &&
+               !this->room_.isEmpty() && this->room_ == this->channel_->roomId() &&
+               this->channel_->hasModRights() && !actor->isAnon() &&
+               actor->getUserId() == this->actor_;
+    }
+
+private:
+    enum class Mode { Sub, Emote, Unique, Slow, Followers };
+
+    void apply(bool sub, bool emote, bool unique, int slow, int followers)
+    {
+        this->sub_->setChecked(sub);
+        this->emote_->setChecked(emote);
+        this->unique_->setChecked(unique);
+        auto setDuration = [](QComboBox *combo, int value, bool minutes) {
+            auto index = combo->findData(value);
+            if (index < 0)
+            {
+                combo->addItem(formatRoomModeDuration(
+                    minutes ? std::chrono::seconds(std::chrono::minutes{value})
+                            : std::chrono::seconds{value}), value);
+                index = combo->count() - 1;
+            }
+            combo->setCurrentIndex(index);
+        };
+        setDuration(this->slow_, slow, false);
+        setDuration(this->followers_, followers, true);
+    }
+
+    void refresh()
+    {
+        auto modes = this->channel_->accessRoomModes();
+        this->apply(modes->submode, modes->emoteOnly, modes->r9k,
+                    modes->slowMode, modes->followerOnly);
+    }
+
+    void change(Mode mode, int value)
+    {
+        if (!this->validContext())
+        {
+            this->close();
+            return;
+        }
+        this->controls_->setEnabled(false);
+        this->status_->setText(uiText("Updating chat modes…"));
+        const QPointer<ChatModesDialog> self(this);
+        const auto revision = this->revision_;
+        auto success = [self, revision](HelixChatSettings settings) {
+            if (!self)
+                return;
+            if (!self->validContext())
+            {
+                self->close();
+                return;
+            }
+            if (settings.broadcasterId == self->room_ && revision == self->revision_)
+                self->apply(settings.subscriberMode, settings.emoteMode,
+                            settings.uniqueChatMode, settings.slowModeWaitTime.value_or(0),
+                            settings.followerModeDuration.value_or(-1));
+            else
+                self->refresh();
+            self->controls_->setEnabled(true);
+            self->status_->setText(uiText("Chat modes updated."));
+        };
+        auto failure = [self](HelixUpdateChatSettingsError, QString) {
+            if (!self)
+                return;
+            if (!self->validContext())
+            {
+                self->close();
+                return;
+            }
+            self->refresh();
+            self->controls_->setEnabled(true);
+            self->status_->setText(uiText("Failed to update chat modes."));
+        };
+        switch (mode)
+        {
+            case Mode::Sub:
+                getHelix()->updateSubscriberMode(room_, actor_, value != 0, success, failure);
+                break;
+            case Mode::Emote:
+                getHelix()->updateEmoteMode(room_, actor_, value != 0, success, failure);
+                break;
+            case Mode::Unique:
+                getHelix()->updateUniqueChatMode(room_, actor_, value != 0, success, failure);
+                break;
+            case Mode::Slow:
+                getHelix()->updateSlowMode(room_, actor_, value > 0 ? std::optional<int>{value} : std::nullopt,
+                                          success, failure);
+                break;
+            case Mode::Followers:
+                getHelix()->updateFollowerMode(room_, actor_, value >= 0 ? std::optional<int>{value} : std::nullopt,
+                                              success, failure);
+                break;
+        }
+    }
+
+    std::shared_ptr<TwitchChannel> channel_;
+    QPointer<Split> split_;
+    QString actor_;
+    QString room_;
+    QWidget *controls_{};
+    QCheckBox *sub_{};
+    QCheckBox *emote_{};
+    QCheckBox *unique_{};
+    QComboBox *slow_{};
+    QComboBox *followers_{};
+    QLabel *status_{};
+    unsigned revision_{};
+    pajlada::Signals::SignalHolder connections_;
+};
 
 auto formatRoomModeUnclean(const TwitchChannel::RoomModes &modes) -> QString
 {
@@ -895,6 +1143,27 @@ void SplitHeader::initializeLayout()
         },
         this, {3, 3});
 
+    this->chatModesButton_ = new SvgButton(
+        {.dark = ":/buttons/chatModes.svg", .light = ":/buttons/chatModes.svg"},
+        this, {5, 5});
+    this->chatModesButton_->setObjectName("NoctisChatModesButton");
+    this->chatModesButton_->setToolTip(uiText("Chat modes"));
+    this->chatModesButton_->setAccessibleName(uiText("Chat modes"));
+    this->chatModesButton_->hide();
+    QObject::connect(this->chatModesButton_, &Button::leftClicked, this, [this] {
+        auto channel = std::dynamic_pointer_cast<TwitchChannel>(
+            this->split_->getSelectedChannel());
+        if (!channel || !channel->hasModRights() || channel->roomId().isEmpty() ||
+            !this->split_->getModerationMode() ||
+            getApp()->getAccounts()->twitch.getCurrent()->isAnon())
+            return;
+        if (!this->chatModesDialog_)
+            this->chatModesDialog_ = new ChatModesDialog(channel, this->split_);
+        this->chatModesDialog_->show();
+        this->chatModesDialog_->raise();
+        this->chatModesDialog_->activateWindow();
+    });
+
     this->chattersButton_ = new SvgButton(
         {
             .dark = ":/buttons/chatters-darkMode.svg",
@@ -961,11 +1230,12 @@ void SplitHeader::initializeLayout()
             w->setObjectName("RoomModesButton");
             w->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Minimum);
             w->hide();
-            w->setMenu(this->createChatModeMenu());
+            w->setEnabled(false);
         }),
         this->manageChannelButton_,
         // moderator
         this->moderationButton_,
+        this->chatModesButton_,
         // chat statistics
         this->statsButton_,
         // chatter list
@@ -1467,103 +1737,6 @@ std::unique_ptr<QMenu> SplitHeader::createMainMenu()
     return menu;
 }
 
-std::unique_ptr<QMenu> SplitHeader::createChatModeMenu()
-{
-    auto menu = std::make_unique<QMenu>();
-
-    this->modeActionSetSub = new QAction(uiText("Subscriber only"), this);
-    this->modeActionSetEmote = new QAction(uiText("Emote only"), this);
-    this->modeActionSetSlow = new QAction(uiText("Slow"), this);
-    this->modeActionSetR9k = new QAction(uiText("Unique chat (R9K)"), this);
-    this->modeActionSetFollowers = new QAction(uiText("Followers only"), this);
-
-    this->modeActionSetFollowers->setCheckable(true);
-    this->modeActionSetSub->setCheckable(true);
-    this->modeActionSetEmote->setCheckable(true);
-    this->modeActionSetSlow->setCheckable(true);
-    this->modeActionSetR9k->setCheckable(true);
-
-    menu->addAction(this->modeActionSetEmote);
-    menu->addAction(this->modeActionSetSub);
-    menu->addAction(this->modeActionSetSlow);
-    menu->addAction(this->modeActionSetR9k);
-    menu->addAction(this->modeActionSetFollowers);
-
-    auto execCommand = [this](const QString &command) {
-        auto channel = this->split_->getSelectedChannel();
-        auto text =
-            getApp()->getCommands()->execCommand(command, channel, false);
-        channel->sendMessage(text);
-    };
-    auto toggle = [execCommand](const QString &command,
-                                QAction *action) mutable {
-        execCommand(command + (action->isChecked() ? "" : "off"));
-        action->setChecked(!action->isChecked());
-    };
-
-    QObject::connect(this->modeActionSetSub, &QAction::triggered, this,
-                     [this, toggle]() mutable {
-                         toggle("/subscribers", this->modeActionSetSub);
-                     });
-
-    QObject::connect(this->modeActionSetEmote, &QAction::triggered, this,
-                     [this, toggle]() mutable {
-                         toggle("/emoteonly", this->modeActionSetEmote);
-                     });
-
-    QObject::connect(this->modeActionSetSlow, &QAction::triggered, this,
-                     [this, execCommand]() {
-                         if (!this->modeActionSetSlow->isChecked())
-                         {
-                             execCommand("/slowoff");
-                             this->modeActionSetSlow->setChecked(false);
-                             return;
-                         };
-                         auto ok = bool();
-                         auto seconds = QInputDialog::getInt(
-                             this, "", "Seconds:", 10, 0, 500, 1, &ok,
-                             Qt::FramelessWindowHint);
-                         if (ok)
-                         {
-                             execCommand(QString("/slow %1").arg(seconds));
-                         }
-                         else
-                         {
-                             this->modeActionSetSlow->setChecked(false);
-                         }
-                     });
-
-    QObject::connect(this->modeActionSetFollowers, &QAction::triggered, this,
-                     [this, execCommand]() {
-                         if (!this->modeActionSetFollowers->isChecked())
-                         {
-                             execCommand("/followersoff");
-                             this->modeActionSetFollowers->setChecked(false);
-                             return;
-                         };
-                         auto ok = bool();
-                         auto time = QInputDialog::getText(
-                             this, "", uiText("Time:"), QLineEdit::Normal, "15m", &ok,
-                             Qt::FramelessWindowHint,
-                             Qt::ImhLowercaseOnly | Qt::ImhPreferNumbers);
-                         if (ok)
-                         {
-                             execCommand(QString("/followers %1").arg(time));
-                         }
-                         else
-                         {
-                             this->modeActionSetFollowers->setChecked(false);
-                         }
-                     });
-
-    QObject::connect(this->modeActionSetR9k, &QAction::triggered, this,
-                     [this, toggle]() mutable {
-                         toggle("/r9kbeta", this->modeActionSetR9k);
-                     });
-
-    return menu;
-}
-
 void SplitHeader::updateRoomModes()
 {
     assert(this->modeButton_ != nullptr);
@@ -1572,20 +1745,13 @@ void SplitHeader::updateRoomModes()
     // Update the mode button
     if (auto *twitchChannel = dynamic_cast<TwitchChannel *>(chan.get()))
     {
-        this->modeButton_->setEnabled(twitchChannel->hasModRights());
+        this->modeButton_->setEnabled(false);
 
         QString text;
         {
             auto roomModes = twitchChannel->accessRoomModes();
             text = formatRoomModeUnclean(*roomModes);
 
-            // Set menu action
-            this->modeActionSetR9k->setChecked(roomModes->r9k);
-            this->modeActionSetSlow->setChecked(roomModes->slowMode > 0);
-            this->modeActionSetEmote->setChecked(roomModes->emoteOnly);
-            this->modeActionSetSub->setChecked(roomModes->submode);
-            this->modeActionSetFollowers->setChecked(roomModes->followerOnly !=
-                                                     -1);
         }
         cleanRoomModeText(text, twitchChannel->hasModRights());
 
@@ -1601,7 +1767,6 @@ void SplitHeader::updateRoomModes()
             this->modeButton_->hide();
         }
 
-        // Update the mode button menu actions
     }
     else if (auto *kc = dynamic_cast<KickChannel *>(chan.get()))
     {
@@ -1634,6 +1799,11 @@ void SplitHeader::resetThumbnail()
 
 void SplitHeader::handleChannelChanged()
 {
+    if (this->chatModesDialog_)
+    {
+        this->chatModesDialog_->close();
+        this->chatModesDialog_.clear();
+    }
     this->resetThumbnail();
 
     this->updateChannelText();
@@ -1699,6 +1869,10 @@ void SplitHeader::handleChannelChanged()
         this->channelConnections_.managedConnect(
             twitchChannel->streamStatusChanged, [this]() {
                 this->updateChannelText();
+            });
+        this->channelConnections_.managedConnect(
+            twitchChannel->roomIdAssigned, [this]() {
+                this->updateIcons();
             });
     }
 
@@ -1830,6 +2004,7 @@ void SplitHeader::scaleChangedEvent(float scale)
     this->dropdownButton_->setFixedWidth(w);
     this->manageChannelButton_->setFixedWidth(w);
     this->moderationButton_->setFixedWidth(w);
+    this->chatModesButton_->setFixedWidth(w);
     this->chattersButton_->setFixedWidth(w);
     this->statsButton_->setFixedWidth(w);
     this->youtubeRefreshButton_->setFixedWidth(w);
@@ -2056,6 +2231,18 @@ void SplitHeader::updateChannelText()
 void SplitHeader::updateIcons()
 {
     auto channel = this->split_->getSelectedChannel();
+    const auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
+    const bool canChangeModes = twitch && !twitch->roomId().isEmpty() &&
+        twitch->hasModRights() && this->split_->getModerationMode() &&
+        !getApp()->getAccounts()->twitch.getCurrent()->isAnon();
+    this->chatModesButton_->setVisible(canChangeModes);
+    this->chatModesButton_->setColor(this->theme->window.text);
+    if (this->chatModesDialog_ &&
+        (!canChangeModes || !static_cast<ChatModesDialog *>(this->chatModesDialog_.data())->validContext()))
+    {
+        this->chatModesDialog_->close();
+        this->chatModesDialog_.clear();
+    }
 
     if (channel->isTwitchOrKickChannel())
     {
@@ -2252,6 +2439,7 @@ void SplitHeader::leaveEvent(QEvent *event)
 
 void SplitHeader::themeChangedEvent()
 {
+    this->chatModesButton_->setColor(this->theme->window.text);
     auto palette = QPalette();
 
     if (this->split_->hasFocus())

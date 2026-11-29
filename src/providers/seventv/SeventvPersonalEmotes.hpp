@@ -45,6 +45,20 @@ public:
     void addEmoteSetForKickUser(const QString &emoteSetID, EmoteMap &&map,
                                 uint64_t kickUserID);
 
+    // A REST refresh must not roll back a live entitlement/set event or a
+    // newer refresh. Revisions are checked under the same lock as the maps.
+    struct SnapshotResult {
+        bool applied = false;
+        bool changed = false;
+        std::shared_ptr<const EmoteMap> emotes;
+    };
+    uint64_t beginTwitchSnapshot(const QString &userID);
+    uint64_t beginSetSnapshot(const QString &setID);
+    SnapshotResult applyTwitchSnapshot(const QString &userID, uint64_t userRevision,
+        const QString &setID, uint64_t setRevision, EmoteMap &&map);
+    void unassignUsersFromEmoteSet(const QString &id,
+        std::span<const seventv::eventapi::User> users);
+
     bool hasEmoteSet(const QString &id) const;
 
     QList<std::shared_ptr<const EmoteMap>> getEmoteSetsForTwitchUser(
@@ -72,6 +86,9 @@ private:
     std::unordered_map<QString, QList<QString>> twitchEmoteSets_;
 
     std::unordered_map<uint64_t, QList<QString>> kickEmoteSets_;
+    std::unordered_map<QString, QString> restPersonalSets_;
+    std::unordered_map<QString, uint64_t> twitchRevisions_;
+    std::unordered_map<QString, uint64_t> setRevisions_;
 
     bool enabled_ = true;
     pajlada::Signals::SignalHolder signalHolder_;

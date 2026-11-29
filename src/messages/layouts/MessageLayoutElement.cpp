@@ -8,6 +8,7 @@
 #include "common/UiLanguage.hpp"
 #include "controllers/emotes/EmoteController.hpp"
 #include "messages/Emote.hpp"
+#include "messages/EmoteModifierEffects.hpp"
 #include "messages/Image.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/MessageElement.hpp"
@@ -148,118 +149,6 @@ QCache<ModifierFilterKey, ModifierFilterFrame> &getModifierFilterCache()
         qAddPostRoutine(clearModifierFilterCache);
     }
     return *modifierFilterCache;
-}
-
-struct ModifierLayoutGeometry {
-    QSizeF size;
-    QPointF contentCenter;
-};
-
-ModifierLayoutGeometry modifierLayoutGeometry(QSizeF contentSize,
-                                              uint32_t flags)
-{
-    using namespace chatterino::emote_modifiers;
-
-    auto transformedWidth = contentSize.width();
-    auto transformedHeight = contentSize.height();
-    if ((flags & BTTV_WIDE) != 0)
-    {
-        transformedWidth = contentSize.height() * 2.0;
-    }
-    else if ((flags & WIDE) != 0)
-    {
-        transformedWidth *= 2.0;
-    }
-    return {
-        .size = {transformedWidth, transformedHeight},
-        .contentCenter = {transformedWidth / 2.0, transformedHeight / 2.0},
-    };
-}
-
-QRectF modifierVisualEnvelope(const QRectF &layoutRect, QSizeF contentSize,
-                              uint32_t flags)
-{
-    using namespace chatterino::emote_modifiers;
-
-    qreal scaleX = 1.0;
-    if ((flags & BTTV_WIDE) != 0 && contentSize.width() > 0)
-    {
-        scaleX = contentSize.height() * 2.0 / contentSize.width();
-    }
-    else if ((flags & WIDE) != 0)
-    {
-        scaleX = 2.0;
-    }
-
-    qreal scaleY = 1.0;
-    if ((flags & BOUNCE) != 0)
-    {
-        scaleX *= 1.2;
-    }
-    if ((flags & JAM) != 0)
-    {
-        scaleX *= 1.08;
-        scaleY *= 1.12;
-    }
-    if ((flags & (APPEAR | LEAVE)) != 0)
-    {
-        scaleX *= 1.04;
-        scaleY *= 1.04;
-    }
-
-    auto width = contentSize.width() * std::abs(scaleX);
-    auto height = contentSize.height() * std::abs(scaleY);
-    if ((flags & (ROTATE_90 | ROTATE_LEFT | ROTATE_RIGHT)) != 0)
-    {
-        std::swap(width, height);
-    }
-    if ((flags & SPIN) != 0)
-    {
-        width = height = std::hypot(width, height);
-    }
-    else if ((flags & JAM) != 0)
-    {
-        constexpr auto MAX_ANGLE = 8.0 * 3.14159265358979323846 / 180.0;
-        const auto sine = std::sin(MAX_ANGLE);
-        const auto cosine = std::cos(MAX_ANGLE);
-        const auto rotatedWidth = width * cosine + height * sine;
-        const auto rotatedHeight = height * cosine + width * sine;
-        width = rotatedWidth;
-        height = rotatedHeight;
-    }
-
-    qreal left = 0.0;
-    qreal right = 0.0;
-    qreal top = 0.0;
-    qreal bottom = 0.0;
-    if ((flags & SLIDE) != 0)
-    {
-        left += contentSize.width() * 0.28;
-        right += contentSize.width() * 0.28;
-    }
-    if ((flags & (APPEAR | LEAVE)) != 0)
-    {
-        left += contentSize.width() * 0.65;
-    }
-    if ((flags & (HYPER_RED | SHAKE | BTTV_SHAKE)) != 0)
-    {
-        left += 3.0;
-        right += 3.0;
-        top += 3.0;
-        bottom += 3.0;
-    }
-    if ((flags & JAM) != 0)
-    {
-        left += 3.0;
-        right += 3.0;
-        top += 4.0;
-        bottom += 4.0;
-    }
-
-    QRectF envelope(QPointF{}, QSizeF(width, height));
-    envelope.moveCenter(layoutRect.center());
-    envelope.adjust(-left, -top, right, bottom);
-    return envelope.united(layoutRect);
 }
 
 int modifierColorPhase(uint32_t flags, unsigned long time)
@@ -731,13 +620,15 @@ qreal ImageLayoutElement::getXFromIndex(size_t index)
 
 LayeredImageLayoutElement::LayeredImageLayoutElement(
     MessageElement &creator, std::vector<ImagePtr> images,
-    std::vector<QSizeF> sizes, QSizeF largestSize, uint32_t modifierFlags)
+    std::vector<QSizeF> sizes, QSizeF largestSize, uint32_t modifierFlags, bool preview)
     : MessageLayoutElement(
-          creator, modifierLayoutGeometry(largestSize, modifierFlags).size)
+          creator, emote_modifiers::layoutGeometry(largestSize, modifierFlags,
+                                                    preview || getSettings()->animateEmotes).size)
     , images_(std::move(images))
     , sizes_(std::move(sizes))
     , contentSize_(largestSize)
     , modifierFlags_(modifierFlags)
+    , preview_(preview)
 {
     assert(this->images_.size() == this->sizes_.size());
     this->trailingSpace = creator.hasTrailingSpace();
@@ -880,37 +771,27 @@ bool LayeredImageLayoutElement::needsAnimatedPaint() const
 }
 
 QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
-                                                 qreal yOffset)
+                                                 qreal yOffset, std::optional<unsigned long> previewTime)
 {
     using namespace emote_modifiers;
 
     auto fullRect = QRectF(this->getRect());
     fullRect.translate(0, yOffset);
     QRectF contentRect(QPointF{}, this->contentSize_);
-    const auto geometry =
-        modifierLayoutGeometry(this->contentSize_, this->modifierFlags_);
+    const bool animate = this->preview_ || getSettings()->animateEmotes;
+    const auto geometry = layoutGeometry(this->contentSize_, this->modifierFlags_, animate);
     contentRect.moveCenter(fullRect.topLeft() + geometry.contentCenter);
 
-    const bool animate = getSettings()->animateEmotes;
     const auto animatedFlags = animate ? this->modifierFlags_ : 0;
-    const auto time =
-        animate ? getApp()->getEmotes()->getGIFTimer()->position() : 0UL;
+    const auto time = previewTime.has_value() ? *previewTime :
+        (animate ? getApp()->getEmotes()->getGIFTimer()->position() : 0UL);
     const auto cycle = [](unsigned long position, unsigned long duration) {
         return static_cast<qreal>(position % duration) /
                static_cast<qreal>(duration);
     };
     constexpr qreal PI = 3.14159265358979323846;
 
-    qreal scaleX = 1.0;
-    if ((this->modifierFlags_ & BTTV_WIDE) != 0 &&
-        this->contentSize_.width() > 0)
-    {
-        scaleX = this->contentSize_.height() * 2.0 / this->contentSize_.width();
-    }
-    else if ((this->modifierFlags_ & WIDE) != 0)
-    {
-        scaleX = 2.0;
-    }
+    qreal scaleX = widthScale(this->modifierFlags_, this->contentSize_);
     qreal scaleY = 1.0;
     if ((this->modifierFlags_ & FLIP_X) != 0)
     {
@@ -921,19 +802,7 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
         scaleY = -scaleY;
     }
 
-    qreal rotation = 0.0;
-    if ((this->modifierFlags_ & ROTATE_90) != 0)
-    {
-        rotation += 90.0;
-    }
-    if ((this->modifierFlags_ & ROTATE_LEFT) != 0)
-    {
-        rotation -= 90.0;
-    }
-    if ((this->modifierFlags_ & ROTATE_RIGHT) != 0)
-    {
-        rotation += 90.0;
-    }
+    qreal rotation = quarterTurns(this->modifierFlags_) * 90.0;
     if ((animatedFlags & SPIN) != 0)
     {
         rotation += cycle(time, 1500) * 360.0;
@@ -1055,7 +924,12 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
 
     QTransform transform;
     auto origin = contentRect.center();
-    if ((animatedFlags & BOUNCE) != 0)
+    // A reflected/rotated bounce must pivot around its actual center. Using
+    // the bottom as a pivot with a vertical reflection placed the entire
+    // emote below the reserved cell and made the combined effect disappear.
+    if ((animatedFlags & BOUNCE) != 0 &&
+        (this->modifierFlags_ & FLIP_Y) == 0 && rotation == 0.0 &&
+        (animatedFlags & (SPIN | JAM)) == 0)
     {
         origin.setY(contentRect.bottom());
     }
@@ -1069,6 +943,7 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
     bool painted = false;
     QRegion paintedRegion;
     painter.save();
+    painter.setClipRect(fullRect, Qt::IntersectClip);
     painter.setOpacity(std::clamp(opacity, 0.0, 1.0));
     painter.setWorldTransform(transform, true);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -1099,9 +974,7 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
         return {};
     }
 
-    paintedRegion += modifierVisualEnvelope(fullRect, this->contentSize_,
-                                            this->modifierFlags_)
-                         .toAlignedRect();
+    paintedRegion += fullRect.toAlignedRect();
     return paintedRegion;
 }
 

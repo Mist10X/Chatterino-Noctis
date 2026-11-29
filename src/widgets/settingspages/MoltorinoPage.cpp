@@ -1,6 +1,10 @@
 #include "common/UiLanguage.hpp"
 #include "widgets/settingspages/MoltorinoPage.hpp"
 
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#endif
+
 #include "providers/moltorino/MoltorinoAuth.hpp"
 #include "providers/translation/Translator.hpp"
 #include "providers/twitch/ChannelManagement.hpp"
@@ -19,18 +23,31 @@
 #include "controllers/hotkeys/HotkeyCategory.hpp"
 #include "controllers/hotkeys/HotkeyController.hpp"
 #include "messages/Emote.hpp"
+#include "messages/EmoteModifierEffects.hpp"
+#include "messages/Image.hpp"
+#include "messages/MessageElement.hpp"
+#include "messages/layouts/MessageLayoutElement.hpp"
+#include "singletons/Fonts.hpp"
+#include "widgets/dialogs/MoltorinoDialogTheme.hpp"
 #include "providers/bttv/BttvEmotes.hpp"
 #include "providers/ffz/FfzEmotes.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QPainter>
+#include <QScrollArea>
+#include <QScreen>
+#include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
@@ -57,6 +74,89 @@
 #include <algorithm>
 
 namespace {
+
+chatterino::EmotePtr modifierPreviewSample()
+{
+    // An asymmetric, colorful local sample makes flips, rotations and color
+    // filters directly comparable without relying on any network provider.
+    QPixmap pixmap(96, 96);
+    pixmap.fill(Qt::transparent);
+    QPainter p(&pixmap);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(QColor("#735129"), 3));
+    p.setBrush(QColor("#f4bf55"));
+    p.drawEllipse(QRectF(8, 8, 80, 80));
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor("#f7da82"));
+    p.drawEllipse(QRectF(17, 13, 53, 24));
+    p.setBrush(QColor("#3c302d"));
+    p.drawEllipse(QRectF(27, 33, 12, 17));
+    p.setPen(QPen(QColor("#3c302d"), 5, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(57, 40), QPointF(69, 36));
+    p.drawArc(QRectF(31, 39, 40, 31), 205 * 16, 145 * 16);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor("#eb7a74"));
+    p.drawEllipse(QRectF(19, 52, 14, 8));
+    p.setBrush(QColor("#8596eb"));
+    p.drawEllipse(QRectF(68, 13, 18, 18));
+    p.end();
+    chatterino::Emote emote;
+    emote.name = chatterino::EmoteName{QStringLiteral("Preview")};
+    emote.images = chatterino::ImageSet{chatterino::Image::fromPixmap(pixmap)};
+    return std::make_shared<const chatterino::Emote>(std::move(emote));
+}
+
+class ModifierPreview final : public QWidget
+{
+public:
+    ModifierPreview(chatterino::EmotePtr sample, uint32_t flags, QElapsedTimer &clock, QWidget *parent)
+        : QWidget(parent), sample_(std::move(sample)), base_(sample_, chatterino::MessageElementFlag::Emote), flags_(flags), clock_(clock)
+    {
+        setFixedSize(126, 40);
+        setObjectName(QStringLiteral("NoctisModifierPreview"));
+    }
+
+    bool animated() const { return (flags_ & chatterino::emote_modifiers::ANIMATED) != 0; }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        using namespace chatterino;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(palette().color(QPalette::Base));
+        p.drawRoundedRect(rect().adjusted(0, 1, 0, -1), 6, 6);
+        const auto time = static_cast<unsigned long>(clock_.elapsed() + 700);
+        const auto image = sample_->images.getImage1();
+        const auto draw = [&](QRectF field, uint32_t effects, QSizeF size = {24, 24}) {
+            LayeredImageLayoutElement rendered(base_, {image}, {size}, size, effects, true);
+            rendered.setPosition(field.center() - QPointF(rendered.getRect().width() / 2, rendered.getRect().height() / 2));
+            (void)rendered.paintModifierPreview(p, time);
+        };
+        if ((flags_ & emote_modifiers::ZERO_SPACE) != 0)
+        {
+            draw(QRectF(4, 0, 22, height()), 0, {19, 19});
+            draw(QRectF(27, 0, 22, height()), 0, {19, 19});
+            draw(QRectF(72, 0, 19, height()), 0, {19, 19});
+            draw(QRectF(91, 0, 19, height()), flags_, {19, 19});
+        }
+        else
+        {
+            draw(QRectF(4, 0, 40, height()), 0);
+            draw(QRectF(60, 0, 66, height()), flags_);
+        }
+        p.setPen(QPen(palette().color(QPalette::PlaceholderText), 1.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(48, height()/2), QPointF(57, height()/2));
+        p.drawLine(QPointF(54, height()/2-3), QPointF(57, height()/2));
+        p.drawLine(QPointF(54, height()/2+3), QPointF(57, height()/2));
+    }
+private:
+    chatterino::EmotePtr sample_;
+    chatterino::EmoteElement base_;
+    uint32_t flags_;
+    QElapsedTimer &clock_;
+};
 
 std::vector<std::pair<QString, QVariant>> translationLanguageItems()
 {
@@ -578,25 +678,29 @@ MoltorinoPage::MoltorinoPage()
     routeSetting(*view, QStringLiteral("Emotes and badges"),
                  QStringLiteral("More badges"));
     SettingWidget::checkbox(
-        uiText("Show the Chatterino Noctis badge to its other users"),
-        s.mist1xMarkMessages)
-        ->setTooltip(uiText(
-            "Your chat messages carry an invisible mark (like the one Twitch's "
-            "web chat adds). Other people with Chatterino Noctis see the "
-            "build's badge at your name. Nothing is sent anywhere else."))
-        ->addTo(*view);
-    SettingWidget::checkbox(
-        uiText("Show the badge at other users of Chatterino Noctis"),
-        s.mist1xShowBadge)
-        ->addTo(*view);
-    SettingWidget::checkbox(
-        uiText("Tell the users list my Twitch ID (test)"), s.mist1xShareId)
+        uiText("Join the Noctis users list"), s.mist1xShareId)
         ->setTooltip(uiText(
             "At start and once a day the app sends your Twitch ID, login and "
-            "version of Chatterino Noctis to the build's users list. Then "
-            "everyone with the build sees its badge at your name even before "
-            "you write. Nothing else is sent: no token, no messages."))
+            "version of Chatterino Noctis to the build's users list, visible "
+            "only to the Owner. Disabling this also disables the Noctis IRC "
+            "marker. No token or messages are sent."))
         ->addTo(*view);
+#ifdef NOCTIS_PUBLIC_RELAY
+    routeSetting(*view, QStringLiteral("Emotes and badges"), QStringLiteral("Noctis Server"));
+    auto *relayStatus = new QLabel(noctis::publicServerStatus(), this);
+    relayStatus->setWordWrap(true);
+    relayStatus->setObjectName("description");
+    view->addWidget(relayStatus);
+    view->addButton(uiText("Request access to Noctis Server"), [] {
+        noctis::requestPublicServerAccess();
+    });
+    auto *relayStatusTimer = new QTimer(relayStatus);
+    QObject::connect(relayStatusTimer, &QTimer::timeout, relayStatus, [relayStatus] {
+        if (relayStatus->isVisible())
+            relayStatus->setText(noctis::publicServerStatus());
+    });
+    relayStatusTimer->start(1000);
+#endif
     routeSetting(*view, QStringLiteral("Chat"),
                  QStringLiteral("If I am banned or timed out"));
     SettingWidget::checkbox(uiText("Show my timeout in the chat input"),
@@ -999,16 +1103,6 @@ MoltorinoPage::MoltorinoPage()
         ->setTooltip(
             uiText("Show a compact usercard button for previous Twitch names."))
         ->addTo(*view);
-    SettingWidget::checkbox(uiText("Show load more messages button"),
-                            s.showUsercardLoadMoreMessagesButton)
-        ->setTooltip(uiText("Show a usercard button for loading older messages when "
-                     "your saved Chatterino Noctis login can moderate the channel."))
-        ->addTo(*view);
-    SettingWidget::checkbox(uiText("Always load more messages when possible"),
-                            s.alwaysLoadMoreUsercardMessages)
-        ->setTooltip(uiText("Start lazy-loading older usercard messages without "
-                     "clicking the load button."))
-        ->addTo(*view);
     SettingWidget::checkbox(
         uiText("Show mod/unmod and vip/unvip buttons as a lead mod"),
         s.showLeadModRoleButtons)
@@ -1084,13 +1178,9 @@ MoltorinoPage::MoltorinoPage()
     auto *chooseModifiers = new QPushButton(uiText("Choose..."), modifierRow);
     modifierLayout->addWidget(chooseModifiers);
 
-    QMap<QString, QStringList> modifierNames{
-        {"FFZ",
-         {"ffzArrive", "ffzBounce", "ffzCursed", "ffzHyper", "ffzJam",
-          "ffzLeave", "ffzRainbow", "ffzSlide", "ffzSpin", "ffzW", "ffzX",
-          "ffzY"}},
-        {"BTTV", {"w!", "h!", "v!", "l!", "r!", "z!", "c!", "p!", "s!"}},
-    };
+    QMap<QString, QStringList> modifierNames;
+    for (const auto &spec : emote_modifiers::EFFECT_SPECS)
+        modifierNames[spec.source == EmoteModifierSource::BetterTTV ? "BTTV" : "FFZ"].append(spec.name.toString());
     const auto addLoadedModifiers = [&modifierNames](const auto &emotes,
                                                      const QString &provider) {
         for (const auto &[name, emote] : *emotes)
@@ -1128,67 +1218,62 @@ MoltorinoPage::MoltorinoPage()
             QDialog dialog(this);
             dialog.setWindowTitle(uiText("Emote modifiers"));
             dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+            auto font = getApp()->getFonts()->getFont(FontStyle::ChatMedium,
+                std::clamp(getSettings()->getClampedUiScale(), 1.0f, 1.2f));
+            font.setWeight(QFont::Medium);
+            dialog.setFont(font);
+            installMoltorinoDialogTheme(&dialog);
+            dialog.setStyleSheet(moltorinoDialogStyleSheet() + QStringLiteral(R"(
+                QGroupBox { border: 1px solid palette(mid); border-radius: 8px;
+                    margin-top: 12px; padding: 6px; font-weight: 600; }
+                QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+                QPushButton { border: 1px solid palette(mid); border-radius: 6px; padding: 5px 13px; }
+                QPushButton:hover { background: palette(highlight); }
+                QScrollArea { border: 0; }
+            )"));
             auto *layout = new QVBoxLayout(&dialog);
+            auto *scroll = new QScrollArea(&dialog);
+            scroll->setWidgetResizable(true);
+            auto *content = new QWidget(scroll);
             auto *providers = new QHBoxLayout;
-            layout->addLayout(providers);
+            providers->setContentsMargins(0, 0, 0, 0);
+            content->setLayout(providers);
+            scroll->setWidget(content);
+            layout->addWidget(scroll);
             pajlada::Signals::SignalHolder connections;
-            const QMap<QString, QString> modifierDescriptions{
-                {QStringLiteral("w!"),
-                 QStringLiteral("Stretches the emote wide.")},
-                {QStringLiteral("h!"),
-                 QStringLiteral("Flips the emote horizontally.")},
-                {QStringLiteral("v!"),
-                 QStringLiteral("Flips the emote vertically.")},
-                {QStringLiteral("l!"),
-                 QStringLiteral("Rotates the emote left.")},
-                {QStringLiteral("r!"),
-                 QStringLiteral("Rotates the emote right.")},
-                {QStringLiteral("z!"),
-                 QStringLiteral("Removes the space before the emote.")},
-                {QStringLiteral("c!"),
-                 QStringLiteral("Darkens the emote with high contrast.")},
-                {QStringLiteral("p!"),
-                 QStringLiteral("Cycles the emote through party colors.")},
-                {QStringLiteral("s!"), QStringLiteral("Shakes the emote.")},
-                {QStringLiteral("ffzW"),
-                 QStringLiteral("Stretches the emote wide.")},
-                {QStringLiteral("ffzX"),
-                 QStringLiteral("Flips the emote horizontally.")},
-                {QStringLiteral("ffzY"),
-                 QStringLiteral("Flips the emote vertically.")},
-                {QStringLiteral("ffzSpin"), QStringLiteral("Spins the emote.")},
-                {QStringLiteral("ffzRainbow"),
-                 QStringLiteral("Cycles the emote's colors.")},
-                {QStringLiteral("ffzHyper"),
-                 QStringLiteral("Turns the emote hyper-red and shakes it.")},
-                {QStringLiteral("ffzCursed"),
-                 QStringLiteral("Darkens the emote with high contrast.")},
-                {QStringLiteral("ffzSlide"),
-                 QStringLiteral("Slides the emote from side to side.")},
-                {QStringLiteral("ffzArrive"),
-                 QStringLiteral("Fades the emote in.")},
-                {QStringLiteral("ffzLeave"),
-                 QStringLiteral("Fades the emote out.")},
-                {QStringLiteral("ffzJam"),
-                 QStringLiteral("Pulses the emote to a beat.")},
-                {QStringLiteral("ffzBounce"),
-                 QStringLiteral("Squashes and flips the emote.")},
-            };
+            QElapsedTimer previewClock;
+            previewClock.start();
+            const auto sample = modifierPreviewSample();
+            std::vector<ModifierPreview *> animatedPreviews;
             for (const auto &provider : {QString("FFZ"), QString("BTTV")})
             {
                 auto *group = new QGroupBox(provider, &dialog);
                 auto *choices = new QVBoxLayout(group);
+                choices->setSpacing(2);
                 providers->addWidget(group);
                 for (const auto &name : modifierNames.value(provider))
                 {
+                    auto *row = new QHBoxLayout;
+                    row->setSpacing(8);
                     auto *check = new QCheckBox(name, group);
-                    if (const auto description =
-                            modifierDescriptions.find(name);
-                        description != modifierDescriptions.end())
+                    uint32_t flags = 0;
+                    if (const auto *spec = emote_modifiers::effectSpec(name))
                     {
-                        check->setToolTip(description.value());
+                        flags = spec->flags;
+                        check->setToolTip(uiText(spec->description));
                     }
-                    choices->addWidget(check);
+                    else
+                    {
+                        const auto emote = provider == "FFZ" ? getApp()->getFfzEmotes()->emote(EmoteNameView{name})
+                                                            : getApp()->getBttvEmotes()->emote(EmoteNameView{name});
+                        if (emote) flags = (*emote)->modifierFlags;
+                    }
+                    row->addWidget(check, 1);
+                    auto *preview = new ModifierPreview(sample, flags, previewClock, group);
+                    preview->setAccessibleName(name + QStringLiteral(" · ") + uiText("Preview"));
+                    row->addWidget(preview);
+                    if (preview->animated()) animatedPreviews.push_back(preview);
+                    choices->addLayout(row);
                     s.disabledEmoteModifiers.connect(
                         [check, name](const QStringList &disabled, auto) {
                             const QSignalBlocker blocker(check);
@@ -1214,9 +1299,17 @@ MoltorinoPage::MoltorinoPage()
             layout->addWidget(close);
             QObject::connect(close, &QDialogButtonBox::rejected, &dialog,
                              &QDialog::reject);
-            dialog.adjustSize();
-            dialog.resize(qRound(dialog.width() * 1.2), dialog.height());
+            auto *timer = new QTimer(&dialog);
+            QObject::connect(timer, &QTimer::timeout, &dialog, [animatedPreviews] {
+                for (auto *preview : animatedPreviews)
+                    if (preview->isVisible()) preview->update();
+            });
+            timer->start(50);
+            const auto desired = content->sizeHint() + QSize(34, close->sizeHint().height() + 42);
+            const auto available = dialog.screen()->availableGeometry().size() - QSize(32, 64);
+            dialog.resize(desired.boundedTo(available));
             dialog.exec();
+            timer->stop();
         });
 
     SettingWidget::intInput(uiText("Delay between /spam and /pyramid messages"),

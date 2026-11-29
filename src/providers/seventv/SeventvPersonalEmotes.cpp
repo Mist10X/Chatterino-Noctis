@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <algorithm>
 
 namespace chatterino {
 
@@ -56,20 +57,20 @@ std::optional<std::shared_ptr<const EmoteMap>>
         bool changed =
             std::visit(variant::Overloaded{
                            [&](const seventv::eventapi::TwitchUser &u) {
-                               return tryAssign(this->twitchEmoteSets_[u.id]);
+                               const auto changed=tryAssign(this->twitchEmoteSets_[u.id]);
+                               if (changed) ++this->twitchRevisions_[u.id];
+                               return changed;
                            },
                            [&](const seventv::eventapi::KickUser &u) {
                                return tryAssign(this->kickEmoteSets_[u.id]);
                            }},
                        user);
-        if (!changed)
-        {
-            return std::nullopt;
-        }
+        Q_UNUSED(changed);
     }
 
     DebugCount::increase(DebugObject::SeventvPersonalEmoteAssignments,
                          additions);
+    if (!additions) return std::nullopt;
 
     auto set = this->emoteSets_.find(emoteSetID);
     if (set == this->emoteSets_.end())
@@ -86,6 +87,7 @@ void SeventvPersonalEmotes::updateEmoteSet(
     auto emoteSet = this->emoteSets_.find(id);
     if (emoteSet != this->emoteSets_.end())
     {
+        ++this->setRevisions_[id];
         if (emoteSet->second.get()->contains(
                 EmoteName{dispatch.emoteJson["name"].toString()}))
         {
@@ -102,6 +104,7 @@ void SeventvPersonalEmotes::updateEmoteSet(
     auto emoteSet = this->emoteSets_.find(id);
     if (emoteSet != this->emoteSets_.end())
     {
+        ++this->setRevisions_[id];
         SeventvEmotes::updateEmote(emoteSet->second, dispatch,
                                    SeventvEmoteSetKind::Personal);
     }
@@ -113,6 +116,7 @@ void SeventvPersonalEmotes::updateEmoteSet(
     auto emoteSet = this->emoteSets_.find(id);
     if (emoteSet != this->emoteSets_.end())
     {
+        ++this->setRevisions_[id];
         SeventvEmotes::removeEmote(emoteSet->second, dispatch);
     }
 }
@@ -129,8 +133,91 @@ void SeventvPersonalEmotes::addEmoteSetForTwitchUser(
     {
         DebugCount::increase(DebugObject::SeventvPersonalEmoteSets);
     }
-    this->twitchEmoteSets_[userTwitchID].append(emoteSetID);
-    DebugCount::increase(DebugObject::SeventvPersonalEmoteAssignments);
+    auto &sets=this->twitchEmoteSets_[userTwitchID];
+    if (!sets.contains(emoteSetID))
+    {
+        sets.append(emoteSetID);
+        ++this->twitchRevisions_[userTwitchID];
+        DebugCount::increase(DebugObject::SeventvPersonalEmoteAssignments);
+    }
+    this->restPersonalSets_[userTwitchID]=emoteSetID;
+}
+
+uint64_t SeventvPersonalEmotes::beginTwitchSnapshot(const QString &userID)
+{
+    std::unique_lock lock(this->mutex_);
+    return ++this->twitchRevisions_[userID];
+}
+
+uint64_t SeventvPersonalEmotes::beginSetSnapshot(const QString &setID)
+{
+    std::unique_lock lock(this->mutex_);
+    if (this->emoteSets_.try_emplace(setID, std::shared_ptr<const EmoteMap>(EMPTY_EMOTE_MAP)).second)
+        DebugCount::increase(DebugObject::SeventvPersonalEmoteSets);
+    return this->setRevisions_[setID];
+}
+
+SeventvPersonalEmotes::SnapshotResult SeventvPersonalEmotes::applyTwitchSnapshot(
+    const QString &userID,uint64_t userRevision,const QString &setID,
+    uint64_t setRevision,EmoteMap &&map)
+{
+    std::unique_lock lock(this->mutex_);
+    if (!this->enabled_ || this->twitchRevisions_[userID]!=userRevision ||
+        (!setID.isEmpty() && this->setRevisions_[setID]!=setRevision)) return {};
+    auto &sets=this->twitchEmoteSets_[userID];
+    bool changed=false;
+    if (const auto old=this->restPersonalSets_.find(userID);
+        old!=this->restPersonalSets_.end() && old->second!=setID)
+    {
+        if (const auto removed=sets.removeAll(old->second);removed>0)
+        {
+            changed=true;
+            DebugCount::decrease(DebugObject::SeventvPersonalEmoteAssignments,removed);
+        }
+        this->restPersonalSets_.erase(old);
+    }
+    if (setID.isEmpty()) return {true,changed,EMPTY_EMOTE_MAP};
+    this->restPersonalSets_[userID]=setID;
+    if (!sets.contains(setID))
+    {
+        sets.append(setID);
+        changed=true;
+        DebugCount::increase(DebugObject::SeventvPersonalEmoteAssignments);
+    }
+    auto &set=this->emoteSets_.at(setID);
+    const auto previous=set.get();
+    const bool different=previous->size()!=map.size() || std::any_of(map.begin(),map.end(),[&](const auto &entry){
+        const auto it=previous->find(entry.first);
+        return it==previous->end() || it->second!=entry.second;
+    });
+    if (different)
+    {
+        set.set(std::make_shared<const EmoteMap>(std::move(map)));
+        ++this->setRevisions_[setID];
+        changed=true;
+    }
+    return {true,changed,set.get()};
+}
+
+void SeventvPersonalEmotes::unassignUsersFromEmoteSet(const QString &id,
+    std::span<const seventv::eventapi::User> users)
+{
+    std::unique_lock lock(this->mutex_);
+    qsizetype removed=0;
+    for (const auto &user:users)
+        std::visit(variant::Overloaded{
+            [&](const seventv::eventapi::TwitchUser &u){
+                ++this->twitchRevisions_[u.id];
+                if (const auto it=this->twitchEmoteSets_.find(u.id);it!=this->twitchEmoteSets_.end())
+                    removed+=it->second.removeAll(id);
+                if (const auto it=this->restPersonalSets_.find(u.id);it!=this->restPersonalSets_.end() && it->second==id)
+                    this->restPersonalSets_.erase(it);
+            },
+            [&](const seventv::eventapi::KickUser &u){
+                if (const auto it=this->kickEmoteSets_.find(u.id);it!=this->kickEmoteSets_.end())
+                    removed+=it->second.removeAll(id);
+            }}, user);
+    DebugCount::decrease(DebugObject::SeventvPersonalEmoteAssignments,removed);
 }
 
 void SeventvPersonalEmotes::addEmoteSetForKickUser(const QString &emoteSetID,

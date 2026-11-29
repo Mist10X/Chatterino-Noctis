@@ -21,7 +21,7 @@
     },
     "output": [
         {
-            "channelName": "pajlada",
+            "channelName": "",
             "count": 1,
             "displayName": "",
             "elements": [
@@ -37,46 +37,27 @@
                     "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
-                        "AutoMod:"
-                    ]
-                },
-                {
-                    "color": "Text",
-                    "flags": "Text",
-                    "link": {
-                        "type": "None",
-                        "value": ""
-                    },
-                    "style": "ChatMedium",
-                    "tooltip": "",
-                    "trailingSpace": true,
-                    "type": "TextElement",
-                    "words": [
-                        "Hey!",
                         "Your",
                         "message",
-                        "is",
-                        "being",
-                        "checked",
-                        "by",
-                        "mods",
-                        "and",
                         "has",
-                        "not",
                         "been",
-                        "sent."
+                        "held",
+                        "for",
+                        "review",
+                        "by",
+                        "AutoMod."
                     ]
                 }
             ],
             "externalBadges": [
             ],
-            "flags": "PubSub|AutoMod|EventSub",
+            "flags": "System|DoNotTriggerNotification",
             "frozen": true,
             "id": "automod_e39e3c58-3d25-49fd-8c94-e776ef57a7f8",
             "localizedName": "",
-            "loginName": "automod",
-            "messageText": "AutoMod: Hey! Your message is being checked by mods and has not been sent.",
-            "searchText": "AutoMod: Hey! Your message is being checked by mods and has not been sent.",
+            "loginName": "",
+            "messageText": "Your message has been held for review by AutoMod.",
+            "searchText": "Your message has been held for review by AutoMod.",
             "serverReceivedTime": "2024-05-14T12:31:47Z",
             "timeoutUser": "",
             "twitchBadgeInfos": {

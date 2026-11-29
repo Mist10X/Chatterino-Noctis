@@ -867,6 +867,22 @@ private:
 };
 
 /// A small line icon (NoticeIconLayoutElement::Icon) in a message's text.
+class RaidOriginElement : public MessageElement
+{
+public:
+    static constexpr std::string_view TYPE = "raid-origin";
+    RaidOriginElement(QString login, QString displayName);
+    void addToContainer(MessageLayoutContainer &container,
+                        const MessageLayoutContext &ctx) override;
+    std::unique_ptr<MessageElement> clone() const override;
+    QJsonObject toJson() const override;
+    std::string_view type() const override;
+
+private:
+    QString login_;
+    QString displayName_;
+};
+
 class NoticeIconElement : public MessageElement
 {
 public:

@@ -1,6 +1,7 @@
 #include "controllers/commands/builtin/twitch/AddModerator.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/twitch/ModVipActions.hpp"
 #include "controllers/commands/CommandContext.hpp"
@@ -21,21 +22,21 @@ QString addModerator(const CommandContext &ctx)
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /mod command only works in Twitch channels.");
+            uiText("The /mod command only works in Twitch channels."));
         return "";
     }
     if (ctx.words.size() < 2)
     {
         ctx.channel->addSystemMessage(
-            "Usage: \"/mod <username>\" - Grant moderator status to a "
-            "user. Use \"/mods\" to list the moderators of this channel.");
+            uiText("Usage: \"/mod <username>\" - Grant moderator status to a "
+            "user. Use \"/mods\" to list the moderators of this channel."));
         return "";
     }
 
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     if (currentUser->isAnon())
     {
-        ctx.channel->addSystemMessage("You must be logged in to mod someone!");
+        ctx.channel->addSystemMessage(uiText("You must be logged in to mod someone!"));
         return "";
     }
 
@@ -56,35 +57,35 @@ QString addModerator(const CommandContext &ctx)
                 twitchChannel->roomId(), targetUser.id, [] {},
                 [channel, targetUser](auto error, auto message) {
                     QString errorMessage =
-                        QString("Failed to add channel moderator - ");
+                        uiText("Failed to add channel moderator - ");
 
                     using Error = HelixAddChannelModeratorError;
 
                     switch (error)
                     {
                         case Error::UserMissingScope: {
-                            errorMessage += "Missing required scope. "
+                            errorMessage += uiText("Missing required scope. "
                                             "Re-login with your "
-                                            "account and try again.";
+                                            "account and try again.");
                         }
                         break;
 
                         case Error::UserNotAuthorized: {
-                            errorMessage += "You don't have permission to "
-                                            "perform that action.";
+                            errorMessage += uiText("You don't have permission to "
+                                            "perform that action.");
                         }
                         break;
 
                         case Error::Ratelimited: {
                             errorMessage +=
-                                "You are being ratelimited by Twitch. Try "
-                                "again in a few seconds.";
+                                uiText("You are being ratelimited by Twitch. Try "
+                                "again in a few seconds.");
                         }
                         break;
 
                         case Error::TargetIsVIP: {
                             errorMessage +=
-                                QString("%1 is currently a VIP, \"/unvip\" "
+                                uiText("%1 is currently a VIP, \"/unvip\" "
                                         "them and "
                                         "retry this command.")
                                     .arg(targetUser.displayName);
@@ -93,20 +94,20 @@ QString addModerator(const CommandContext &ctx)
 
                         case Error::TargetAlreadyModded: {
                             errorMessage =
-                                QString("%1 is already a moderator of this "
+                                uiText("%1 is already a moderator of this "
                                         "channel.")
                                     .arg(targetUser.displayName);
                         }
                         break;
 
                         case Error::Forwarded: {
-                            errorMessage += message;
+                            errorMessage += uiText(message);
                         }
                         break;
 
                         case Error::Unknown:
                         default: {
-                            errorMessage += "An unknown error has occurred.";
+                            errorMessage += uiText("An unknown error has occurred.");
                         }
                         break;
                     }
@@ -115,7 +116,7 @@ QString addModerator(const CommandContext &ctx)
         },
         [channel{ctx.channel}, target] {
             channel->addSystemMessage(
-                QString("Could not look up user: %1. Check the username or log "
+                uiText("Could not look up user: %1. Check the username or log "
                         "in again.")
                     .arg(target));
         });

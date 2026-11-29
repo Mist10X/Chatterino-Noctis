@@ -1788,6 +1788,37 @@ bool messageHasTwitchBadge(const Message &message, QStringView badge)
     return false;
 }
 
+MessagePtr makeUsercardDateSeparator(const QDateTime &time)
+{
+    const auto date = time.toLocalTime().date();
+    const auto language = activeUiLanguage();
+    const auto locale = language.isEmpty() ? QLocale() : QLocale(language);
+    const auto text = locale.toString(date, QStringLiteral("d MMMM yyyy"));
+    MessageBuilder separator;
+    separator->flags.set(MessageFlag::System, MessageFlag::Centered,
+                         MessageFlag::DoNotLog,
+                         MessageFlag::DoNotTriggerNotification);
+    separator->serverReceivedTime = time;
+    separator->messageText = text;
+    separator->searchText = text;
+    separator.emplace<TextElement>(text, MessageElementFlag::Text,
+                                   MessageColor::System, FontStyle::ChatMediumBold);
+    return separator.release();
+}
+
+void appendUsercardMessage(Channel &channel, const MessagePtr &message)
+{
+    const auto date = message->serverReceivedTime.toLocalTime().date();
+    const auto last = channel.getLastMessage();
+    if (date.isValid() &&
+        (!last || last->serverReceivedTime.toLocalTime().date() != date))
+    {
+        channel.addMessage(makeUsercardDateSeparator(message->serverReceivedTime),
+                           MessageContext::Repost);
+    }
+    channel.addMessage(message, MessageContext::Repost);
+}
+
 ChannelPtr filterMessages(const QString &userName, const QString &userId,
                           ChannelPtr channel)
 {
@@ -1808,7 +1839,7 @@ ChannelPtr filterMessages(const QString &userName, const QString &userId,
     {
         if (checkMessageUserName(userName, message, userId, channel->getName()))
         {
-            channelPtr->addMessage(message, MessageContext::Repost);
+            appendUsercardMessage(*channelPtr, message);
         }
     }
 
@@ -2769,6 +2800,8 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                                         {
                                             twitchChannel
                                                 ->refreshLeadModStatus();
+                                            self->resetUsercardMessageLoader();
+                                            self->updateLatestMessages();
                                         }
                                     }
 
@@ -3336,15 +3369,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         actionsLayout->addWidget(this->ui_.historyButton);
         QObject::connect(this->ui_.historyButton, &Button::leftClicked, this,
                          [this] {
-                             if (this->canUsePublicHistory())
-                             {
-                                 this->requestPublicHistory(HistoryRequest::Manual);
-                             }
-                             else if (!this->offlinePreview_ &&
-                                      this->canLoadMoreUsercardMessages())
-                             {
-                                 this->requestMoreUsercardMessages(true);
-                             }
+                             this->requestMoreUsercardMessages(true);
                          });
         rightLayout->insertWidget(0, messagesHeader);
         this->ui_.noMessagesLabel = new Label(tr("В буфере сообщений нет"));
@@ -3361,15 +3386,6 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->ui_.latestMessages->installEventFilter(this);
         this->ui_.latestMessages->getScrollBar().installEventFilter(this);
 
-        auto loadMore =
-            new LabelButton("Load more messages", this, QSize{8, 2});
-        loadMore->setVisible(false);
-        loadMore->setToolTip(uiText("Load older messages from Twitch mod logs"));
-        this->ui_.loadMoreMessages = loadMore;
-
-        QObject::connect(loadMore, &Button::leftClicked, this, [this] {
-            this->requestMoreUsercardMessages(true);
-        });
         this->usercardScrollConnection_ =
             std::make_unique<pajlada::Signals::ScopedConnection>(
                 this->ui_.latestMessages->getScrollBar()
@@ -3378,11 +3394,9 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                         this->maybeLoadMoreUsercardMessagesFromScroll();
                     }));
 
-        logs->addWidget(this->ui_.loadMoreMessages);
         logs->addWidget(this->ui_.noMessagesLabel);
         logs->addWidget(this->ui_.latestMessages);
         logs->setAlignment(this->ui_.noMessagesLabel, Qt::AlignHCenter);
-        logs->setAlignment(this->ui_.loadMoreMessages, Qt::AlignHCenter);
     }
 
     // The masked ring does not intercept any central controls or scrolling.
@@ -3396,7 +3410,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     }
     this->updateUsercardStatusIcons();
     std::ignore = this->userStateChanged_.connect([this] {
-        this->updateLoadMoreMessagesButton();
+        this->updatePublicHistoryButton();
     });
     this->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Policy::Ignored);
     // Ellipsize metadata instead of imposing the widest name/status on both
@@ -3679,15 +3693,41 @@ void UserInfoPopup::finishCardDrag()
     {
         this->releaseMouse();
     }
+    // A badge animation can finish while the pointer owns the position.
+    // Once released, constrain the expanded card to the current monitor.
+    if (this->badgeFitBase_ && this->ui_.badgeStrip &&
+        this->ui_.badgeStrip->property("expanded").toBool())
+    {
+        if (!this->badgeFitInProgress_)
+        {
+            this->applyAutoFitGeometry(this->geometry());
+        }
+        this->scheduleExpandedBadgeFit();
+    }
 }
 
 void UserInfoPopup::applyAutoFitGeometry(const QRect &geometry)
 {
     // All automatic adjustments may change size, but must not compete with
     // the pointer or undo a position the user already chose.
-    if (this->cardDragOffset_ || this->userMovedCard_)
+    if (this->cardDragOffset_)
     {
         this->resize(geometry.size());
+    }
+    else if (this->userMovedCard_)
+    {
+        // Preserve a manually chosen position while it remains valid. The
+        // old unconditional resize bypassed the screen-edge correction for
+        // every future expansion, even long after the drag ended.
+        QRect desired(this->pos(), geometry.size());
+        if (auto *screen = this->screen())
+        {
+            const auto available = screen->availableGeometry();
+            desired.setHeight(std::min(desired.height(), available.height()));
+            desired.moveTop(std::clamp(desired.top(), available.top(),
+                std::max(available.top(), available.bottom() - desired.height() + 1)));
+        }
+        this->setGeometry(desired);
     }
     else
     {
@@ -4582,7 +4622,6 @@ void UserInfoPopup::setOfflinePreviewData(const UserInfoPreviewData &data)
     this->ui_.noMessagesLabel->setText(
         tr("В загруженном буфере канала сообщений нет"));
     this->ui_.noMessagesLabel->setVisible(!hasMessages);
-    this->ui_.loadMoreMessages->hide();
     const auto channelName =
         data.messages ? data.messages->getName() : QString();
     this->setMessagesHeading(channelName);
@@ -5077,23 +5116,6 @@ void UserInfoPopup::installEvents()
             this->updateLiveIndicatorDisplay();
         },
         this->signalHolder_);
-    getSettings()->showUsercardLoadMoreMessagesButton.connect(
-        [this](bool) {
-            this->updateLoadMoreMessagesButton();
-        },
-        this->signalHolder_);
-    getSettings()->alwaysLoadMoreUsercardMessages.connect(
-        [this](bool enabled) {
-            if (!enabled)
-            {
-                this->usercardMessagesLazyLoadEnabled_ = false;
-                this->updateLoadMoreMessagesButton();
-                return;
-            }
-
-            this->maybeStartUsercardMessageAutoLoad();
-        },
-        this->signalHolder_);
     getSettings()->moltorinoAuthAccounts.connect(
         [this](const QString &, auto) {
             this->moderationCountsKey_.clear();
@@ -5105,7 +5127,7 @@ void UserInfoPopup::installEvents()
             }
             this->updateUsercardFollowButton();
             this->userStateChanged_.invoke();
-            this->updateLoadMoreMessagesButton();
+            this->updatePublicHistoryButton();
             this->maybeStartUsercardMessageAutoLoad();
         },
         this->signalHolder_);
@@ -5211,6 +5233,7 @@ void UserInfoPopup::refreshUsercardModerationCounts()
     this->moderationCountsKey_ = key;
     const auto generation = ++this->moderationCountsGeneration_;
     this->ui_.timeoutWidget->setPunishmentCounts(placeholder);
+    this->ui_.timeoutWidget->setPunishmentStatus(showCounts ? uiText("Ban status: unknown") : QString{});
     if (!available)
     {
         return;
@@ -5222,6 +5245,26 @@ void UserInfoPopup::refreshUsercardModerationCounts()
     const auto accountId = account->getUserId();
     const auto targetId = this->userId_;
     const QPointer<UserInfoPopup> self(this);
+    const auto valid = [self, generation, channelId, accountId, targetId] {
+        if (!self || generation != self->moderationCountsGeneration_ ||
+            self->userId_ != targetId || !self->showLocalModerationPanel())
+            return false;
+        const auto *source = dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
+        const auto current = getApp()->getAccounts()->twitch.getCurrent();
+        return source && source->roomId() == channelId && source->hasModRights() &&
+               current && current->getUserId() == accountId;
+    };
+    this->ui_.timeoutWidget->setPunishmentStatus(uiText("Checking..."));
+    TwitchGql::getChatBanStatus(channelId, targetId, token,
+        [self, valid](bool banned) {
+            if (valid())
+                self->ui_.timeoutWidget->setPunishmentStatus(
+                    uiText(banned ? "Banned" : "Not banned"), banned);
+        },
+        [self, valid](const QString &) {
+            if (valid())
+                self->ui_.timeoutWidget->setPunishmentStatus(uiText("Ban status: unknown"));
+        });
     TwitchGql::getUsercardModerationCounts(channelId, targetId, token,
         [self, generation, channelId, accountId, targetId](std::optional<GqlUsercardModerationCounts> counts) {
             if (!self || generation != self->moderationCountsGeneration_ ||
@@ -5366,6 +5409,7 @@ void UserInfoPopup::setData(const QString &name,
     this->moderationCountsKey_.clear();
     ++this->moderationCountsGeneration_;
     this->ui_.timeoutWidget->setPunishmentCounts({});
+    this->ui_.timeoutWidget->setPunishmentStatus({});
     const QStringView idPrefix = u"id:";
     bool isId = name.startsWith(idPrefix);
     this->historyProfileDisplayName_.clear();
@@ -5759,7 +5803,7 @@ void UserInfoPopup::updateYouTubeLatestMessages()
         {
             if (matches(message))
             {
-                channelPtr->addMessage(message, MessageContext::Repost);
+                appendUsercardMessage(*channelPtr, message);
             }
         }
     }
@@ -5782,8 +5826,8 @@ void UserInfoPopup::updateYouTubeLatestMessages()
                         }
                         if (this->usercardMessagesChannel_)
                         {
-                            this->usercardMessagesChannel_->addMessage(
-                                message, MessageContext::Repost);
+                            appendUsercardMessage(*this->usercardMessagesChannel_,
+                                                  message);
                             this->updateUsercardMessagesVisibility();
                         }
                     }));
@@ -5828,8 +5872,8 @@ void UserInfoPopup::updateLatestMessages()
                     if (this->usercardMessagesChannel_ &&
                         this->usercardMessagesChannel_->hasMessages())
                     {
-                        this->usercardMessagesChannel_->addMessage(
-                            message, MessageContext::Repost);
+                        appendUsercardMessage(*this->usercardMessagesChannel_,
+                                              message);
                         this->updateUsercardMessagesVisibility();
                     }
                     else
@@ -5847,8 +5891,6 @@ void UserInfoPopup::updateUsercardMessagesVisibility()
                              this->usercardMessagesChannel_->hasMessages();
     const bool hadMessages = this->ui_.latestMessages->isVisible();
     const bool hadNoMessagesLabel = this->ui_.noMessagesLabel->isVisible();
-    const bool hadLoadMoreButton = this->ui_.loadMoreMessages != nullptr &&
-                                   this->ui_.loadMoreMessages->isVisible();
     const auto previousNoMessagesText = this->ui_.noMessagesLabel->getText();
     const auto noMessagesText =
         this->usercardMessagesLoading_ || this->publicHistoryLoading_
@@ -5860,13 +5902,9 @@ void UserInfoPopup::updateUsercardMessagesVisibility()
     this->ui_.latestMessages->setVisible(hasMessages);
     this->ui_.noMessagesLabel->setText(noMessagesText);
     this->ui_.noMessagesLabel->setVisible(!hasMessages);
-    this->updateLoadMoreMessagesButton();
     this->updatePublicHistoryButton();
 
-    const bool hasLoadMoreButton = this->ui_.loadMoreMessages != nullptr &&
-                                   this->ui_.loadMoreMessages->isVisible();
     if (hadMessages != hasMessages || hadNoMessagesLabel != !hasMessages ||
-        hadLoadMoreButton != hasLoadMoreButton ||
         previousNoMessagesText != noMessagesText)
     {
         // Preserve the user's chosen responsive window size during loading and
@@ -5934,7 +5972,8 @@ bool UserInfoPopup::hasCachedOlderHistory() const
 void UserInfoPopup::scheduleHistoryViewportFill()
 {
     if (this->historyViewportFillQueued_ || this->historyViewportFillBlocked_ ||
-        this->publicHistoryLoading_ || !this->ui_.latestMessages ||
+        this->publicHistoryLoading_ || this->usercardMessagesLoading_ ||
+        !this->ui_.latestMessages ||
         (!this->publicHistoryStarted_ && !this->offlineHistoryAutoFill_) ||
         (this->offlinePreview_ && !this->offlineHistoryAutoFill_) ||
         !this->canUsePublicHistory())
@@ -5945,7 +5984,8 @@ void UserInfoPopup::scheduleHistoryViewportFill()
         if (generation != this->usercardMessagesRequestGeneration_)
             return;
         this->historyViewportFillQueued_ = false;
-        if (this->publicHistoryLoading_ || this->historyViewportFillBlocked_ ||
+        if (this->publicHistoryLoading_ || this->usercardMessagesLoading_ ||
+            this->historyViewportFillBlocked_ ||
             !this->ui_.messagesPage->isVisible() || this->publicHistoryWindowLimited_)
             return;
         // A freshly replaced ChannelView can still carry the previous scrollbar
@@ -6295,19 +6335,7 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
         const auto date = message->serverReceivedTime.toLocalTime().date();
         if (date.isValid() && date != previousDate)
         {
-            MessageBuilder separator;
-            separator->flags.set(MessageFlag::System, MessageFlag::Centered,
-                                 MessageFlag::DoNotLog,
-                                 MessageFlag::DoNotTriggerNotification);
-            const auto text =
-                date == QDate::currentDate()
-                    ? tr("сегодня")
-                    : QLocale(QLocale::Russian).toString(date, "d MMMM");
-            separator->messageText = text;
-            separator->serverReceivedTime = message->serverReceivedTime;
-            separator.emplace<TextElement>(text, MessageElementFlag::Text,
-                                           MessageColor::System);
-            rendered.push_back(separator.release());
+            rendered.push_back(makeUsercardDateSeparator(message->serverReceivedTime));
             previousDate = date;
         }
         rendered.push_back(message);
@@ -6424,18 +6452,21 @@ void UserInfoPopup::updatePublicHistoryButton()
     {
         return;
     }
+    const bool modLogs = !this->offlinePreview_ &&
+        this->canLoadMoreUsercardMessages() && this->usercardMessagesHasNextPage_;
     const bool available = this->canUsePublicHistory();
+    const bool loading = this->publicHistoryLoading_ || this->usercardMessagesLoading_;
     this->ui_.historyButton->setEnabled(
-        !this->publicHistoryLoading_ &&
-        (available ||
-         (!this->offlinePreview_ && this->canLoadMoreUsercardMessages())));
+        !loading && (modLogs || available));
     this->ui_.historyButton->setText(
-        this->publicHistoryLoading_ ? tr("Загрузка…") : tr("История"));
+        loading ? tr("Загрузка…") : tr("История"));
     this->ui_.historyButton->setToolTip(
-        (!this->publicHistoryStatus_.isEmpty() ? this->publicHistoryStatus_
-         : available ? tr("Публичные логи чата. Прокрутите вверх, чтобы "
-                          "загрузить ещё")
-                     : tr("Включите публичные логи в настройках")) +
+        (!this->usercardMessagesError_.isEmpty() && modLogs
+            ? uiText("Couldn't load messages. Try again.")
+         : !this->publicHistoryStatus_.isEmpty() ? this->publicHistoryStatus_
+         : modLogs || available
+            ? uiText("Load older messages. They also load when you scroll up.")
+            : uiText("No source for older messages is available")) +
         (this->publicHistoryWindowLimited_
              ? tr(" · Буфер карточки ограничен; старые строки доступны "
                   "прокруткой")
@@ -6450,10 +6481,8 @@ void UserInfoPopup::resetUsercardMessageLoader()
     this->usercardMessagesError_.clear();
     this->usercardMessagesLoading_ = false;
     this->usercardMessagesHasNextPage_ = true;
-    this->usercardMessagesLazyLoadEnabled_ =
-        getSettings()->alwaysLoadMoreUsercardMessages;
     this->usercardMessagesChannel_.reset();
-    this->updateLoadMoreMessagesButton();
+    this->updatePublicHistoryButton();
 }
 
 bool UserInfoPopup::canLoadMoreUsercardMessages() const
@@ -6481,77 +6510,37 @@ bool UserInfoPopup::canLoadMoreUsercardMessages() const
     return !auth.legacy || twitchChannel->hasModRights();
 }
 
-void UserInfoPopup::updateLoadMoreMessagesButton()
-{
-    auto *button = this->ui_.loadMoreMessages;
-    if (button == nullptr)
-    {
-        return;
-    }
-
-    const bool canLoad = getSettings()->showUsercardLoadMoreMessagesButton &&
-                         this->canLoadMoreUsercardMessages() &&
-                         this->usercardMessagesHasNextPage_ &&
-                         !this->usercardMessagesLazyLoadEnabled_;
-    button->setVisible(canLoad);
-    button->setEnabled(canLoad && !this->usercardMessagesLoading_);
-
-    if (this->usercardMessagesLoading_)
-    {
-        button->setText(uiText("Loading messages..."));
-        button->setToolTip(uiText("Loading older messages from Twitch mod logs"));
-    }
-    else
-    {
-        button->setText(uiText("Load more messages"));
-        button->setToolTip(this->usercardMessagesError_.isEmpty()
-                               ? uiText("Load older messages from Twitch mod logs")
-                               : uiText("Couldn't load messages. Try again."));
-    }
-}
-
 void UserInfoPopup::maybeStartUsercardMessageAutoLoad()
 {
-    if (!getSettings()->alwaysLoadMoreUsercardMessages ||
-        !this->canLoadMoreUsercardMessages() ||
-        !this->usercardMessagesHasNextPage_)
-    {
-        return;
-    }
-
-    this->usercardMessagesLazyLoadEnabled_ = true;
-    this->updateLoadMoreMessagesButton();
-
-    const bool hasMessages = this->usercardMessagesChannel_ &&
-                             this->usercardMessagesChannel_->hasMessages();
-    if (!hasMessages)
-    {
-        this->requestMoreUsercardMessages(false);
-        return;
-    }
-
-    this->maybeLoadMoreUsercardMessagesFromScroll();
+    if (this->usercardMessagesChannel_ && this->usercardMessagesChannel_->hasMessages())
+        this->maybeLoadMoreUsercardMessagesFromScroll();
 }
 
-void UserInfoPopup::requestMoreUsercardMessages(bool enableLazyLoadOnSuccess)
+void UserInfoPopup::requestMoreUsercardMessages(bool manual)
 {
-    if (this->usercardMessagesLoading_ ||
-        !this->canLoadMoreUsercardMessages() ||
-        !this->usercardMessagesHasNextPage_)
+    if (this->usercardMessagesLoading_ || this->publicHistoryLoading_)
     {
+        return;
+    }
+    if (this->offlinePreview_ || !this->canLoadMoreUsercardMessages() ||
+        !this->usercardMessagesHasNextPage_ ||
+        (!manual && !this->usercardMessagesError_.isEmpty()))
+    {
+        if (manual || !this->historyViewportFillBlocked_)
+            this->requestPublicHistory(HistoryRequest::Manual);
         return;
     }
 
     this->usercardMessagesError_.clear();
     this->usercardMessagesLoading_ = true;
     this->updateUsercardMessagesVisibility();
-    this->fetchMoreUsercardMessages(2, enableLazyLoadOnSuccess);
+    this->fetchMoreUsercardMessages(2);
 }
 
 void UserInfoPopup::maybeLoadMoreUsercardMessagesFromScroll()
 {
-    if (!this->usercardMessagesLazyLoadEnabled_ ||
-        this->usercardMessagesLoading_ || !this->usercardMessagesHasNextPage_)
+    if (this->offlinePreview_ || this->usercardMessagesLoading_ ||
+        this->publicHistoryLoading_ || !this->ui_.messagesPage->isVisible())
     {
         return;
     }
@@ -6566,14 +6555,12 @@ void UserInfoPopup::maybeLoadMoreUsercardMessagesFromScroll()
     this->requestMoreUsercardMessages(false);
 }
 
-void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft,
-                                              bool enableLazyLoadOnSuccess)
+void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
 {
     auto *twitchChannel =
         dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
     if (twitchChannel == nullptr)
     {
-        this->usercardMessagesLazyLoadEnabled_ = false;
         this->usercardMessagesLoading_ = false;
         this->updateUsercardMessagesVisibility();
         return;
@@ -6588,7 +6575,6 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft,
             authError.isEmpty()
                 ? uiText(QStringLiteral("No saved Chatterino Noctis moderator login found."))
                 : authError;
-        this->usercardMessagesLazyLoadEnabled_ = false;
         this->usercardMessagesLoading_ = false;
         this->updateUsercardMessagesVisibility();
         return;
@@ -6606,8 +6592,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft,
     TwitchGql::getUsercardMessagesBySender(
         channelId, targetUserId, cursor, auth.token,
         [self, generation, targetUserId, channelName, emptyPageSkipsLeft,
-         oldestLoadedMessage,
-         enableLazyLoadOnSuccess](GqlUsercardMessagePage page) mutable {
+         oldestLoadedMessage](GqlUsercardMessagePage page) mutable {
             if (!self ||
                 generation != self->usercardMessagesRequestGeneration_ ||
                 self->userId_ != targetUserId)
@@ -6655,11 +6640,9 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft,
 
             if (!messages.empty())
             {
-                self->usercardMessagesChannel_->addMessagesAtStart(messages);
-                if (enableLazyLoadOnSuccess)
-                {
-                    self->usercardMessagesLazyLoadEnabled_ = true;
-                }
+                self->publicHistoryMessages_.insert(
+                    self->publicHistoryMessages_.end(), messages.begin(), messages.end());
+                self->rebuildPublicHistoryView(true);
                 self->usercardMessagesLoading_ = false;
                 self->usercardMessagesError_.clear();
                 self->updateUsercardMessagesVisibility();
@@ -6674,13 +6657,14 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft,
 
             if (self->usercardMessagesHasNextPage_ && emptyPageSkipsLeft > 0)
             {
-                self->fetchMoreUsercardMessages(emptyPageSkipsLeft - 1,
-                                                enableLazyLoadOnSuccess);
+                self->fetchMoreUsercardMessages(emptyPageSkipsLeft - 1);
                 return;
             }
 
             self->usercardMessagesLoading_ = false;
             self->updateUsercardMessagesVisibility();
+            if (!self->usercardMessagesHasNextPage_)
+                self->requestMoreUsercardMessages(false);
         },
         [self, generation](const QString &error) {
             if (!self || generation != self->usercardMessagesRequestGeneration_)
@@ -6691,9 +6675,9 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft,
             qCWarning(chatterinoWidget)
                 << "Failed to load usercard messages:" << error;
             self->usercardMessagesError_ = error;
-            self->usercardMessagesLazyLoadEnabled_ = false;
             self->usercardMessagesLoading_ = false;
             self->updateUsercardMessagesVisibility();
+            self->requestMoreUsercardMessages(false);
         });
 }
 
@@ -6830,7 +6814,7 @@ void UserInfoPopup::updateUserData()
         }
 
         this->resetNameHistory();
-        this->updateLoadMoreMessagesButton();
+        this->updatePublicHistoryButton();
         this->maybeStartUsercardMessageAutoLoad();
         this->helixAvatarUrl_ = user.profileImageUrl;
         this->updateAvatarUrl();
@@ -8988,9 +8972,19 @@ UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost)
     this->localActionsGroup_->setAttribute(Qt::WA_StyledBackground);
     localLayout->setContentsMargins(12, 8, 12, 8);
     localLayout->setSpacing(5);
-    auto *modTitle = new QLabel(uiText("Moderation"), this->localActionsGroup_);
+    auto *modTitle = new QLabel(uiText("Channel moderation"), this->localActionsGroup_);
     modTitle->setObjectName("UsercardModerationTitle");
-    localLayout->addWidget(modTitle);
+    auto *headerRow = new QHBoxLayout;
+    headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->setSpacing(8);
+    headerRow->addWidget(modTitle);
+    headerRow->addStretch(1);
+    this->punishmentStatus_ = new QLabel(this->localActionsGroup_);
+    this->punishmentStatus_->setObjectName("UsercardPunishmentStatus");
+    this->punishmentStatus_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    headerRow->addWidget(this->punishmentStatus_);
+    this->punishmentStatus_->hide();
+    localLayout->addLayout(headerRow);
     this->punishmentCounts_ = new QLabel(this->localActionsGroup_);
     this->punishmentCounts_->setObjectName("UsercardModerationCounts");
     this->punishmentCounts_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -9122,6 +9116,14 @@ void UserInfoPopup::TimeoutWidget::setPunishmentCounts(const QString &text)
         return;
     this->punishmentCounts_->setText(text);
     this->punishmentCounts_->setVisible(!text.isEmpty());
+}
+
+void UserInfoPopup::TimeoutWidget::setPunishmentStatus(const QString &text, bool banned)
+{
+    this->punishmentStatus_->setText(text);
+    this->punishmentStatus_->setStyleSheet(banned
+        ? QStringLiteral("color: #e99ba6;") : QString{});
+    this->punishmentStatus_->setVisible(!text.isEmpty());
 }
 
 void UserInfoPopup::TimeoutWidget::setActionsEnabled(bool localEnabled, bool crossEnabled)
@@ -9259,6 +9261,8 @@ void UserInfoPopup::previewModerationStrip(bool countsLoaded)
     const auto value = countsLoaded ? QStringLiteral("0") : QStringLiteral("—");
     this->ui_.timeoutWidget->setPunishmentCounts(
         uiText("Bans: %1 · Timeouts: %2").arg(value, value));
+    const bool banned = countsLoaded && qEnvironmentVariableIsSet("NOCTIS_PREVIEW_BANNED");
+    this->ui_.timeoutWidget->setPunishmentStatus(countsLoaded ? uiText(banned ? "Banned" : "Not banned") : uiText("Checking..."), banned);
     this->ui_.timeoutWidget->setCrossVisible(true);
     this->ui_.timeoutWidget->setActionsEnabled(countsLoaded, countsLoaded);
     this->ui_.timeoutWidget->setVisible(true);

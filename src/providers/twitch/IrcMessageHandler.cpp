@@ -410,9 +410,9 @@ MessagePtr parseNoticeMessage(Communi::IrcNoticeMessage *message)
         const auto linkColor = MessageColor(MessageColor::Link);
         const auto accountsLink = Link(Link::OpenAccountsPage, QString());
         const auto curUser = getApp()->getAccounts()->twitch.getCurrent();
-        const auto expirationText = QString("Login expired for user \"%1\"!")
+        const auto expirationText = uiText("Login expired for user \"%1\"!")
                                         .arg(curUser->getUserName());
-        const auto loginPromptText = QString("Try adding your account again.");
+        const auto loginPromptText = uiText("Try adding your account again.");
 
         MessageBuilder builder;
         auto text = QString("%1 %2").arg(expirationText, loginPromptText);
@@ -439,11 +439,12 @@ MessagePtr parseNoticeMessage(Communi::IrcNoticeMessage *message)
 
     if (message->tags().getOrEmpty("msg-id") == "msg_timedout")
     {
-        QString remainingTime =
-            formatTime(message->content().split(" ").value(5));
+        bool durationOk = false;
+        const auto duration = message->content().split(" ").value(5).toInt(&durationOk);
+        QString remainingTime = durationOk ? formatUiTime(duration) : uiText("n/a");
         QString formattedMessage =
             uiText("You are timed out for %1.")
-                .arg(remainingTime.isEmpty() ? "0s" : remainingTime);
+                .arg(remainingTime.isEmpty() ? uiText("0s") : remainingTime);
 
         return makeSystemMessage(formattedMessage,
                                  calculateMessageTime(message).time());
@@ -1063,6 +1064,30 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
         return;
     }
 
+    if (msgType == "raid")
+    {
+        // History also provides raid context; never revive an undated raid.
+        auto sent = tags.getOrEmpty("tmi-sent-ts").toLongLong();
+        if (sent <= 0 && !tags.has("historical") &&
+            sink.sinkTraits().has(MessageSinkTrait::UpdateCurrentUserState))
+            sent = QDateTime::currentMSecsSinceEpoch();
+        auto sourceRoom = tags.getOrEmpty("source-room-id");
+        if (sourceRoom.isEmpty() || sourceRoom == tags.getOrEmpty("room-id") ||
+            sourceRoom == channel->roomId())
+        {
+            channel->raidOrigins.remember(
+                tags.getOrEmpty("msg-param-login"),
+                tags.getOrEmpty("msg-param-displayName"), sent,
+                tags.getOrEmpty("user-id"));
+        }
+    }
+
+    if (msgType == "standardpayforward" || msgType == "communitypayforward" ||
+        msgType == "giftpaidupgrade" || msgType == "anongiftpaidupgrade")
+    {
+        return;
+    }
+
     QString content;
     if (parameters.size() >= 2)
     {
@@ -1475,7 +1500,7 @@ void IrcMessageHandler::handleJoinMessage(Communi::IrcMessage *message)
         // After a drop the connection status line already says so.
         if (!connectionTroubleRecent(twitchChannel->getName()))
         {
-            twitchChannel->addSystemMessage("joined channel");
+            twitchChannel->addSystemMessage(uiText("joined channel"));
         }
         twitchChannel->joined.invoke();
     }

@@ -37,6 +37,30 @@ inline QString login(QString value)
     static const QRegularExpression re(QStringLiteral("\\A[A-Za-z0-9_]{2,25}\\z"));
     return re.match(value).hasMatch() ? value.toLower() : QString{};
 }
+// A reward has one target. Accept accompanying text without interpreting every
+// word as a separate punishment target. A malformed leading @mention fails
+// closed; do not fall through to a different person.
+inline QString rewardTargetLogin(const QString &text)
+{
+    const auto value = text.trimmed();
+    static const QRegularExpression first(
+        QStringLiteral(R"(\A@?([A-Za-z0-9_]{2,25})(?=$|\s|[,;]|[!?]+(?=\s|$)|:(?=\s|$)|\.(?=\s|$)))"));
+    if (const auto match = first.match(value); match.hasMatch())
+        return login(match.captured(1));
+    if (value.startsWith(u'@'))
+        return {};
+    // An explicit mention can follow explanatory text, but not occur inside
+    // an email address, URL or another token.
+    static const QRegularExpression mention(
+        QStringLiteral(R"((?:\A|\s|\()@([^\s]+))"));
+    const auto match = mention.match(value);
+    if (!match.hasMatch())
+        return {};
+    auto token = match.captured(1);
+    while (!token.isEmpty() && QStringLiteral(",;:!?().").contains(token.back()))
+        token.chop(1);
+    return login(token);
+}
 inline bool validId(const QString &value)
 {
     static const QRegularExpression re(QStringLiteral("\\A[1-9][0-9]{0,19}\\z"));

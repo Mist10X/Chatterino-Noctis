@@ -57,13 +57,14 @@ void makeModeMessage(EventSubMessageBuilder &builder,
 QString stringifyAutomodReason(const lib::automod::AutomodReason &reason,
                                QStringView /* message */)
 {
-    return reason.category.qt() % u" level " % QString::number(reason.level);
+    return uiText("%1 level %2").arg(uiText(reason.category.qt()),
+                                    QString::number(reason.level));
 }
 
 QString stringifyAutomodReason(const std::string &reason,
                                QStringView /* message */)
 {
-    return QString::fromStdString(reason).replace(u'_', u' ');
+    return uiText(QString::fromStdString(reason).replace(u'_', u' '));
 }
 
 QString stringifyAutomodReason(const lib::automod::BlockedTermReason &reason,
@@ -71,15 +72,15 @@ QString stringifyAutomodReason(const lib::automod::BlockedTermReason &reason,
 {
     if (reason.termsFound.empty())
     {
-        return u"blocked term usage"_s;
+        return uiText("blocked term usage");
     }
 
     QString msg = [&] {
         if (reason.termsFound.size() == 1)
         {
-            return u"matches 1 blocked term"_s;
+            return uiText("matches 1 blocked term");
         }
-        return u"matches %1 blocked terms"_s.arg(reason.termsFound.size());
+        return uiText("matches %1 blocked terms").arg(reason.termsFound.size());
     }();
 
     if (getSettings()->streamerModeHideBlockedTermText &&
@@ -210,9 +211,9 @@ void makeModerateMessage(EventSubMessageBuilder &builder,
     QString text;
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate("has added", text);
+    builder.emplaceSystemTextAndUpdate(uiText("has added"), text);
     builder.appendUser(action.userName, action.userLogin, text);
-    builder.emplaceSystemTextAndUpdate("as a VIP of this channel.", text);
+    builder.emplaceSystemTextAndUpdate(uiText("as a VIP of this channel."), text);
 
     builder.setMessageAndSearchText(text);
 }
@@ -225,9 +226,9 @@ void makeModerateMessage(
     QString text;
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate("has removed", text);
+    builder.emplaceSystemTextAndUpdate(uiText("has removed"), text);
     builder.appendUser(action.userName, action.userLogin, text);
-    builder.emplaceSystemTextAndUpdate("as a VIP of this channel.", text);
+    builder.emplaceSystemTextAndUpdate(uiText("from the VIPs of this channel."), text);
 
     builder.setMessageAndSearchText(text);
 }
@@ -240,7 +241,7 @@ void makeModerateMessage(EventSubMessageBuilder &builder,
     QString text;
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate("has warned", text);
+    builder.emplaceSystemTextAndUpdate(uiText("has warned"), text);
     builder.appendUser(action.userName, action.userLogin, text, false);
 
     QStringList reasons;
@@ -282,12 +283,12 @@ void makeModerateMessage(
     bool isShared = event.isFromSharedChat();
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate("unbanned", text);
+    builder.emplaceSystemTextAndUpdate(uiText("unbanned"), text);
     builder.appendUser(action.userName, action.userLogin, text, isShared);
 
     if (isShared)
     {
-        builder.emplaceSystemTextAndUpdate("in", text);
+        builder.emplaceSystemTextAndUpdate(uiText("in"), text);
         builder.appendUser(*event.sourceBroadcasterUserName,
                            *event.sourceBroadcasterUserLogin, text, false);
     }
@@ -310,12 +311,12 @@ void makeModerateMessage(
     bool isShared = event.isFromSharedChat();
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate("untimedout", text);
+    builder.emplaceSystemTextAndUpdate(uiText("untimedout"), text);
     builder.appendUser(action.userName, action.userLogin, text, isShared);
 
     if (isShared)
     {
-        builder.emplaceSystemTextAndUpdate("in", text);
+        builder.emplaceSystemTextAndUpdate(uiText("in"), text);
         builder.appendUser(*event.sourceBroadcasterUserName,
                            *event.sourceBroadcasterUserLogin, text, false);
     }
@@ -338,14 +339,14 @@ void makeModerateMessage(
     (void)event;
     builder->loginName.clear();
     QString text;
-    builder.emplace<TextElement>("A message from", MessageElementFlag::Text,
+    builder.emplace<TextElement>(uiText("A message from"), MessageElementFlag::Text,
                                  MessageColor::System);
     builder
         .emplace<TextElement>(action.userName.qt(),
                               MessageElementFlag::Username,
                               MessageColor::System, FontStyle::ChatMediumBold)
         ->setLink({Link::UserInfo, action.userLogin.qt()});
-    builder.emplace<TextElement>("was deleted:", MessageElementFlag::Text,
+    builder.emplace<TextElement>(uiText("was deleted:"), MessageElementFlag::Text,
                                  MessageColor::System);
 
     auto limit = getSettings()->deletedMessageLengthLimit.getValue();
@@ -368,7 +369,7 @@ void makeModerateMessage(
         text.append(action.messageBody.qt());
     }
 
-    text = QString("A message from %1 was deleted: %2")
+    text = uiText("A message from %1 was deleted: %2")
                .arg(action.userLogin.qt(), text);
     builder.setMessageAndSearchText(text);
     builder->timeoutUser = action.userLogin.qt();
@@ -467,11 +468,11 @@ void makeModerateMessage(
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
     if (action.action == "add")
     {
-        builder.emplaceSystemTextAndUpdate(u"added"_s, text);
+        builder.emplaceSystemTextAndUpdate(uiText("added"), text);
     }
     else
     {
-        builder.emplaceSystemTextAndUpdate(u"removed"_s, text);
+        builder.emplaceSystemTextAndUpdate(uiText("removed"), text);
     }
 
     QString terms;
@@ -483,11 +484,11 @@ void makeModerateMessage(
             {
                 if (action.terms.size() == 2)
                 {
-                    terms.append(u" and ");
+                    terms.append(uiText(" and "));
                 }
                 else
                 {
-                    terms.append(u", and ");
+                    terms.append(uiText(", and "));
                 }
             }
             else
@@ -500,21 +501,26 @@ void makeModerateMessage(
         terms.append(u'"');
     }
     builder.emplaceSystemTextAndUpdate(terms, text);
-    builder.emplaceSystemTextAndUpdate(u"as"_s, text);
-    if (action.terms.size() == 1)
+    // Russian uses a single phrase with the correct agreement for the list.
+    if (activeUiLanguage() == u"ru")
     {
-        builder.emplaceSystemTextAndUpdate(u"a"_s, text);
-    }
-    builder.emplaceSystemTextAndUpdate(action.list.qt(), text);
-    if (action.terms.size() == 1)
-    {
-        builder.emplaceSystemTextAndUpdate(u"term"_s, text);
+        builder.emplaceSystemTextAndUpdate(
+            uiText(action.list.qt() == u"blocked"
+                       ? "on the AutoMod blocked terms list."
+                       : "on the AutoMod permitted terms list."), text);
     }
     else
     {
-        builder.emplaceSystemTextAndUpdate(u"terms"_s, text);
+        builder.emplaceSystemTextAndUpdate(u"as"_s, text);
+        if (action.terms.size() == 1)
+        {
+            builder.emplaceSystemTextAndUpdate(u"a"_s, text);
+        }
+        builder.emplaceSystemTextAndUpdate(action.list.qt(), text);
+        builder.emplaceSystemTextAndUpdate(
+            action.terms.size() == 1 ? u"term"_s : u"terms"_s, text);
+        builder.emplaceSystemTextAndUpdate(u"on AutoMod."_s, text);
     }
-    builder.emplaceSystemTextAndUpdate(u"on AutoMod."_s, text);
 
     builder.setMessageAndSearchText(text);
 }
@@ -526,7 +532,7 @@ void makeModerateMessage(EventSubMessageBuilder &builder,
     QString text;
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate(u"modded"_s, text);
+    builder.emplaceSystemTextAndUpdate(uiText("modded"), text);
     builder.appendUser(action.userName, action.userLogin, text, false);
     builder.emplaceSystemTextAndUpdate(u"."_s, text);
 
@@ -541,7 +547,7 @@ void makeModerateMessage(
     QString text;
 
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
-    builder.emplaceSystemTextAndUpdate(u"unmodded"_s, text);
+    builder.emplaceSystemTextAndUpdate(uiText("unmodded"), text);
     builder.appendUser(action.userName, action.userLogin, text, false);
     builder.emplaceSystemTextAndUpdate(u"."_s, text);
 
@@ -591,13 +597,13 @@ void makeModerateMessage(
     builder.appendUser(event.moderatorUserName, event.moderatorUserLogin, text);
     if (action.isApproved)
     {
-        builder.emplaceSystemTextAndUpdate("approved", text);
+        builder.emplaceSystemTextAndUpdate(uiText("approved"), text);
     }
     else
     {
-        builder.emplaceSystemTextAndUpdate("denied", text);
+        builder.emplaceSystemTextAndUpdate(uiText("denied"), text);
     }
-    builder.appendOrEmplaceSystemTextAndUpdate("the unban request from", text);
+    builder.appendOrEmplaceSystemTextAndUpdate(uiText("the unban request from"), text);
     builder.appendUser(action.userName, action.userLogin, text, false);
     if (action.moderatorMessage.isEmpty())
     {
@@ -643,18 +649,18 @@ std::pair<MessagePtr, HighlightAlert> makeAutomodHoldMessage(
             return stringifyAutomodReason(r, event.message.text.qt());
         },
         event.reason);
-    builder.emplace<TextElement>(u"Held a message for reason: " % reason %
-                                     u". Allow will post it in chat. ",
+    const auto header = uiText("Held a message for reason: %1. Allow will post it in chat. ").arg(reason);
+    builder.emplace<TextElement>(header,
                                  MessageElementFlag::Text, MessageColor::Text);
     // Allow link button
     builder
-        .emplace<TextElement>("Allow", MessageElementFlag::Text,
+        .emplace<TextElement>(uiText("Allow"), MessageElementFlag::Text,
                               MessageColor(QColor(0, 255, 0)),
                               FontStyle::ChatMediumBold)
         ->setLink({Link::AutoModAllow, event.messageID.qt()});
     // Deny link button
     builder
-        .emplace<TextElement>(" Deny", MessageElementFlag::Text,
+        .emplace<TextElement>(uiText(" Deny"), MessageElementFlag::Text,
                               MessageColor(QColor(255, 0, 0)),
                               FontStyle::ChatMediumBold)
         ->setLink({Link::AutoModDeny, event.messageID.qt()});
@@ -680,8 +686,7 @@ std::pair<MessagePtr, HighlightAlert> makeAutomodHoldMessage(
                                  MessageElementFlag::Text, MessageColor::Text);
 
     builder.setMessageAndSearchText(
-        u"AutoMod: Held a message for reason: " % reason %
-        u". Allow will post it in chat. Allow Deny " % displayName % u": " %
+        u"AutoMod: " % header % uiText("Allow") % uiText(" Deny") % u" " % displayName % u": " %
         event.message.text.qt());
 
     QVariantMap tagsMap;
@@ -708,7 +713,7 @@ MessagePtr makeSuspiciousUserMessageHeader(
                                   MessageElementFlag::BadgeChannelAuthority);
 
     // Suspicious user header message
-    QString prefix = u"Suspicious User:"_s;
+    QString prefix = uiText("Suspicious User:");
     builder.emplace<TextElement>(prefix, MessageElementFlag::Text,
                                  MessageColor(QColor(0, 0, 255)),
                                  FontStyle::ChatMediumBold);
@@ -716,12 +721,12 @@ MessagePtr makeSuspiciousUserMessageHeader(
     QString headerMessage;
     if (event.lowTrustStatus == lib::suspicious_users::Status::Restricted)
     {
-        headerMessage = u"Restricted"_s;
+        headerMessage = uiText("Restricted");
         builder->flags.set(MessageFlag::RestrictedMessage);
     }
     else
     {
-        headerMessage = u"Monitored"_s;
+        headerMessage = uiText("Monitored");
         builder->flags.set(MessageFlag::MonitoredMessage);
     }
 
@@ -735,22 +740,19 @@ MessagePtr makeSuspiciousUserMessageHeader(
         if (event.banEvasionEvaluation ==
             lib::suspicious_users::BanEvasionEvaluation::Likely)
         {
-            evader = u"likely"_s;
+            evader = uiText("likely");
         }
         else
         {
-            evader = u"possible"_s;
+            evader = uiText("possible");
         }
 
-        headerMessage += QStringLiteral(". Detected as ") % evader %
-                         QStringLiteral(" ban evader");
+        headerMessage += uiText(". Detected as %1 ban evader").arg(evader);
     }
 
     if (hasType(lib::suspicious_users::Type::SharedChannelBan))
     {
-        headerMessage += QStringLiteral(". Banned in ") %
-                         QString::number(event.sharedBanChannelIds.size()) %
-                         QStringLiteral(" shared channels");
+        headerMessage += uiText(". Banned in %1 shared channels").arg(event.sharedBanChannelIds.size());
     }
 
     builder.emplace<TextElement>(headerMessage, MessageElementFlag::Text,
@@ -818,26 +820,26 @@ MessagePtr makeSuspiciousUserUpdate(
     switch (event.lowTrustStatus)
     {
         case lib::suspicious_users::Status::None: {
-            builder.emplaceSystemTextAndUpdate(u"removed"_s, text);
+            builder.emplaceSystemTextAndUpdate(uiText("removed"), text);
             builder.appendUser(event.userName, event.userLogin, text);
             builder.emplaceSystemTextAndUpdate(
-                u"from the suspicious user list."_s, text);
+                uiText("from the suspicious user list."), text);
         }
         break;
 
         case lib::suspicious_users::Status::ActiveMonitoring: {
-            builder.emplaceSystemTextAndUpdate(u"added"_s, text);
+            builder.emplaceSystemTextAndUpdate(uiText("added"), text);
             builder.appendUser(event.userName, event.userLogin, text);
             builder.emplaceSystemTextAndUpdate(
-                u"as a monitored suspicious chatter."_s, text);
+                uiText("as a monitored suspicious chatter."), text);
         }
         break;
 
         case lib::suspicious_users::Status::Restricted: {
-            builder.emplaceSystemTextAndUpdate(u"added"_s, text);
+            builder.emplaceSystemTextAndUpdate(uiText("added"), text);
             builder.appendUser(event.userName, event.userLogin, text);
             builder.emplaceSystemTextAndUpdate(
-                u"as a restricted suspicious chatter."_s, text);
+                uiText("as a restricted suspicious chatter."), text);
         }
         break;
     }
@@ -848,27 +850,10 @@ MessagePtr makeSuspiciousUserUpdate(
 }
 
 MessagePtr makeUserMessageHeldMessage(
-    TwitchChannel *channel, const QDateTime &time,
+    TwitchChannel *, const QDateTime &time,
     const lib::payload::channel_chat_user_message_hold::v1::Event &event)
 {
-    const auto text = uiText("Hey! Your message is being checked by mods and has not been sent.");
-    EventSubMessageBuilder builder(channel);
-    builder->serverReceivedTime = time;
-    builder->id = u"automod_" % event.messageID.qt();
-    builder->loginName = u"automod"_s;
-    builder->channelName = event.broadcasterUserLogin.qt();
-    builder->flags.set(MessageFlag::PubSub, MessageFlag::AutoMod);
-    builder->channelNotice = Message::ChannelNotice::AutoModHeld;
-
-    builder.emplace<TextElement>("AutoMod:", MessageElementFlag::Text,
-                                 MessageColor::Text, FontStyle::ChatMediumBold);
-    builder.emplace<TextElement>(
-        text,
-        MessageElementFlag::Text, MessageColor::Text);
-
-    builder.setMessageAndSearchText(u"AutoMod: "_s + text);
-
-    return builder.release();
+    return makeAutoModHeldNotice(time, event.messageID.qt());
 }
 
 MessagePtr makeUserMessageUpdateMessage(
@@ -895,22 +880,22 @@ MessagePtr makeUserMessageUpdateMessage(
     switch (event.status)
     {
         case Status::Approved:
-            text += "Mods have accepted your message.";
-            builder.emplace<TextElement>("Mods have accepted your message.",
+            text += uiText("Mods have accepted your message.");
+            builder.emplace<TextElement>(uiText("Mods have accepted your message."),
                                          MessageElementFlag::Text,
                                          MessageColor::Text);
             break;
 
         case Status::Denied:
-            text += "Mods have denied your message.";
-            builder.emplace<TextElement>("Mods have denied your message.",
+            text += uiText("Mods have denied your message.");
+            builder.emplace<TextElement>(uiText("Mods have denied your message."),
                                          MessageElementFlag::Text,
                                          MessageColor::Text);
             break;
 
         case Status::Invalid:
-            text += "Your message was lost in the void.";
-            builder.emplace<TextElement>("Your message was lost in the void.",
+            text += uiText("Your message was lost in the void.");
+            builder.emplace<TextElement>(uiText("Your message was lost in the void."),
                                          MessageElementFlag::Text,
                                          MessageColor::Text);
             break;
@@ -928,7 +913,7 @@ MessagePtrMut makeFollowMessage(
     EventSubMessageBuilder builder(channel, time);
     QString text;
     builder.appendUser(event.userName, event.userLogin, text);
-    builder.emplaceSystemTextAndUpdate("followed the channel.", text);
+    builder.emplaceSystemTextAndUpdate(uiText("followed the channel."), text);
     builder.setMessageAndSearchText(text);
     auto msg = builder.release();
     msg->flags.set(MessageFlag::Follow);

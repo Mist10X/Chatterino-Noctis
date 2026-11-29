@@ -1,6 +1,7 @@
 #include "controllers/commands/builtin/twitch/RemoveModerator.hpp"
 
 #include "Application.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/twitch/ModVipActions.hpp"
 #include "controllers/commands/CommandContext.hpp"
@@ -21,14 +22,14 @@ QString removeModerator(const CommandContext &ctx)
     if (ctx.twitchChannel == nullptr)
     {
         ctx.channel->addSystemMessage(
-            "The /unmod command only works in Twitch channels.");
+            uiText("The /unmod command only works in Twitch channels."));
         return "";
     }
     if (ctx.words.size() < 2)
     {
         ctx.channel->addSystemMessage(
-            "Usage: \"/unmod <username>\" - Revoke moderator status from a "
-            "user. Use \"/mods\" to list the moderators of this channel.");
+            uiText("Usage: \"/unmod <username>\" - Revoke moderator status from a "
+            "user. Use \"/mods\" to list the moderators of this channel."));
         return "";
     }
 
@@ -36,7 +37,7 @@ QString removeModerator(const CommandContext &ctx)
     if (currentUser->isAnon())
     {
         ctx.channel->addSystemMessage(
-            "You must be logged in to unmod someone!");
+            uiText("You must be logged in to unmod someone!"));
         return "";
     }
 
@@ -57,48 +58,48 @@ QString removeModerator(const CommandContext &ctx)
                 twitchChannel->roomId(), targetUser.id, [] {},
                 [channel, targetUser](auto error, auto message) {
                     QString errorMessage =
-                        QString("Failed to remove channel moderator - ");
+                        uiText("Failed to remove channel moderator - ");
 
                     using Error = HelixRemoveChannelModeratorError;
 
                     switch (error)
                     {
                         case Error::UserMissingScope: {
-                            errorMessage += "Missing required scope. "
+                            errorMessage += uiText("Missing required scope. "
                                             "Re-login with your "
-                                            "account and try again.";
+                                            "account and try again.");
                         }
                         break;
 
                         case Error::UserNotAuthorized: {
-                            errorMessage += "You don't have permission to "
-                                            "perform that action.";
+                            errorMessage += uiText("You don't have permission to "
+                                            "perform that action.");
                         }
                         break;
 
                         case Error::Ratelimited: {
                             errorMessage +=
-                                "You are being ratelimited by Twitch. Try "
-                                "again in a few seconds.";
+                                uiText("You are being ratelimited by Twitch. Try "
+                                "again in a few seconds.");
                         }
                         break;
 
                         case Error::TargetNotModded: {
                             errorMessage +=
-                                QString("%1 is not a moderator of this "
+                                uiText("%1 is not a moderator of this "
                                         "channel.")
                                     .arg(targetUser.displayName);
                         }
                         break;
 
                         case Error::Forwarded: {
-                            errorMessage += message;
+                            errorMessage += uiText(message);
                         }
                         break;
 
                         case Error::Unknown:
                         default: {
-                            errorMessage += "An unknown error has occurred.";
+                            errorMessage += uiText("An unknown error has occurred.");
                         }
                         break;
                     }
@@ -107,7 +108,7 @@ QString removeModerator(const CommandContext &ctx)
         },
         [channel{ctx.channel}, target] {
             channel->addSystemMessage(
-                QString("Could not look up user: %1. Check the username or log "
+                uiText("Could not look up user: %1. Check the username or log "
                         "in again.")
                     .arg(target));
         });

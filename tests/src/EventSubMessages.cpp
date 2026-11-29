@@ -7,9 +7,12 @@
 #include "controllers/highlights/HighlightController.hpp"
 #include "lib/Snapshot.hpp"
 #include "messages/Message.hpp"
+#include "messages/MessageBuilder.hpp"
 #include "mocks/BaseApplication.hpp"
+#include "mocks/Helix.hpp"
 #include "mocks/Logging.hpp"
 #include "mocks/TwitchIrcServer.hpp"
+#include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/eventsub/Connection.hpp"
 #include "Test.hpp"
 #include "util/QCompareTransparent.hpp"
@@ -295,6 +298,17 @@ public:
 
         this->mockApplication = std::make_unique<MockApplication>();
 
+        if (param.startsWith(u"channel-chat-user-message-hold/"))
+        {
+            initializeHelix(&this->helix);
+            auto &accounts = this->mockApplication->accounts.twitch;
+            accounts.accounts.append(std::make_shared<TwitchAccount>(
+                "bajlada", "fixture-token", "fixture-client", "159849156"));
+            accounts.currentUsername = "bajlada";
+            accounts.load();
+            ASSERT_EQ(accounts.getCurrent()->getUserId(), QString("159849156"));
+        }
+
         this->mainChannel = makeMockTwitchChannel("pajlada");
         this->mainChannel->setRoomId("11148817");
 
@@ -314,6 +328,7 @@ public:
     std::shared_ptr<TwitchChannel> mainChannel;
     std::unique_ptr<MockApplication> mockApplication;
     std::unique_ptr<testlib::Snapshot> snapshot;
+    testing::NiceMock<mock::Helix> helix;
 };
 
 TEST_P(TestEventSubMessagesP, Run)
@@ -360,11 +375,33 @@ TEST_P(TestEventSubMessagesP, Run)
             << ec.what() << ec.message() << ec.location().to_string();
     }
 
+    const bool ownHold = subcategory == u"channel-chat-user-message-hold";
+    if (ownHold)
+    {
+        // Twitch can also announce the same hold through IRC.
+        mainChannel->addMessage(
+            tryMakeAutoModHeldNotice({}, "msg_automod_held"),
+            MessageContext::Original);
+    }
     auto messages = mainChannel->getMessageSnapshot();
     QJsonArray output;
     for (const auto &message : messages)
     {
-        output.append(message->toJson());
+        auto json = message->toJson();
+        if (ownHold)
+        {
+            EXPECT_EQ(message->channelNotice, Message::ChannelNotice::AutoModHeld);
+            auto elements = json.value("elements").toArray();
+            ASSERT_FALSE(elements.isEmpty());
+            const auto timestamp = elements.first().toObject();
+            EXPECT_EQ(timestamp.value("type").toString(), QString("TimestampElement"));
+            EXPECT_EQ(timestamp.value("time").toString(),
+                      message->serverReceivedTime.toLocalTime().time().toString(Qt::ISODate));
+            // Wall-clock text depends on the machine's time zone.
+            elements.removeFirst();
+            json["elements"] = elements;
+        }
+        output.append(json);
     }
 
     ASSERT_TRUE(snapshot->run(output, UPDATE_SNAPSHOTS))

@@ -17,6 +17,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <optional>
 
 class QPainter;
 
@@ -110,9 +111,13 @@ public:
     LayeredImageLayoutElement(MessageElement &creator,
                               std::vector<ImagePtr> images,
                               std::vector<QSizeF> sizes, QSizeF largestSize,
-                              uint32_t modifierFlags = 0);
+                              uint32_t modifierFlags = 0, bool preview = false);
 
     bool removesPreviousSpace() const;
+    QRegion paintModifierPreview(QPainter &painter, unsigned long time)
+    {
+        return this->paintModified(painter, 0, time);
+    }
 
 protected:
     void addCopyTextToString(QString &str, uint32_t from = 0,
@@ -125,12 +130,14 @@ protected:
 
 private:
     bool needsAnimatedPaint() const;
-    QRegion paintModified(QPainter &painter, qreal yOffset);
+    QRegion paintModified(QPainter &painter, qreal yOffset,
+                          std::optional<unsigned long> previewTime = std::nullopt);
 
     std::vector<ImagePtr> images_;
     std::vector<QSizeF> sizes_;
     QSizeF contentSize_;
     uint32_t modifierFlags_ = 0;
+    bool preview_ = false;
 };
 
 class ImageWithBackgroundLayoutElement : public ImageLayoutElement

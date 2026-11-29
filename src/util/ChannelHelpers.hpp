@@ -133,6 +133,7 @@ void addOrReplaceChannelTimeout(const Buf &buffer, MessagePtr message,
             replacement->channelName = message->channelName;
             replacement->count = count;
             replacement->flags = message->flags;
+            replacement->channelNotice = message->channelNotice;
 
             replaceMessage(i, s, replacement.release());
 
