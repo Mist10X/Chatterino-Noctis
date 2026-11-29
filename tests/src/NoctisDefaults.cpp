@@ -1,9 +1,30 @@
 #include "mocks/BaseApplication.hpp"
+#include "common/network/PublicServerIntro.hpp"
 #include "Test.hpp"
 #include <QFile>
 #include <QTemporaryDir>
 
 using namespace chatterino;
+
+TEST(NoctisDefaults, ServerIntroSkipsExistingApplicantsWithoutReadingKeys)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto has = [&](const QStringList &ids) {
+        return noctis::hasPublicServerRequestState(dir.path(), ids);
+    };
+    EXPECT_FALSE(has({"42"}));
+    QFile file(dir.filePath("noctis-relay-42.dpapi"));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    EXPECT_FALSE(has({"42"}));
+    ASSERT_GT(file.write("synthetic-not-a-key"), 0);
+    file.close();
+    EXPECT_TRUE(has({"42"}));
+    EXPECT_TRUE(has({"43", "42"}));
+    EXPECT_FALSE(has({"43"}));
+    EXPECT_FALSE(has({}));
+    EXPECT_FALSE(has({"../../42"}));
+}
 
 TEST(NoctisDefaults, ExistingProfileForcesEmbeddedThemeAndIrcOnce)
 {

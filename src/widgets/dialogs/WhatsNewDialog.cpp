@@ -7,6 +7,9 @@
 #include "Application.hpp"
 #include "common/Mist1XVersion.hpp"
 #include "common/UiLanguage.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#endif
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "singletons/Fonts.hpp"
@@ -267,6 +270,19 @@ void showNoctisServerIntro(QWidget *parent)
     {
         return;
     }
+    const auto remember = [&markerPath] {
+        QSaveFile marker(markerPath);
+        if (marker.open(QIODevice::WriteOnly))
+        {
+            marker.write("1");
+            marker.commit();
+        }
+    };
+    if (noctis::hasPublicServerRequest())
+    {
+        remember();
+        return;
+    }
 
     auto *dialog = new QDialog(parent);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -299,12 +315,7 @@ QPushButton:hover { background: palette(highlight); color: palette(highlighted-t
     layout->addWidget(done, 0, Qt::AlignRight);
     dialog->show();
     dialog->raise();
-    QSaveFile marker(markerPath);
-    if (marker.open(QIODevice::WriteOnly))
-    {
-        marker.write("1");
-        marker.commit();
-    }
+    remember();
 #else
     Q_UNUSED(parent);
 #endif

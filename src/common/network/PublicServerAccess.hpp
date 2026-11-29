@@ -17,6 +17,7 @@ struct PublicServerCredential {
 
 void startPublicServerAccess();
 void requestPublicServerAccess();
+bool hasPublicServerRequest();
 QString publicServerStatus();
 std::optional<PublicServerCredential> publicServerCredential();
 QUrl publicServerUrl(int route, const QString &path);

@@ -1,4 +1,5 @@
 #include "common/network/PublicServerAccess.hpp"
+#include "common/network/PublicServerIntro.hpp"
 
 #include "Application.hpp"
 #include "common/Mist1XVersion.hpp"
@@ -296,6 +297,17 @@ void requestPublicServerAccess()
 {
     startPublicServerAccess();
     controller->update(true);
+}
+
+bool hasPublicServerRequest()
+{
+    QStringList uids;
+    for (const auto &account : *getApp()->getAccounts()->twitch.accounts.readOnly())
+    {
+        if (account && !account->isAnon())
+            uids.append(account->getUserId());
+    }
+    return hasPublicServerRequestState(getApp()->getPaths().miscDirectory, uids);
 }
 
 QString publicServerStatus()
