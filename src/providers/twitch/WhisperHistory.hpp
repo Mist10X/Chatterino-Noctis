@@ -30,6 +30,7 @@
 #include <QHash>
 #include <QRegularExpression>
 #include <QSet>
+#include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <functional>
@@ -593,7 +594,7 @@ inline void loadPage(const QString &account, const ChannelPtr &channel, bool fir
             watcher->deleteLater();
             auto channel = weak.lock();
             auto &state = cursor();
-            if (!channel || state.generation != generation)
+            if (!channel || state.generation != generation || isAppAboutToQuit())
                 return;
             const auto page = watcher->result();
             state.before = page.before;
@@ -606,6 +607,19 @@ inline void loadPage(const QString &account, const ChannelPtr &channel, bool fir
                 done(std::move(legacy));
             else if (!legacy.empty())
                 refreshLegacyBadges(*channel, legacy);
+            // Keep the latest page fast, but never require the user to find a
+            // hidden menu to recover older conversations. Read bounded pages
+            // asynchronously and yield between GUI insertions.
+            if (state.before > 0)
+            {
+                QTimer::singleShot(15, QCoreApplication::instance(), [weak, generation] {
+                    auto &state = cursor();
+                    if (isAppAboutToQuit() || state.generation != generation)
+                        return;
+                    if (auto channel = weak.lock())
+                        loadPage(state.account, channel, false);
+                });
+            }
         });
     watcher->setFuture(QtConcurrent::run(readPage, path, state.before));
 }

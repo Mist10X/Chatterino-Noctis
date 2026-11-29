@@ -19,4 +19,7 @@ void showWhatsNewIfUpdated(QWidget *parent);
 /// version's only).
 void showWhatsNewDialog(QWidget *parent, const QString &sinceVersion);
 
+/// A one-time introduction to the optional Noctis Server pilot.
+void showNoctisServerIntro(QWidget *parent);
+
 }  // namespace chatterino

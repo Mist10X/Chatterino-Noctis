@@ -32,6 +32,7 @@
 #include "widgets/helper/MessageMenu.hpp"
 #include "widgets/splits/Split.hpp"
 #include "widgets/TooltipWidget.hpp"
+#include "widgets/helper/ImageLightbox.hpp"
 
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -563,6 +564,12 @@ void MessageView::handleMouseClickFromRelease(
         return;
     }
 
+    if (handleImageLightboxClick(this, hoveredElement, event->button()))
+    {
+        this->tooltipWidget_->hide();
+        return;
+    }
+
     const auto &link = hoveredElement->getLink();
     if (!getSettings()->linksDoubleClickOnly.getValue())
     {
@@ -847,6 +854,15 @@ void MessageView::mouseDoubleClickEvent(QMouseEvent *event)
             this->messageLayout_->getSelectionIndex(QPointF(event->pos()));
         const SelectionItem item(0, idx);
         this->doubleClickSelection_ = {item, item};
+        return;
+    }
+
+    if (handleImageLightboxClick(this, hoverLayoutElement, event->button()))
+    {
+        this->isDoubleClick_ = false;
+        this->isLeftMouseDown_ = false;
+        this->clickTimer_.stop();
+        this->tooltipWidget_->hide();
         return;
     }
 

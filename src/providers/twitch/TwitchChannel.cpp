@@ -3234,6 +3234,7 @@ void TwitchChannel::restoreModerationLiftHistory()
     if (name.isEmpty())
         return;
     const auto rows = eventsub::liftHistory::read(getApp()->getPaths().cacheFilePath(name), QDateTime::currentDateTimeUtc());
+    this->enrichModerationHistoryActors(rows);
     QSet<QString> existing;
     for (const auto &message : this->getMessageSnapshot())
     {
@@ -3243,6 +3244,9 @@ void TwitchChannel::restoreModerationLiftHistory()
     std::vector<MessagePtr> messages;
     for (const auto &record : rows)
     {
+        const auto kind = record.value("kind").toString();
+        if (kind != u"unban" && kind != u"untimeout")
+            continue;
         const auto id = record.value("id").toString();
         if (existing.contains(id))
             continue;
@@ -3275,6 +3279,146 @@ void TwitchChannel::restoreModerationLiftHistory()
         messages.push_back(builder.release());
     }
     this->fillInMissingMessages(messages);
+    this->recoverModerationHistoryActors();
+}
+
+void TwitchChannel::enrichModerationHistoryActors(const std::vector<QJsonObject> &rows,
+                                                  const QString &cachePath)
+{
+    if (rows.empty() || !this->hasModRights())
+        return;
+    const auto snapshot = this->getMessageSnapshot();
+    QHash<QString, std::vector<MessagePtr>> pending;
+    for (const auto &message : snapshot)
+    {
+        if (message->flags.has(MessageFlag::RecentMessage) &&
+            !eventsub::liftHistory::missingKind(*message).isEmpty())
+            pending[message->timeoutUserID].push_back(message);
+    }
+    QHash<QString, std::vector<QJsonObject>> byTarget;
+    for (const auto &row : rows)
+    {
+        const auto target = row.value("targetId").toString();
+        if (pending.contains(target))
+            byTarget[target].push_back(row);
+    }
+    for (auto it = pending.cbegin(); it != pending.cend(); ++it)
+    {
+        const auto records = byTarget.constFind(it.key());
+        if (records == byTarget.cend())
+            continue;
+        for (const auto &message : it.value())
+        {
+            const auto *match = eventsub::liftHistory::uniqueMatch(*message, *records);
+            if (!match || std::ranges::count_if(it.value(), [&](const auto &other) {
+                              return eventsub::liftHistory::matches(*other, *match);
+                          }) != 1)
+                continue;
+            if (auto enriched = eventsub::liftHistory::withActor(*message, *match))
+            {
+                this->replaceMessage(message, enriched);
+                if (!cachePath.isEmpty())
+                    eventsub::liftHistory::append(cachePath, *match, QDateTime::currentDateTimeUtc());
+            }
+        }
+    }
+}
+
+void TwitchChannel::recoverModerationHistoryActors()
+{
+    // Only ask Twitch for the missing attribution of actual loaded IRC
+    // notices. A bounded read, with the CURRENT moderator's credentials.
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    const auto room = this->roomId();
+    if (!account || account->isAnon() || account->getOAuthToken().isEmpty() ||
+        room.isEmpty() || !this->hasModRights())
+        return;
+    const auto scope = account->getUserId() + u'/' + room;
+    const auto now = QDateTime::currentDateTimeUtc();
+    if (this->moderationActorRecoveryScope_ == scope &&
+        this->moderationActorRecoveryAt_.secsTo(now) < 60)
+        return;
+    QDateTime earliest;
+    for (const auto &message : this->getMessageSnapshot())
+    {
+        if (message->flags.has(MessageFlag::RecentMessage) &&
+            message->serverReceivedTime >= now.addDays(-30) &&
+            !eventsub::liftHistory::missingKind(*message).isEmpty() &&
+            (!earliest.isValid() || message->serverReceivedTime < earliest))
+            earliest = message->serverReceivedTime;
+    }
+    if (!earliest.isValid())
+        return;
+    this->moderationActorRecoveryScope_ = scope;
+    this->moderationActorRecoveryAt_ = now;
+    const auto accountId = account->getUserId();
+    const auto saved = MoltorinoAuth::resolveSelectedUserToken();
+    const auto auth = saved.userId == accountId && saved.hasToken()
+                          ? saved.token : account->getOAuthToken();
+    auto weak = this->weakFromThis();
+    const auto allowed = [weak, accountId, room]() {
+        if (isAppAboutToQuit())
+            return false;
+        const auto channel = weak.lock();
+        const auto current = getApp()->getAccounts()->twitch.getCurrent();
+        return channel && current && !current->isAnon() &&
+               current->getUserId() == accountId && channel->roomId() == room &&
+               channel->hasModRights();
+    };
+    auto rows = std::make_shared<std::vector<QJsonObject>>();
+    auto seen = std::make_shared<QSet<QString>>();
+    using Fetch = std::function<void(QString, int)>;
+    auto fetch = std::make_shared<Fetch>();
+    const std::weak_ptr<Fetch> weakFetch(fetch);
+    *fetch = [weak, weakFetch, allowed, rows, seen, earliest, accountId, room, auth]
+        (QString cursor, int pages) {
+        if (!allowed())
+            return;
+        auto next = weakFetch.lock();
+        if (!next)
+            return;
+        TwitchGql::getModerationActionLogs(room, cursor, auth,
+            [weak, next, allowed, rows, seen, earliest, accountId, room, cursor, pages](GqlModerationActionLogPage page) {
+                if (!allowed())
+                    return;
+                QDateTime oldest;
+                for (const auto &action : page.actions)
+                {
+                    if (action.createdAt.isValid() && (!oldest.isValid() || action.createdAt < oldest))
+                        oldest = action.createdAt;
+                    if ((action.kind != GqlModerationActionKind::Ban && action.kind != GqlModerationActionKind::Timeout) ||
+                        action.id.isEmpty() || !action.createdAt.isValid() || action.moderatorLogin.isEmpty() ||
+                        action.targetId.isEmpty() || action.targetLogin.isEmpty() || seen->contains(action.id))
+                        continue;
+                    seen->insert(action.id);
+                    rows->push_back(QJsonObject{{"id", QStringLiteral("twitch-modlog:") + action.id},
+                        {"time", action.createdAt.toUTC().toString(Qt::ISODateWithMs)},
+                        {"kind", action.kind == GqlModerationActionKind::Ban ? QStringLiteral("ban") : QStringLiteral("timeout")},
+                        {"actor", action.moderatorLogin}, {"actorName", action.moderatorDisplayName},
+                        {"targetId", action.targetId}, {"target", action.targetLogin}});
+                }
+                if (pages > 1 && page.hasNextPage && !page.nextCursor.isEmpty() &&
+                    page.nextCursor != cursor && (!oldest.isValid() || oldest >= earliest.addMSecs(-2500)))
+                {
+                    QTimer::singleShot(150, [next, cursor = page.nextCursor, pages] { (*next)(cursor, pages - 1); });
+                    return;
+                }
+                // No attribution at a truncated lower boundary: a following
+                // page could contain another matching action.
+                if (page.hasNextPage)
+                {
+                    if (!oldest.isValid())
+                        return;
+                    std::erase_if(*rows, [&](const auto &row) { return eventsub::liftHistory::time(row) <= oldest.addMSecs(5000); });
+                }
+                if (const auto channel = weak.lock())
+                {
+                    const auto path = getApp()->getPaths().cacheFilePath(eventsub::liftHistory::fileName(accountId, room));
+                    channel->enrichModerationHistoryActors(*rows, path);
+                }
+            }, [](const QString &) {});
+    };
+    (*fetch)({}, 4);
 }
 
 void TwitchChannel::loadRecentMessagesReconnect(HistoryRange range)

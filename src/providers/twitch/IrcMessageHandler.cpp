@@ -967,7 +967,7 @@ void IrcMessageHandler::handleWhisperMessage(Communi::IrcMessage *ircMessage)
         return;
     }
     message->whisperPeer = message->loginName.toLower();
-    whisperhistory::append(account->getUserId(), *message, false);
+    const bool stored=whisperhistory::append(account->getUserId(), *message, false);
 
     message->flags.set(MessageFlag::Whisper);
     MessageBuilder::makeWhisperCard(*message, uiText("Whisper"),
@@ -983,6 +983,8 @@ void IrcMessageHandler::handleWhisperMessage(Communi::IrcMessage *ircMessage)
     }
 
     c->addMessage(message, MessageContext::Original);
+    if (!stored)
+        c->addSystemMessage(uiText("Whisper could not be saved locally. Check disk space and folder permissions."));
 
     auto overrideFlags = std::optional<MessageFlags>(message->flags);
     overrideFlags->set(MessageFlag::DoNotTriggerNotification);
@@ -1198,7 +1200,7 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
         }
     }
 
-    if (raid || tags.has("system-msg"))
+    if (raid || msgType == "modiversary" || tags.has("system-msg"))
     {
         QString messageText = tags.getOrEmpty("system-msg");
         auto displayName = tags.getOrEmpty("display-name");
@@ -1255,14 +1257,24 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
         }
         else if (msgType == "modiversary")
         {
-            // Twitch currently omits the user name in some modiversary system
-            // messages, unlike normal watch-streak notices.
-            const auto startsWithUser =
-                (!login.isEmpty() && messageText.startsWith(login)) ||
-                (!displayName.isEmpty() && messageText.startsWith(displayName));
-            if (!displayName.isEmpty() && !startsWithUser)
+            bool valid = false;
+            const int months = tags.getOrEmpty("msg-param-months").toInt(&valid);
+            if (valid && months > 0 && !displayName.isEmpty())
             {
-                messageText = displayName % ' ' % messageText;
+                const bool russian = activeUiLanguage() == u"ru";
+                const bool teen = months % 100 >= 11 && months % 100 <= 14;
+                const int tail = months % 10;
+                const bool one = russian ? !teen && tail == 1 : months == 1;
+                const bool few = russian && !teen && tail >= 2 && tail <= 4;
+                const auto source = one ? "%1 has been a moderator for %2 month!"
+                    : few ? "%1 has been a moderator for %2 months! (few)"
+                          : "%1 has been a moderator for %2 months!";
+                messageText = uiText(source).arg(displayName, QString::number(months));
+            }
+            else
+            {
+                messageText = displayName.isEmpty() ? uiText("Moderator anniversary")
+                    : uiText("%1 · Moderator anniversary").arg(displayName);
             }
         }
 

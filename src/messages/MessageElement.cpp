@@ -39,6 +39,7 @@
 #include <QUrl>
 #include <QTimer>
 #include <QTextDocumentFragment>
+#include <QTextBoundaryFinder>
 #include <QRegularExpression>
 #include <QJsonValue>
 #include <QLocale>
@@ -1547,6 +1548,21 @@ std::unique_ptr<MessageElement> TextElement::clone() const
     return elem;
 }
 
+namespace {
+constexpr qsizetype replyPreviewLimit = 64;
+
+QString compactReplyPreview(const QString &text)
+{
+    if (text.size() <= replyPreviewLimit)
+        return text;
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+    finder.setPosition(replyPreviewLimit);
+    if (!finder.isAtBoundary())
+        finder.toPreviousBoundary();
+    return text.left(qMax<qsizetype>(0, finder.position())).trimmed() + u'…';
+}
+}  // namespace
+
 SingleLineTextElement::SingleLineTextElement(const QString &text,
                                              MessageElementFlags flags,
                                              const MessageColor &color,
@@ -1556,6 +1572,8 @@ SingleLineTextElement::SingleLineTextElement(const QString &text,
     , style_(style)
     , words_(text.split(' '))
 {
+    if (flags.has(MessageElementFlag::RepliedMessage) && text.size() > replyPreviewLimit)
+        this->setTooltip(text);
 }
 
 void SingleLineTextElement::addToContainer(MessageLayoutContainer &container,
@@ -1589,7 +1607,10 @@ void SingleLineTextElement::addToContainer(MessageLayoutContainer &container,
         QString currentText;
 
         bool firstIteration = true;
-        for (const auto &word : this->words_)
+        const auto words = this->getFlags().has(MessageElementFlag::RepliedMessage)
+            ? compactReplyPreview(this->words_.join(' ')).split(' ')
+            : this->words_;
+        for (const auto &word : words)
         {
             if (firstIteration)
             {

@@ -60,6 +60,7 @@
 #include "widgets/dialogs/ReplyThreadPopup.hpp"
 #include "widgets/dialogs/SettingsDialog.hpp"
 #include "widgets/dialogs/UserInfoPopup.hpp"
+#include "widgets/helper/ImageLightbox.hpp"
 #include "widgets/helper/MenuStyle.hpp"
 #include "widgets/helper/MessageMenu.hpp"
 #include "widgets/helper/ScrollbarHighlight.hpp"
@@ -3720,7 +3721,8 @@ void ChannelView::mousePressEvent(QMouseEvent *event)
                 return;
             }
 
-            if (getSettings()->linksDoubleClickOnly.getValue())
+            if (getSettings()->linksDoubleClickOnly.getValue() &&
+                !dynamic_cast<const ImagePreviewLayoutElement *>(layout->getElementAt(relativePos)))
             {
                 this->pause(PauseReason::DoubleClick, 200);
             }
@@ -3973,6 +3975,17 @@ void ChannelView::handleMouseClick(QMouseEvent *event,
         case Qt::LeftButton: {
             if (hoveredElement == nullptr)
             {
+                return;
+            }
+
+            if (handleImageLightboxClick(this, hoveredElement, event->button()))
+            {
+                this->forgetHoveredLink();
+                this->tooltipWidget_->hide();
+                noctistooltip::hideText();
+                // Only release the hover pause; do not change a manual
+                // scroll position or a pause imposed by another reason.
+                this->unpause(PauseReason::Mouse);
                 return;
             }
 
@@ -4667,6 +4680,18 @@ void ChannelView::mouseDoubleClickEvent(QMouseEvent *event)
         auto idx = layout->getSelectionIndex(relativePos);
         SelectionItem item(messageIndex, idx);
         this->doubleClickSelection_ = {item, item};
+        return;
+    }
+
+    if (handleImageLightboxClick(this, hoverLayoutElement, event->button()))
+    {
+        this->isDoubleClick_ = false;
+        this->isLeftMouseDown_ = false;
+        this->clickTimer_.stop();
+        this->forgetHoveredLink();
+        this->tooltipWidget_->hide();
+        noctistooltip::hideText();
+        this->unpause(PauseReason::Mouse);
         return;
     }
 

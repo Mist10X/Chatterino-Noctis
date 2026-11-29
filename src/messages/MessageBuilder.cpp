@@ -2335,19 +2335,6 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
 
         builder.appendGlobalBadges(userID, twitchChannel);
 
-        if (auto *receiver = dynamic_cast<TwitchChannel *>(channel);
-            receiver && !args.isReceivedWhisper && !args.isSentWhisper &&
-            !builder->flags.has(MessageFlag::SharedMessage))
-        {
-            if (auto origin = receiver->raidOrigins.resolve(
-                    tags.getOrEmpty("is-raider"), tags.getOrEmpty("is_raider"),
-                    tags.getOrEmpty("tmi-sent-ts").toLongLong(), userID))
-            {
-                builder.emplace<RaidOriginElement>(origin->login,
-                                                    origin->displayName);
-            }
-        }
-
         builder.appendUsername(tags, args);
 
         TextState textState{.twitchChannel = twitchChannel, .userID = userID};
@@ -3124,8 +3111,10 @@ void MessageBuilder::parseMessageTags(Communi::TagsRef tags,
         }
         else if (messageType == "modiversary")
         {
-            // TODO: Don't label modiversary messages as watch streaks
-            this->message().flags.set(MessageFlag::WatchStreak);
+            if (this->message().flags.has(MessageFlag::System))
+            {
+                this->message().channelNotice = Message::ChannelNotice::ModeratorAnniversary;
+            }
         }
         else
         {
@@ -3242,14 +3231,14 @@ void MessageBuilder::parseThread(const QString &messageContent,
         // construct reply elements
         this->emplace<TextElement>(
                 uiText("Replying to"), MessageElementFlag::RepliedMessage,
-                MessageColor::System, FontStyle::ChatMediumSmall)
+                MessageColor::System, FontStyle::ChatReply)
             ->setLink({Link::ViewThread, thread->rootId()});
 
         this->emplace<TextElement>(
                 "@" + usernameText +
                     (threadRoot->flags.has(MessageFlag::Action) ? "" : ":"),
                 MessageElementFlag::RepliedMessage, threadRoot->usernameColor,
-                FontStyle::ChatMediumSmall)
+                FontStyle::ChatReply)
             ->setLink({Link::UserInfo, threadRoot->loginName});
 
         MessageColor color = MessageColor::Text;
@@ -3261,7 +3250,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
                 threadRoot->messageText,
                 MessageElementFlags({MessageElementFlag::RepliedMessage,
                                      MessageElementFlag::Text}),
-                color, FontStyle::ChatMediumSmall)
+                color, FontStyle::ChatReply)
             ->setLink({Link::ViewThread, thread->rootId()});
     }
     else if (tags.has("reply-parent-msg-id"))
@@ -3279,7 +3268,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
             this->emplace<ReplyCurveElement>();
             this->emplace<TextElement>(
                 uiText("Replying to"), MessageElementFlag::RepliedMessage,
-                MessageColor::System, FontStyle::ChatMediumSmall);
+                MessageColor::System, FontStyle::ChatReply);
 
             bool ignored = MessageBuilder::isIgnored(
                 messageContent, tags.getOrEmpty("reply-parent-user-id"),
@@ -3295,7 +3284,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
 
                 this->emplace<TextElement>(
                         "@" + name + ":", MessageElementFlag::RepliedMessage,
-                        this->textColor_, FontStyle::ChatMediumSmall)
+                        this->textColor_, FontStyle::ChatReply)
                     ->setLink({Link::UserInfo, name});
             }
 
@@ -3303,7 +3292,7 @@ void MessageBuilder::parseThread(const QString &messageContent,
                 body,
                 MessageElementFlags({MessageElementFlag::RepliedMessage,
                                      MessageElementFlag::Text}),
-                this->textColor_, FontStyle::ChatMediumSmall);
+                this->textColor_, FontStyle::ChatReply);
         }
     }
 }
@@ -3980,11 +3969,14 @@ MessagePtr MessageBuilder::refreshHistoryBadges(const Message &message,
         return {};
     }
 
-    // IRC author badges are contiguous immediately before the username.
-    // Leave any separate subscription/reply/reward header untouched.
+    // Older builds inserted a raid-origin element in this author block.
+    // Treat it as part of the block when repairing messages, but do not
+    // display it: otherwise the old badges survive before the marker and
+    // a second complete set gets inserted after it.
     auto start = username;
     while (start != message.elements.begin() &&
-           dynamic_cast<const BadgeElement *>(std::prev(start)->get()))
+           (dynamic_cast<const BadgeElement *>(std::prev(start)->get()) ||
+            dynamic_cast<const RaidOriginElement *>(std::prev(start)->get())))
     {
         --start;
     }
@@ -3993,8 +3985,17 @@ MessagePtr MessageBuilder::refreshHistoryBadges(const Message &message,
     std::vector<const BadgeElement *> external;
     for (auto it = start; it != username; ++it)
     {
-        const auto *badge = static_cast<const BadgeElement *>(it->get());
-        (isNativeBadge(*badge) ? native : external).push_back(badge);
+        const auto *badge = dynamic_cast<const BadgeElement *>(it->get());
+        if (!badge)
+            continue;
+        auto &group = isNativeBadge(*badge) ? native : external;
+        if (!std::ranges::any_of(group, [&](const auto *prior) {
+                return (badge->twitchBadgeSlug().has_value() &&
+                        prior->twitchBadgeSlug() == badge->twitchBadgeSlug() &&
+                        prior->twitchBadgeVersion() == badge->twitchBadgeVersion()) ||
+                       sameBadgeAppearance(*prior, *badge);
+            }))
+            group.push_back(badge);
     }
 
     std::vector<const BadgeElement *> badges;
@@ -4023,8 +4024,13 @@ MessagePtr MessageBuilder::refreshHistoryBadges(const Message &message,
                 badges.push_back(badge);
             }
         }
+        QSet<QString> insertedTags;
         for (const auto &tag : message.twitchBadges)
         {
+            const auto identity = tag.key_ + u'/' + tag.value_;
+            if (insertedTags.contains(identity))
+                continue;
+            insertedTags.insert(identity);
             const auto matchesTag = [&](const BadgeElement *badge) {
                 return badge->twitchBadgeSlug() == tag.key_ &&
                        badge->twitchBadgeVersion() == tag.value_;
@@ -4070,6 +4076,10 @@ MessagePtr MessageBuilder::refreshHistoryBadges(const Message &message,
             {
                 continue;
             }
+            if (std::ranges::any_of(orderedExternal, [&](const auto *prior) {
+                    return sameBadgeAppearance(*prior, *fresh);
+                }))
+                continue;
             const auto sameIdentity = [&](const BadgeElement *old) {
                 return old->getFlags() == fresh->getFlags() &&
                        old->getEmote()->name == fresh->getEmote()->name;

@@ -687,6 +687,10 @@ MoltorinoPage::MoltorinoPage()
         ->addTo(*view);
 #ifdef NOCTIS_PUBLIC_RELAY
     routeSetting(*view, QStringLiteral("Emotes and badges"), QStringLiteral("Noctis Server"));
+    auto *relayIntro = new QLabel(uiText("Use 7TV without a VPN after your Noctis Server access request is approved."), this);
+    relayIntro->setWordWrap(true);
+    relayIntro->setObjectName("description");
+    view->addWidget(relayIntro);
     auto *relayStatus = new QLabel(noctis::publicServerStatus(), this);
     relayStatus->setWordWrap(true);
     relayStatus->setObjectName("description");

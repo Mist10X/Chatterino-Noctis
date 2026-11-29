@@ -651,10 +651,6 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         };
         const auto *rule = findRepeat(s, channel.getName(), *invocation);
         if (!rule) return;
-        auto &last = s.lastReplies[s.account + '/' + channel.getName()];
-        auto &global = s.lastAccountReply[s.account];
-        if (fresh(last, 1000 * std::max(s.cooldown, s.policy->minimumCooldown)) || fresh(global, 1000))
-            return;
         const auto original = rule->reply;
         auto output = original.trimmed();
         if (output.contains(u'{'))
@@ -674,7 +670,6 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         const auto name = channel.getName();
         const auto revision = s.policy->revision;
         const auto weak = std::weak_ptr<Channel>(channel.sharedFromThis());
-        last.start(); global.start();
         s.repeatBatch.start(invocation->count, [this, weak, uid, room, name, invocation, original, output, revision, findRepeat] {
             if (isAppAboutToQuit()) return false;
             auto &state = *impl_;

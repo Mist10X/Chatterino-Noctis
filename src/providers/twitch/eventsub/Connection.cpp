@@ -418,6 +418,36 @@ void Connection::onChannelModerate(
 
             if constexpr (CanHandleModMessage<Action>)
             {
+                if constexpr (std::is_base_of_v<channel_moderate::Ban, Action> ||
+                              std::is_base_of_v<channel_moderate::Timeout, Action>)
+                {
+                    const auto &event = payload.event;
+                    const auto eventId = QString::fromStdString(metadata.messageID);
+                    const auto accountId = this->twitchUserID;
+                    const auto room = event.broadcasterUserID.qt();
+                    if (!eventId.isEmpty() && !accountId.isEmpty())
+                    {
+                        QJsonObject record{{"id", QStringLiteral("eventsub-action:") + eventId},
+                            {"time", now.toUTC().toString(Qt::ISODateWithMs)},
+                            {"kind", std::is_base_of_v<channel_moderate::Ban, Action> ? QStringLiteral("ban") : QStringLiteral("timeout")},
+                            {"actor", event.moderatorUserLogin.qt()}, {"actorName", event.moderatorUserName.qt()},
+                            {"targetId", action.userID.qt()}, {"target", action.userLogin.qt()},
+                            {"targetName", action.userName.qt()}};
+                        if (event.isFromSharedChat())
+                            record.insert("source", event.sourceBroadcasterUserLogin->qt());
+                        runInGuiThread([channelPtr, accountId, room, record] {
+                            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+                            const auto *source = dynamic_cast<TwitchChannel *>(channelPtr.get());
+                            if (getApp()->isTest() || !source || !account || account->isAnon() ||
+                                account->getUserId() != accountId || source->roomId() != room)
+                                return;
+                            const auto name = liftHistory::fileName(accountId, room);
+                            if (!name.isEmpty() &&
+                                !liftHistory::append(getApp()->getPaths().cacheFilePath(name), record, QDateTime::currentDateTimeUtc()))
+                                qCWarning(LOG) << "Failed to save moderation actor history";
+                        });
+                    }
+                }
                 handleModerateMessage(channel, now, payload.event, action);
             }
         },

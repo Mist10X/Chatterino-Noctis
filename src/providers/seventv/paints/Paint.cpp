@@ -176,6 +176,22 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
         pixmapPainter.drawText(QPointF(nametagBoundingRect.left(), baseline),
                                nametagText);
     }
+    pixmapPainter.end();
+    // Grayscale coverage is visually thinner than native Windows LCD
+    // text. Recover a little edge contrast without dilating the glyph or
+    // making transparent pixels contribute to the paint or its glow.
+    for (int y = 0; y < glyphImage.height(); ++y)
+    {
+        auto *row = reinterpret_cast<QRgb *>(glyphImage.scanLine(y));
+        for (int x = 0; x < glyphImage.width(); ++x)
+        {
+            const int a = qAlpha(row[x]);
+            const int coverage = a + (a * (255 - a) + 383) / 765;
+            row[x] = qRgba(coverage, coverage, coverage, coverage);
+        }
+    }
+    pixmapPainter.begin(&glyphImage);
+    pixmapPainter.translate(pad, pad);
     pixmapPainter.setCompositionMode(QPainter::CompositionMode_SourceIn);
     pixmapPainter.fillRect(QRectF(-pad, -pad, canvasSize.width(),
                                  canvasSize.height()), brush);

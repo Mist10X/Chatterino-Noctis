@@ -15,6 +15,7 @@
 #include "providers/repetitions/RepeatedMessageDetector.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
+#include "util/VectorMessageSink.hpp"
 #include "common/Channel.hpp"
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
@@ -189,6 +190,50 @@ TEST(ChannelViewTest, ModerationLiftHistoryPersistsSortedAndDeduplicated)
     EXPECT_EQ(snapshot[0], first);
     EXPECT_EQ(snapshot[1], normal);
     EXPECT_EQ(snapshot[2], second);
+}
+
+TEST(ChannelViewTest, SavedPunishmentActorRequiresExactEventAndPreservesNotice)
+{
+    MockApplication app;
+    namespace history = eventsub::liftHistory;
+    QTemporaryDir dir;
+    const auto now = QDateTime::currentDateTimeUtc();
+    const auto time = now.addSecs(-20);
+    auto notice = MessageBuilder(timeoutMessage, "target", QString{}, false, time).release();
+    notice->timeoutUserID = "789";
+    VectorMessageSink sink({}, MessageFlag::RecentMessage);
+    sink.addOrReplaceTimeout(notice, time);
+    ASSERT_TRUE(notice->flags.has(MessageFlag::RecentMessage));
+    QJsonObject row{{"id", "eventsub-action:one"}, {"kind", "ban"},
+        {"time", time.addMSecs(500).toString(Qt::ISODateWithMs)},
+        {"target", "target"}, {"targetId", "789"}, {"actor", "mod"}, {"actorName", "Mod"}};
+    const auto path = dir.filePath(history::fileName("123", "456"));
+    ASSERT_TRUE(history::append(path, row, now));
+    auto rows = history::read(path, now);
+    ASSERT_EQ(rows.size(), 1);
+    ASSERT_TRUE(history::uniqueMatch(*notice, rows));
+    auto enriched = history::withActor(*notice, row);
+    ASSERT_TRUE(enriched);
+    EXPECT_EQ(enriched->loginName, "mod");
+    EXPECT_EQ(enriched->timeoutUserID, "789");
+    EXPECT_EQ(enriched->serverReceivedTime, time);
+    EXPECT_EQ(enriched->channelNotice, Message::ChannelNotice::ModerationBan);
+    EXPECT_TRUE(enriched->messageText.contains("Mod"));
+    EXPECT_TRUE(history::missingKind(*enriched).isEmpty());
+    auto incorrect = row;
+    incorrect["targetId"] = "999";
+    EXPECT_FALSE(history::matches(*notice, incorrect));
+    incorrect = row; incorrect["kind"] = "timeout";
+    EXPECT_FALSE(history::matches(*notice, incorrect));
+    incorrect = row; incorrect["source"] = "other";
+    EXPECT_FALSE(history::matches(*notice, incorrect));
+    incorrect = row; incorrect["time"] = time.addSecs(20).toString(Qt::ISODateWithMs);
+    EXPECT_FALSE(history::matches(*notice, incorrect));
+    incorrect = row; incorrect["id"] = "eventsub-action:two"; incorrect["actor"] = "other";
+    rows.push_back(incorrect);
+    EXPECT_FALSE(history::uniqueMatch(*notice, rows));
+    notice->count = 2;
+    EXPECT_FALSE(history::matches(*notice, row));
 }
 
 TEST(ChannelViewTest, RepetitionCounterVisibilityAndSimilarityFilter)

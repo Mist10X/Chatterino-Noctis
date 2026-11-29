@@ -348,6 +348,32 @@ inline int checkHistoryBadges(const QString &report)
     check("temporarily missing provider data does not remove existing badges",
           waitForRefresh() && replacements == countBeforeReplay && row(first->id) == repaired);
 
+    // The former raid marker split the author badges from the username.
+    // Simulate a message already repaired once by the buggy implementation.
+    auto legacy = first->clone();
+    const auto username = std::ranges::find_if(legacy->elements, [](const auto &el) {
+        return el->getFlags().has(MessageElementFlag::Username);
+    });
+    const auto index = std::distance(legacy->elements.begin(), username);
+    auto duplicateNative = legacy->elements[index - 2]->clone();
+    auto duplicateExternal = legacy->elements[index - 1]->clone();
+    legacy->elements.insert(legacy->elements.begin() + index,
+                            std::make_unique<RaidOriginElement>("oldraid", "OldRaid"));
+    legacy->elements.insert(legacy->elements.begin() + index + 1, std::move(duplicateNative));
+    legacy->elements.insert(legacy->elements.begin() + index + 2, std::move(duplicateExternal));
+    auto repairedLegacy = MessageBuilder::refreshHistoryBadges(*legacy, room.get(), {});
+    check("legacy raid marker and both duplicate badges are removed",
+          repairedLegacy && countExternal(repairedLegacy, existingExternal->name.string) == 1 &&
+          std::ranges::count_if(repairedLegacy->elements, [](const auto &el) {
+              const auto *badge = dynamic_cast<const BadgeElement *>(el.get());
+              return badge && badge->twitchBadgeSlug() == std::optional<QString>("subscriber");
+          }) == 1 &&
+          std::ranges::none_of(repairedLegacy->elements, [](const auto &el) {
+              return dynamic_cast<const RaidOriginElement *>(el.get()) != nullptr;
+          }));
+    check("legacy badge correction is idempotent",
+          repairedLegacy && !MessageBuilder::refreshHistoryBadges(*repairedLegacy, room.get(), {}));
+
     QFile output(report);
     const auto saved = output.open(QIODevice::WriteOnly) &&
         output.write(QJsonDocument(QJsonObject{{"checks", checks},

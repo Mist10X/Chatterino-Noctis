@@ -713,6 +713,11 @@ private:
     void loadRecentMessagesReconnect(HistoryRange range);
     void finishRecentMessages();
     void restoreModerationLiftHistory();
+    void enrichModerationHistoryActors(const std::vector<QJsonObject> &rows,
+                                       const QString &cachePath = {});
+    void recoverModerationHistoryActors();
+    QString moderationActorRecoveryScope_;
+    QDateTime moderationActorRecoveryAt_;
     void noteLoadedHistoryForBadges(const std::vector<MessagePtr> &messages);
     static void processQueuedHistoryBadgeRefreshes();
     bool refreshHistoryBadgeBatch();

@@ -30,6 +30,19 @@ struct Config {
     QList<Rule> rules;
 };
 
+// Preserve the existing preset format for older hosts, which must not
+// accidentally execute a permanent ban as a timeout.
+inline constexpr auto WordBanAction = "noctis-builtin-word-ban";
+inline constexpr auto WordDeleteAction = "noctis-builtin-word-delete";
+inline bool isWordBan(const Rule &rule)
+{
+    return rule.kind == Kind::Words && rule.moduleAction == WordBanAction;
+}
+inline bool isWordDelete(const Rule &rule)
+{
+    return rule.kind == Kind::Words && rule.moduleAction == WordDeleteAction;
+}
+
 inline QString login(QString value)
 {
     value = value.trimmed();
@@ -119,6 +132,9 @@ inline RoleSnapshot checkRoleSnapshot(const QJsonArray &mods, const QJsonArray &
 }
 inline bool validRule(const Rule &r)
 {
+    if ((r.moduleAction == WordBanAction || r.moduleAction == WordDeleteAction) &&
+        (r.kind != Kind::Words || !r.moduleParameters.isEmpty()))
+        return false;
     static const QRegularExpression profile(QStringLiteral("\\A[a-z][a-z0-9-]{0,39}\\z"));
     if(!r.moduleAction.isEmpty() &&
        (r.kind==Kind::RewardUntimeout || !profile.match(r.moduleAction).hasMatch() ||
@@ -136,6 +152,9 @@ inline std::optional<Rule> match(const Config &c, const QString &text, const QSt
     for (const auto &rule : c.rules)
     {
         if (!rule.enabled || !validRule(rule)) continue;
+        // Old custom reward presets remain in the profile for manual
+        // conversion, but can no longer trigger invisible actions.
+        if (rule.kind != Kind::Words && !rule.moduleAction.isEmpty()) continue;
         if (!reward.isEmpty())
         {
             if (rule.kind != Kind::Words && rule.trigger.compare(reward, Qt::CaseInsensitive) == 0)

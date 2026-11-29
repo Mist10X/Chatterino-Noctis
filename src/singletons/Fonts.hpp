@@ -36,6 +36,7 @@ enum class FontStyle : uint8_t {
     UiMedium,
     UiMediumBold,
     UiTabs,
+    ChatReply,
 
     EndType,
 

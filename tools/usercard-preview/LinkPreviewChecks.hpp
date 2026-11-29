@@ -9,6 +9,7 @@
 // MessageBuilder and NetworkManager; nothing leaves 127.0.0.1.
 
 #include "common/Env.hpp"
+#include "common/Channel.hpp"
 #include "common/LinkParser.hpp"
 #include "common/network/NetworkManager.hpp"
 #include "messages/MessageBuilder.hpp"
@@ -19,12 +20,20 @@
 #include "providers/links/ImagePreview.hpp"
 #include "messages/layouts/MessageLayout.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
+#include "messages/layouts/MessageLayoutElement.hpp"
 #include "providers/links/LinkResolver.hpp"
 #include "providers/twitch/ClipPreview.hpp"
 #include "common/UiLanguage.hpp"
 #include "singletons/Settings.hpp"
+#include "widgets/helper/ChannelView.hpp"
+#include "widgets/helper/ImageLightbox.hpp"
 
 #include <QBuffer>
+#include <QApplication>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPointer>
+#include <QToolButton>
 #include <QCoreApplication>
 #include <QImage>
 #include <QElapsedTimer>
@@ -367,6 +376,11 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
     }
     const auto hosts = imagepreview::sites(QStringLiteral("kappa.lol"));
     const auto backupHosts = imagepreview::sites(QStringLiteral("olrite.lol"));
+    check("image-club screenshot post previews in existing profiles, not other pages",
+          imagepreview::isImageLink(QStringLiteral("https://image-club.abrdns.com/i/0123456789"), hosts) &&
+          !imagepreview::isImageLink(QStringLiteral("https://image-club.abrdns.com/i/settings"), hosts) &&
+          !imagepreview::isImageLink(QStringLiteral("https://image-club.abrdns.com/delete/0123456789"), hosts) &&
+          !imagepreview::isImageLink(QStringLiteral("https://unrelated.example/i/0123456789"), hosts));
     check("olriteImageAndViewerLinksArePreviewsButDeletionLinkIsNot",
           imagepreview::isImageLink(QStringLiteral("https://olrite.lol/fixtureID"), backupHosts) &&
               imagepreview::isImageLink(QStringLiteral("https://olrite.lol/i/fixtureID"), backupHosts) &&
@@ -574,6 +588,159 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
 
     check("no token or client id is sent to the resolver",
           !server.sawCredentials);
+
+    {
+        // The real chat click path, not just a synthetic dialog.
+        settings.showImagePreviews = true;
+        settings.showLinkTitles = false;
+        settings.linksDoubleClickOnly = true;
+        const QString url = "https://lightbox.example/screenshot.png";
+        QPixmap picture(640, 360);
+        picture.fill(QColor("#f500c5"));
+        auto image = Image::fromPixmap(picture);
+        imagepreview::rememberUpload(url, image);
+
+        QWidget host;
+        host.resize(820, 620);
+        QWidget tile(&host);
+        tile.setGeometry(0, 0, 30, 30);
+        tile.setAttribute(Qt::WA_StyledBackground);
+        tile.setStyleSheet("background:#f04444;");
+        ChannelView view(&host);
+        // Split enables pausing; a standalone fixture view does not.
+        view.setPausable(true);
+        view.setGeometry(35, 30, 785, 590);
+        auto channel = std::make_shared<Channel>("lightbox", Channel::Type::None);
+        view.setChannel(channel);
+        MessageBuilder builder;
+        builder->flags.set(MessageFlag::DoNotLog);
+        builder.emplace<TextElement>(url, MessageElementFlag::Text)
+            ->setLink({Link::Url, url});
+        builder.emplace<ImagePreviewElement>(url);
+        channel->addMessage(builder.release(), MessageContext::Original);
+        host.show();
+        view.queueLayout(true);
+        waitUntil([] { return false; }, 120);
+
+        auto click = [](QWidget *widget, QPoint position) {
+            const auto global = widget->mapToGlobal(position);
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(position), QPointF(global),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(position), QPointF(global),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(widget, &press);
+            QApplication::sendEvent(widget, &release);
+        };
+        const auto findOverlay = [&] {
+            return host.findChild<QWidget *>("NoctisImageLightbox", Qt::FindDirectChildrenOnly);
+        };
+        const auto pixel = [](const QPixmap &pixmap, QPoint pt) {
+            return pixmap.toImage().pixelColor(QPointF(pt * pixmap.devicePixelRatio()).toPoint());
+        };
+        const auto thumbnail = [&] {
+            const auto grab = view.grab();
+            const auto pixels = grab.toImage();
+            for (int y = 0; y < pixels.height(); y += 3)
+                for (int x = 0; x < pixels.width(); x += 3)
+                {
+                    const auto c = pixels.pixelColor(x, y);
+                    if (c.red() > 230 && c.blue() > 170 && c.green() < 20)
+                        return QPointF(x / grab.devicePixelRatio() + 6,
+                                       y / grab.devicePixelRatio() + 6).toPoint();
+                }
+            return QPoint(-1, -1);
+        };
+        const auto at = thumbnail();
+        check("a real thumbnail is rendered in the chat", at.x() >= 0);
+        if (at.x() >= 0)
+        {
+            view.pause(PauseReason::Mouse);
+            click(&view, at);
+            waitUntil([] { return false; }, 220);
+            QPointer<QWidget> overlay(findOverlay());
+            check("one click on thumbnail opens overlay even with link double click enabled",
+                  overlay && overlay->isVisible() && overlay->geometry() == host.rect());
+            check("thumbnail click releases hover pause without pausing chat", !view.paused());
+            if (overlay)
+            {
+                const auto red = pixel(host.grab(), {10, 10});
+                tile.setStyleSheet("background:#4455f0;");
+                const auto beforeSize = view.getMessagesSnapshot().size();
+                auto more = MessageBuilder(systemMessage, "Live chat fixture").release();
+                more->flags.set(MessageFlag::DoNotLog);
+                channel->addMessage(more, MessageContext::Original);
+                waitUntil([&] { return view.getMessagesSnapshot().size() > beforeSize; }, 500);
+                const auto blue = pixel(host.grab(), {10, 10});
+                check("underlying chat keeps appending and dim backdrop reflects live repaint",
+                      red.red() > red.blue() && red.red() < 240 &&
+                      blue.blue() > blue.red() && blue.blue() < 240 &&
+                      view.getMessagesSnapshot().size() > beforeSize && !view.paused());
+                const auto centered = pixel(host.grab(), host.rect().center());
+                check("enlarged screenshot is rendered in color",
+                      centered.red() > 230 && centered.blue() > 170 && centered.green() < 20);
+                auto *close = overlay->findChild<QToolButton *>();
+                check("image close button stays below native window controls",
+                      close && close->isVisible() && close->geometry().top() >= 64);
+                if (const auto screenshot = qEnvironmentVariable("NOCTIS_IMAGE_LIGHTBOX_SCREENSHOT");
+                    !screenshot.isEmpty())
+                    host.grab().save(screenshot);
+                host.resize(710, 520);
+                waitUntil([] { return false; }, 80);
+                check("overlay follows window resize", overlay->geometry() == host.rect());
+                check("resize keeps the close button out of the window caption",
+                      close && close->geometry().top() >= 64 &&
+                      overlay->rect().contains(close->geometry()));
+                click(overlay, overlay->rect().center());
+                check("click inside the image leaves the viewer open", overlay && overlay->isVisible());
+                QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                QApplication::sendEvent(overlay, &escape);
+                check("Escape dismisses overlay", !findOverlay());
+            }
+            // Use the same image layout element to verify the exact routing
+            // invariant without launching an external browser in the test.
+            ImagePreviewElement imageCreator(url);
+            ImagePreviewLayoutElement imageElement(imageCreator, image, QSizeF(300, 180), 1.F);
+            imageElement.setLink({Link::Url, url});
+            TextElement textCreator(url, MessageElementFlag::Text);
+            auto text = url;
+            TextLayoutElement textElement(textCreator, text, QSizeF(300, 20), Qt::white,
+                FontStyle::ChatMedium, MessageColor::Text, 1.F);
+            textElement.setLink({Link::Url, url});
+            check("text link and middle click are left to normal browser handling",
+                  !handleImageLightboxClick(&view, &textElement, Qt::LeftButton) &&
+                  !handleImageLightboxClick(&view, &imageElement, Qt::MiddleButton) &&
+                  textElement.getLink().type == Link::Url);
+            view.pause(PauseReason::KeyboardModifier);
+            handleImageLightboxClick(&view, &imageElement, Qt::LeftButton);
+            check("explicit pause is preserved", view.paused());
+            if (auto *second = findOverlay())
+            {
+                click(second, QPoint(5, 5));
+                check("click on dim background closes overlay without click-through", !findOverlay());
+            }
+            view.unpause(PauseReason::KeyboardModifier);
+            QPixmap portrait(200, 600);
+            portrait.fill(QColor("#f500c5"));
+            const auto portraitImage = Image::fromPixmap(portrait);
+            ImagePreviewLayoutElement portraitElement(imageCreator, portraitImage,
+                                                      QSizeF(60, 180), 1.F);
+            portraitElement.setLink({Link::Url, url});
+            handleImageLightboxClick(&view, &portraitElement, Qt::LeftButton);
+            auto *portraitOverlay = findOverlay();
+            auto *portraitClose = portraitOverlay ? portraitOverlay->findChild<QToolButton *>() : nullptr;
+            check("portrait viewer close button follows the image, not the window corner",
+                  portraitClose && portraitClose->isVisible() &&
+                  portraitClose->geometry().top() >= 64 &&
+                  portraitClose->geometry().right() < host.width() - 120);
+            if (portraitClose)
+                click(portraitClose, portraitClose->rect().center());
+            check("close button dismisses only the viewer, not its host window",
+                  !findOverlay() && host.isVisible());
+            imagepreview::forget(url);
+            check("deleted image never opens the lightbox",
+                  handleImageLightboxClick(&view, &imageElement, Qt::LeftButton) && !findOverlay());
+        }
+    }
     return failed;
 }
 

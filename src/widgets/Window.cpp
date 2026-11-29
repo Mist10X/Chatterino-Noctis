@@ -92,6 +92,12 @@ Window::Window(WindowType type, QWidget *parent)
     if (type == WindowType::Main)
     {
         this->resize(int(600 * this->scale()), int(500 * this->scale()));
+        if (!getApp()->getArgs().uiSnapshot && !getApp()->getArgs().dontSaveSettings)
+        {
+            QTimer::singleShot(1600, this, [this] {
+                showNoctisServerIntro(this);
+            });
+        }
 #ifdef Q_OS_LINUX
         if (this->theme->window.background.alpha() != 255)
         {

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "common/UiLanguage.hpp"
+#include "messages/Message.hpp"
+#include "messages/MessageElement.hpp"
 #include <QDateTime>
 #include <QFile>
 #include <QJsonArray>
@@ -14,8 +17,8 @@
 
 namespace chatterino::eventsub::liftHistory {
 
-// These notices are not part of Twitch's IRC history. Store only the two
-// confirmed EventSub actions, scoped to the subscription account and room.
+// IRC history has no actor on a CLEARCHAT notice. Keep confirmed EventSub
+// actions in the same account/room-scoped file as the existing lifts.
 inline QString fileName(const QString &account, const QString &room)
 {
     const auto valid = [](const QString &id) {
@@ -47,8 +50,12 @@ inline std::vector<QJsonObject> read(const QString &path, const QDateTime &now)
         const auto id = row.value("id").toString();
         const auto kind = row.value("kind").toString();
         const auto stamp = time(row);
-        if (!id.startsWith(QStringLiteral("eventsub-lift:")) || ids.contains(id) ||
-            (kind != QStringLiteral("unban") && kind != QStringLiteral("untimeout")) ||
+        const bool lift = id.startsWith(QStringLiteral("eventsub-lift:")) &&
+            (kind == QStringLiteral("unban") || kind == QStringLiteral("untimeout"));
+        const bool punishment = (id.startsWith(QStringLiteral("eventsub-action:")) ||
+                                 id.startsWith(QStringLiteral("twitch-modlog:"))) &&
+            (kind == QStringLiteral("ban") || kind == QStringLiteral("timeout"));
+        if ((!lift && !punishment) || ids.contains(id) ||
             !stamp.isValid() || stamp < cutoff || stamp > now.addSecs(300) ||
             row.value("targetId").toString().isEmpty() || row.value("target").toString().isEmpty())
             continue;
@@ -86,6 +93,68 @@ inline bool append(const QString &path, const QJsonObject &row, const QDateTime 
         return false;
     const auto bytes = QJsonDocument(array).toJson(QJsonDocument::Compact);
     return file.write(bytes) == bytes.size() && file.commit();
+}
+
+inline QString missingKind(const Message &message)
+{
+    if (!message.flags.has(MessageFlag::Timeout) || !message.loginName.isEmpty() ||
+        message.timeoutUserID.isEmpty() || message.count > 1 ||
+        !message.serverReceivedTime.isValid() ||
+        message.flags.has(MessageFlag::SharedMessage))
+        return {};
+    if (message.channelNotice == Message::ChannelNotice::ModerationBan)
+        return QStringLiteral("ban");
+    if (message.channelNotice == Message::ChannelNotice::ModerationTimeout)
+        return QStringLiteral("timeout");
+    return {};
+}
+
+inline bool matches(const Message &message, const QJsonObject &row)
+{
+    const auto kind = missingKind(message);
+    return !kind.isEmpty() && kind == row.value("kind").toString() &&
+        message.timeoutUserID == row.value("targetId").toString() &&
+        row.value("source").toString().isEmpty() &&
+        !row.value("actor").toString().isEmpty() && time(row).isValid() &&
+        std::abs(time(row).msecsTo(message.serverReceivedTime)) <= 2500;
+}
+
+// No guesses from adjacent chat text or reused nicknames. If two actions
+// match, leave the actor unknown rather than attribute the wrong moderator.
+inline const QJsonObject *uniqueMatch(const Message &message,
+                                      const std::vector<QJsonObject> &rows)
+{
+    const QJsonObject *match = nullptr;
+    for (const auto &row : rows)
+    {
+        if (!matches(message, row))
+            continue;
+        if (match)
+            return nullptr;
+        match = &row;
+    }
+    return match;
+}
+
+inline MessagePtr withActor(const Message &message, const QJsonObject &row)
+{
+    if (!matches(message, row))
+        return {};
+    auto result = message.clone();
+    const auto login = row.value("actor").toString();
+    const auto name = row.value("actorName").toString();
+    const auto label = QStringLiteral("· ") + uiText("Moderator") + u':';
+    const auto display = name.isEmpty() ? login : name;
+    result->elements.emplace_back(std::make_unique<TextElement>(
+        label, MessageElementFlag::Text, MessageColor::System));
+    auto actor = std::make_unique<TextElement>(display, MessageElementFlag::Text,
+                                               MessageColor::System, FontStyle::ChatMediumBold);
+    actor->setLink({Link::UserInfo, login});
+    result->elements.emplace_back(std::move(actor));
+    result->loginName = login;
+    result->messageText += u' ' + label + u' ' + display;
+    result->searchText += u' ' + login + u' ' + label + u' ' + display;
+    return result;
 }
 
 }  // namespace chatterino::eventsub::liftHistory

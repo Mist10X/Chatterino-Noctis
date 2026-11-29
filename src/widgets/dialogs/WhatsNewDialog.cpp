@@ -23,6 +23,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -42,9 +43,14 @@ QString versionMarker()
     return QDir(getApp()->getPaths().miscDirectory).filePath("last-version");
 }
 
+struct Note {
+    QString text;
+    bool heading = false;
+};
+
 struct Section {
     QVersionNumber version;
-    QStringList points;
+    QList<Note> points;
 };
 
 /// "Chatterino Noctis 1.2.4" / "=====" / "- point" (continued on indented
@@ -58,7 +64,9 @@ QList<Section> readNotes()
         return {};
     }
     static const QRegularExpression heading(
-        QStringLiteral(R"(^Chatterino Noctis (\d+(?:\.\d+)+)\s*$)"));
+        QStringLiteral(R"(^(?:#\s+)?Chatterino Noctis (\d+(?:\.\d+)+)\s*$)"));
+    static const QRegularExpression subheading(
+        QStringLiteral(R"(^#{2,6}\s+(.+)$)"));
     QList<Section> sections;
     for (const auto &raw : QString::fromUtf8(file.readAll()).split(u'\n'))
     {
@@ -75,11 +83,16 @@ QList<Section> readNotes()
         }
         else if (line.startsWith(QStringLiteral("- ")))
         {
-            sections.last().points.append(line.mid(2));
+            sections.last().points.append(Note{line.mid(2)});
         }
-        else if (!sections.last().points.isEmpty())
+        else if (auto match = subheading.match(line); match.hasMatch())
         {
-            sections.last().points.last() += u' ' + line;
+            sections.last().points.append(Note{match.captured(1), true});
+        }
+        else if (!sections.last().points.isEmpty() &&
+                 !sections.last().points.last().heading)
+        {
+            sections.last().points.last().text += u' ' + line;
         }
     }
     return sections;
@@ -162,12 +175,21 @@ QPushButton#done, QPushButton:focus { border-color: palette(link); }
         }
         for (const auto &point : section.points)
         {
+            if (point.heading)
+            {
+                auto *subtitle = new QLabel(point.text);
+                subtitle->setFont(fonts->getFont(FontStyle::ChatMediumBold, scale));
+                subtitle->setWordWrap(true);
+                notesLayout->addSpacing(4);
+                notesLayout->addWidget(subtitle);
+                continue;
+            }
             auto *row = new QHBoxLayout;
             row->setSpacing(8);
             auto *bullet = new QLabel(QStringLiteral("•"));
             bullet->setObjectName("bullet");
             row->addWidget(bullet, 0, Qt::AlignTop);
-            auto *text = new QLabel(point);
+            auto *text = new QLabel(point.text);
             text->setWordWrap(true);
             text->setTextInteractionFlags(Qt::TextSelectableByMouse);
             row->addWidget(text, 1);
@@ -234,6 +256,58 @@ void showWhatsNewIfUpdated(QWidget *parent)
     {
         showWhatsNewDialog(parent, previous);
     }
+}
+
+void showNoctisServerIntro(QWidget *parent)
+{
+#ifdef NOCTIS_PUBLIC_RELAY
+    const auto markerPath = QDir(getApp()->getPaths().miscDirectory)
+                                .filePath(QStringLiteral("noctis-server-intro-211"));
+    if (QFileInfo::exists(markerPath))
+    {
+        return;
+    }
+
+    auto *dialog = new QDialog(parent);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("NoctisServerIntro");
+    dialog->setWindowTitle(uiText("Noctis Server"));
+    const auto scale = std::max(0.9F, getSettings()->getClampedUiScale());
+    auto *fonts = getApp()->getFonts();
+    dialog->setFont(fonts->getFont(FontStyle::ChatMedium, scale));
+    dialog->setStyleSheet(QStringLiteral(R"(
+QDialog { background: palette(window); color: palette(window-text); }
+QLabel { color: palette(window-text); }
+QPushButton { background: palette(button); color: palette(button-text); border: 1px solid palette(mid);
+              border-radius: 7px; padding: 6px 20px; }
+QPushButton:hover { background: palette(highlight); color: palette(highlighted-text); }
+)"));
+    auto *layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(22, 20, 22, 18);
+    layout->setSpacing(12);
+    auto *title = new QLabel(uiText("7TV without a VPN"));
+    auto titleFont = fonts->getFont(FontStyle::ChatLarge, scale);
+    titleFont.setWeight(QFont::DemiBold);
+    title->setFont(titleFont);
+    layout->addWidget(title);
+    auto *description = new QLabel(uiText("Noctis Server is in testing. To use 7TV without a VPN, sign in to Twitch in Noctis, then open Settings → Emotes and badges → Noctis Server → Request access to Noctis Server. Access is granted after manual approval."));
+    description->setWordWrap(true);
+    description->setMaximumWidth(int(425 * scale));
+    layout->addWidget(description);
+    auto *done = new QPushButton(uiText("Got it"));
+    QObject::connect(done, &QPushButton::clicked, dialog, &QDialog::accept);
+    layout->addWidget(done, 0, Qt::AlignRight);
+    dialog->show();
+    dialog->raise();
+    QSaveFile marker(markerPath);
+    if (marker.open(QIODevice::WriteOnly))
+    {
+        marker.write("1");
+        marker.commit();
+    }
+#else
+    Q_UNUSED(parent);
+#endif
 }
 
 }  // namespace chatterino

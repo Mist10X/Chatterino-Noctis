@@ -1733,7 +1733,8 @@ void NoticeIconLayoutElement::paintIcon(QPainter &painter, Icon icon,
             painter.drawPolyline(QPolygonF{{5.9, 11.0}, {8.0, 8.5}, {10.0, 11.0}});
             break;
         }
-        case Icon::AutoModHeld: {
+        case Icon::AutoModHeld:
+        case Icon::ModeratorAnniversary: {
             QPainterPath shield;
             shield.moveTo(8, 1.7);
             shield.lineTo(13.4, 4.0);
@@ -1743,8 +1744,15 @@ void NoticeIconLayoutElement::paintIcon(QPainter &painter, Icon icon,
             shield.lineTo(2.6, 4.0);
             shield.closeSubpath();
             painter.drawPath(shield);
-            painter.drawLine(QPointF(8, 5.3), QPointF(8, 8.4));
-            painter.drawPoint(QPointF(8, 10.7));
+            if (icon == Icon::ModeratorAnniversary)
+            {
+                painter.drawPolyline(QPolygonF{{5.2, 7.8}, {7.2, 9.8}, {10.8, 6.1}});
+            }
+            else
+            {
+                painter.drawLine(QPointF(8, 5.3), QPointF(8, 8.4));
+                painter.drawPoint(QPointF(8, 10.7));
+            }
             break;
         }
         case Icon::ConnectionReady:

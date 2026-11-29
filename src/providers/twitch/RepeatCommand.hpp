@@ -13,9 +13,9 @@
 namespace chatterino::repeatcommand {
 
 inline constexpr int MaxMessages = 10;
-// The normal moderator send limiter accepts messages at least 100 ms apart.
-// A precise single-shot timer respects the normal sender's minimum.
-inline constexpr int IntervalMs = 100;
+// Privileged senders still share the account-level rolling-window budget.
+inline constexpr int PrivilegedSendSpacingMs = 65;
+inline constexpr int IntervalMs = PrivilegedSendSpacingMs + 5;
 
 inline bool validTrigger(const QString &text)
 {

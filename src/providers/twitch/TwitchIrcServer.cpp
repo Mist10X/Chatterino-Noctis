@@ -33,6 +33,7 @@
 #include "providers/seventv/SeventvPersonalLookup.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
+#include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
@@ -1411,14 +1412,16 @@ bool TwitchIrcServer::prepareToSend(
 {
     std::lock_guard<std::mutex> guard(this->lastMessageMutex_);
 
-    auto &lastMessage = channel->hasHighRateLimit() ? this->lastMessageMod_
-                                                    : this->lastMessagePleb_;
+    auto &history = this->lastMessagesByAccount_[getApp()->getAccounts()->twitch.getCurrent()->getUserId()];
+    auto &lastMessage = channel->hasHighRateLimit() ? history.privileged
+                                                    : history.normal;
     size_t maxMessageCount = channel->hasHighRateLimit() ? 99 : 19;
     if (getSettings()->useBotLimitsMessage)
     {
         maxMessageCount = 7499;
     }
-    auto minMessageOffset = (channel->hasHighRateLimit() ? 100ms : 1100ms);
+    auto minMessageOffset = channel->hasHighRateLimit()
+        ? std::chrono::milliseconds(repeatcommand::PrivilegedSendSpacingMs) : 1100ms;
 
     auto now = std::chrono::steady_clock::now();
 
@@ -1431,14 +1434,17 @@ bool TwitchIrcServer::prepareToSend(
         return false;
     }
 
-    // remove messages older than 30 seconds
-    while (!lastMessage.empty() && lastMessage.front() + 32s < now)
+    // Both kinds of messages share Twitch's account-level budget.
+    for (auto *bucket : {&history.normal, &history.privileged})
     {
-        lastMessage.pop();
+        while (!bucket->empty() && bucket->front() + 32s < now)
+        {
+            bucket->pop();
+        }
     }
 
     // check if you are sending too many messages
-    if (lastMessage.size() >= maxMessageCount)
+    if (history.normal.size() + history.privileged.size() >= maxMessageCount)
     {
         channel->addSystemMessage(uiText("You are sending too many messages."));
         return false;

@@ -272,6 +272,7 @@ public:
         PredictionRefund,
         WatchStreak,
         AutoModHeld,
+        ModeratorAnniversary,
     };
 
     NoticeIconLayoutElement(MessageElement &creator, Icon icon, QColor color,

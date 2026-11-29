@@ -15,7 +15,9 @@
 #include "messages/MessageElement.hpp"
 #include "messages/Selection.hpp"
 #include "mocks/BaseApplication.hpp"
+#include "mocks/EmoteController.hpp"
 #include "providers/colors/ColorProvider.hpp"
+#include "providers/seventv/paints/LinearGradientPaint.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/Settings.hpp"
@@ -25,6 +27,7 @@
 #include "util/ChannelHelpers.hpp"
 
 #include <QDebug>
+#include <QFontDatabase>
 #include <QImage>
 #include <QJsonObject>
 #include <QPainter>
@@ -60,7 +63,13 @@ public:
         return &this->accounts;
     }
 
+    EmoteController *getEmotes() override
+    {
+        return &this->emotes;
+    }
+
     AccountController accounts;
+    mock::EmoteController emotes;
     WindowManager windowManager;
 };
 
@@ -111,6 +120,71 @@ TEST(TextElement, BasicCase)
 
     EXPECT_EQ(wordStart, 0);
     EXPECT_EQ(wordEnd, 3);
+}
+
+TEST(PaintedNames, GrayscaleMaskAddsEdgeContrastWithoutNewBackgroundPixels)
+{
+    MockApplication app;
+    LinearGradientPaint paint("Fixture", "fixture", {}, {{0,Qt::white},{1,Qt::white}}, false, 0, {});
+    ASSERT_GE(QFontDatabase::addApplicationFont(":/fonts/NoctisMontserrat-Regular.ttf"), 0);
+    QFont font(QStringLiteral("Noctis Montserrat"), 14);
+    font.setStyleStrategy(QFont::NoSubpixelAntialias);
+    const QString name = QStringLiteral("Painted_Name");
+    for (qreal dpr : {1.0, 1.5})
+    {
+        const QSizeF size(180, 30);
+        const auto actual = paint.getPixmap(name, font, Qt::white, size, 1, float(dpr),
+                                            false, nullptr, nullptr).toImage();
+        QImage plain(actual.size(), QImage::Format_ARGB32_Premultiplied);
+        plain.setDevicePixelRatio(dpr);
+        plain.fill(Qt::transparent);
+        QPainter painter(&plain);
+        painter.setRenderHint(QPainter::TextAntialiasing);
+        painter.setFont(font);
+        painter.setPen(Qt::white);
+        painter.drawText(QPointF(0, size.height() - QFontMetricsF(font).descent()), name);
+        painter.end();
+        int boosted = 0, newPixels = 0;
+        for (int y = 0; y < plain.height(); ++y)
+            for (int x = 0; x < plain.width(); ++x)
+            {
+                const auto a = qAlpha(plain.pixel(x, y)), b = qAlpha(actual.pixel(x, y));
+                boosted += b > a;
+                newPixels += a == 0 && b > 0;
+            }
+        EXPECT_GT(boosted, 0);
+        EXPECT_EQ(newPixels, 0);
+    }
+}
+
+TEST(TextElement, ReplyPreviewHasItsOwnReadableFontAndBoundedDisplay)
+{
+    MockApplication app;
+    app.settings.chatFontSize = 10;
+    const auto small = app.getFonts()->getFont(FontStyle::ChatMediumSmall, 1.F);
+    const auto reply = app.getFonts()->getFont(FontStyle::ChatReply, 1.F);
+    const auto normal = app.getFonts()->getFont(FontStyle::ChatMedium, 1.F);
+    EXPECT_GT(reply.pointSizeF(), small.pointSizeF());
+    EXPECT_LT(reply.pointSizeF(), normal.pointSizeF());
+    QString body = QString(63, u'a') + QString::fromUtf8("👩‍💻") + QString(100, u'b');
+    SingleLineTextElement preview(body, {MessageElementFlag::RepliedMessage, MessageElementFlag::Text},
+                                  MessageColor::Text, FontStyle::ChatReply);
+    EXPECT_EQ(preview.getTooltip(), body);
+    EXPECT_EQ(preview.words().join(' '), body);
+    Message message;
+    MessageColors colors;
+    for(float scale : {1.F, 1.5F})
+    {
+        MessageLayoutContainer container;
+        container.beginLayout(3000, scale, 1, 1, 1, false, {});
+        preview.addToContainer(container, {.messageColors=colors,
+            .flags={MessageElementFlag::RepliedMessage, MessageElementFlag::Text},
+            .width=3000, .scale=scale, .message=message});
+        container.endLayout();
+        const auto *first = container.getElementAt(QPointF(12 * scale, container.getHeight()/2));
+        ASSERT_NE(first, nullptr);
+        EXPECT_EQ(first->getText(), QString(63, u'a') + u'…');
+    }
 }
 
 TEST(ModerationChrome, InlineActionsKeepCommandsAndFitSingleLine)

@@ -198,7 +198,7 @@ bool reserve(State &s, const QString &key, const QString &channel,
     if (s.journal.size() >= MAX_EVENTS) { s.healthy = false; return false; }
     s.journal.append(QJsonObject{{"id",key},{"channel",channel},{"at",now},
         {"kind",int(rule.kind)},{"target",target},{"trigger",rule.title.isEmpty() ? rule.trigger : rule.title},
-        {"status",status}});
+        {"status",status},{"wordBan",isWordBan(rule)},{"wordDelete",isWordDelete(rule)}});
     s.keys.insert(key);
     return save(s);
 }
@@ -257,12 +257,22 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
         finish(i.state,i.event,"Protected or excluded target"); return;
     }
     using moderatorextension::Operation;
+    const bool permanentBan = isWordBan(i.rule);
+    const bool deleteMessage = isWordDelete(i.rule);
+    const auto messageId = i.event.mid(i.room.size()+1);
+    // The Helix endpoint without a message ID deletes the entire chat.
+    // Never send an empty, truncated or non-message identifier.
+    if (deleteMessage && (!rewardId(messageId) || messageId == "00000000-0000-0000-0000-000000000000"))
+    {
+        finish(i.state,i.event,"Invalid message ID");
+        return;
+    }
     moderatorextension::Decision decision{
         i.rule.kind==Kind::RewardUntimeout?Operation::Untimeout:Operation::Timeout,
         i.rule.seconds,{}};
     if(prepared)
         decision=*prepared;
-    else if(!i.rule.moduleAction.isEmpty())
+    else if(!i.rule.moduleAction.isEmpty() && !permanentBan && !deleteMessage)
     {
         const auto profile=moderatorextension::active().rewardAction(i.rule.moduleAction);
         const auto result=profile?moderatorextension::decide(*profile,i.rule.moduleParameters,
@@ -340,6 +350,13 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
     // still possible because the endpoint is not conditional.
     if (!proceed(i) || i.state->configs.value(i.channel).dryRun)
     { finish(i.state,i.event,"Action canceled"); return; }
+    if (deleteMessage)
+    {
+        getHelix()->deleteChatMessages(i.room,i.state->uid,messageId,
+            [i] { finish(i.state,i.event,"Action confirmed"); },
+            [i](auto,const QString &) { finish(i.state,i.event,"Action failed or unconfirmed; not retried"); });
+        return;
+    }
     if(decision.operation==Operation::Reply)
     {
         if(!observedChannel || i.sender==i.state->uid)
@@ -366,7 +383,7 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
             [i](auto,const QString &) { finish(i.state,i.event,"Action failed or unconfirmed; not retried"); });
         return;
     }
-    const auto seconds = decision.seconds;
+    const std::optional<int> seconds = permanentBan ? std::nullopt : std::optional<int>(decision.seconds);
     getHelix()->banUser(i.room, i.state->uid, targetId, seconds, i.rule.reason,
         [i,tk,seconds,requestedAt,source,evidence] {
             // Do not overwrite a newer live clear-chat or permanent ban with
@@ -374,7 +391,7 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
             const auto latest=i.state->timeouts.value(tk);
             if (i.state->generation==i.generation && source.lock() &&
                 latest.observedAt==evidence.observedAt && latest.until==evidence.until)
-                i.state->timeouts.insert(tk,{requestedAt+qint64(seconds)*1000,
+                i.state->timeouts.insert(tk,{seconds ? requestedAt+qint64(*seconds)*1000 : 0,
                     std::max(i.at,latest.observedAt),source});
             finish(i.state,i.event,"Action confirmed");
         },
@@ -576,7 +593,7 @@ void openAutoModeration(QWidget *parent,
         return pageLayout;
     };
     auto *wordPage = setupPage(bundle.label("words","Words"));
-    auto *wordHint = new QLabel(uiText("A contiguous fragment, ignoring letter case. The author of a matching message receives a timeout."),&dialog);
+    auto *wordHint = new QLabel(uiText("A contiguous fragment, ignoring letter case. Timeout, ban or delete the matching message."),&dialog);
     wordHint->setWordWrap(true);
     wordPage->addWidget(wordHint);
     auto *words = new AutoModerationTable(6,&dialog);
@@ -596,6 +613,7 @@ void openAutoModeration(QWidget *parent,
     auto *rewards = new AutoModerationTable(6,&dialog);
     rewards->setObjectName("AutoModerationRewards");
     rewards->setHorizontalHeaderLabels({uiText("Enabled"),uiText("Reward"),uiText("Action"),uiText("Timeout duration"),uiText("Reason"),uiText("Parameters")});
+    rewards->setColumnHidden(5,true);
     rewardPage->addWidget(rewards,1);
     auto *rewardButtons = new QHBoxLayout;
     auto *refreshRewards = new QPushButton(uiText("Refresh rewards"),&dialog);
@@ -632,7 +650,9 @@ void openAutoModeration(QWidget *parent,
     status->setObjectName("AutoModerationStatus");
     status->setTextFormat(Qt::PlainText);
     status->setWordWrap(true);
-    layout->addWidget(status);
+    status->setMinimumHeight(status->fontMetrics().height() + 6);
+    status->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
+    rootLayout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *saveButton = new QPushButton(uiText("Save rules"),&dialog);
     saveButton->setObjectName("SaveRules");
@@ -676,22 +696,41 @@ void openAutoModeration(QWidget *parent,
     auto appendAction = [&](QTableWidget *table,int row,const Rule &r,bool word) {
         auto *action = new QComboBox(table);
         action->addItem(uiText("Timeout"),int(Kind::RewardTimeout));
+        if(word)
+        {
+            action->addItem(uiText("Ban"),int(Kind::RewardTimeout));
+            action->setItemData(action->count()-1,QString::fromLatin1(WordBanAction),Qt::UserRole+1);
+            action->addItem(uiText("Delete message"),int(Kind::RewardTimeout));
+            action->setItemData(action->count()-1,QString::fromLatin1(WordDeleteAction),Qt::UserRole+1);
+        }
         if(!word)action->addItem(uiText("Remove timeout"),int(Kind::RewardUntimeout));
         for(const auto &preset:bundle.rewardActions)
         {
-            if(!preset.sources.contains(word?"message":"reward"))continue;
+            if(!word || preset.id==WordBanAction || preset.id==WordDeleteAction || !preset.sources.contains("message"))continue;
             action->addItem(preset.title.localized(),int(Kind::RewardTimeout));
             action->setItemData(action->count()-1,preset.id,Qt::UserRole+1);
         }
         int index=r.kind==Kind::RewardUntimeout?1:0;
         if(!r.moduleAction.isEmpty())
         {
-            index=action->findData(r.moduleAction,Qt::UserRole+1);
-            if(index<0)
+            if(!word)
             {
-                action->addItem(uiText("Unavailable module action (%1)").arg(r.moduleAction),int(Kind::RewardTimeout));
-                index=action->count()-1;
-                action->setItemData(index,r.moduleAction,Qt::UserRole+1);
+                action->setPlaceholderText(uiText("Choose mute or unmute"));
+                index=-1;
+                auto *checkbox=table->item(row,0);
+                checkbox->setCheckState(Qt::Unchecked);
+                checkbox->setFlags(checkbox->flags() & ~Qt::ItemIsUserCheckable);
+                checkbox->setToolTip(uiText("Old reward action is inactive. Choose mute or unmute to enable it again."));
+            }
+            else
+            {
+                index=action->findData(r.moduleAction,Qt::UserRole+1);
+                if(index<0)
+                {
+                    action->addItem(uiText("Unavailable module action (%1)").arg(r.moduleAction),int(Kind::RewardTimeout));
+                    index=action->count()-1;
+                    action->setItemData(index,r.moduleAction,Qt::UserRole+1);
+                }
             }
         }
         action->setCurrentIndex(index);
@@ -702,8 +741,36 @@ void openAutoModeration(QWidget *parent,
         settings->setProperty("moduleParams",r.moduleParameters);
         settings->setProperty("moduleAction",r.moduleAction);
         table->setCellWidget(row,5,settings);
-        const auto sync=[&bundle,action,spin,settings]{
+        table->setItem(row,4,new QTableWidgetItem(r.reason));
+        const auto sync=[&bundle,action,spin,settings,table,word]{
+            if(!word && action->currentIndex()<0)
+            {
+                spin->setEnabled(false);settings->setEnabled(false);
+                return;
+            }
+            if(!word)
+            {
+                for(int row=0;row<table->rowCount();++row)
+                {
+                    if(table->cellWidget(row,2)!=action || !table->item(row,0))continue;
+                    auto *checkbox=table->item(row,0);
+                    checkbox->setFlags(checkbox->flags() | Qt::ItemIsUserCheckable);
+                    checkbox->setToolTip({});
+                    break;
+                }
+            }
             const auto id=action->currentData(Qt::UserRole+1).toString();
+            if(word)
+            {
+                for(int row=0;row<table->rowCount();++row)
+                {
+                    if(table->cellWidget(row,2)!=action || !table->item(row,4))continue;
+                    auto *reason=table->item(row,4);
+                    reason->setFlags(id==WordDeleteAction ? reason->flags() & ~Qt::ItemIsEditable
+                                                         : reason->flags() | Qt::ItemIsEditable);
+                    break;
+                }
+            }
             if(settings->property("moduleAction").toString()!=id)
             {
                 settings->setProperty("moduleAction",id);
@@ -711,18 +778,18 @@ void openAutoModeration(QWidget *parent,
             }
             spin->setEnabled(action->currentIndex()==0 && id.isEmpty());
             const auto profile=bundle.rewardAction(id);
-            settings->setEnabled(profile && !profile->fields.isEmpty());
+            settings->setEnabled(word && id!=WordBanAction && id!=WordDeleteAction && profile && !profile->fields.isEmpty());
         };
         QObject::connect(action,&QComboBox::currentIndexChanged,settings,[sync](int){sync();});
         QObject::connect(settings,&QPushButton::clicked,&dialog,[&bundle,action,settings,&dialog]{
             const auto profile=bundle.rewardAction(action->currentData(Qt::UserRole+1).toString());
-            if(!profile)return;
+            const auto id=action->currentData(Qt::UserRole+1).toString();
+            if(id==WordBanAction || id==WordDeleteAction || !profile)return;
             const auto params=moderatorextension::editParameters(&dialog,*profile,
                 settings->property("moduleParams").value<QJsonObject>());
             if(params)settings->setProperty("moduleParams",*params);
         });
         sync();
-        table->setItem(row,4,new QTableWidgetItem(r.reason));
     };
     auto appendWord = [&](const Rule &r) {
         const int row=words->rowCount();words->insertRow(row);checkCell(words,row,r.enabled);
@@ -756,11 +823,13 @@ void openAutoModeration(QWidget *parent,
         {
             auto *picker = qobject_cast<QComboBox *>(rewards->cellWidget(row,1));
             auto *action = qobject_cast<QComboBox *>(rewards->cellWidget(row,2));
-            config.rules.append(Rule{Kind(action->currentData().toInt()),picker->currentData().toString(),
+            const bool legacy=action->currentIndex()<0;
+            auto *parameters=rewards->cellWidget(row,5);
+            config.rules.append(Rule{legacy?Kind::RewardTimeout:Kind(action->currentData().toInt()),picker->currentData().toString(),
                 picker->currentText(),qobject_cast<QSpinBox *>(rewards->cellWidget(row,3))->value(),
-                rewards->item(row,4)->text().trimmed(),rewards->item(row,0)->checkState()==Qt::Checked,
-                action->currentData(Qt::UserRole+1).toString(),
-                rewards->cellWidget(row,5)->property("moduleParams").value<QJsonObject>()});
+                rewards->item(row,4)->text().trimmed(),!legacy && rewards->item(row,0)->checkState()==Qt::Checked,
+                legacy?parameters->property("moduleAction").toString():QString{},
+                parameters->property("moduleParams").value<QJsonObject>()});
         }
     };
     QList<QStringList> displayedHistory;
@@ -775,7 +844,8 @@ void openAutoModeration(QWidget *parent,
                 result+=QStringLiteral(" · ")+QString::number(seconds)+uiText(" sec");
             if(!it->value("reply").toString().isEmpty())
                 result+=QStringLiteral(" · ")+it->value("reply").toString();
-            rows.append({at, kindText(Kind(it->value("kind").toInt())),
+            rows.append({at, it->value("wordDelete").toBool(false) ? uiText("Word delete") :
+                         it->value("wordBan").toBool(false) ? uiText("Word ban") : kindText(Kind(it->value("kind").toInt())),
                          it->value("target").toString(), result});
         }
         if (rows == displayedHistory) return;
@@ -916,7 +986,7 @@ void openAutoModeration(QWidget *parent,
         if(confirm)
         {
             QMessageBox confirmation(QMessageBox::Question,uiText("Enable real moderation?"),
-                uiText("Rules will execute real timeouts on Twitch. Verify the rules in test mode first."),
+                uiText("Rules will perform real timeouts, permanent bans or message deletions on Twitch. Verify the rules in test mode first."),
                 QMessageBox::Yes|QMessageBox::No,&dialog);
             confirmation.setDefaultButton(QMessageBox::No);
             if(automationdialog::run(confirmation)!=QMessageBox::Yes) return;

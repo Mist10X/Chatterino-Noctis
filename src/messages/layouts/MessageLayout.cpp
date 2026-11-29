@@ -70,6 +70,8 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
             return NoticeIcon::PredictionRefund;
         case ChannelNotice::WatchStreak:
             return NoticeIcon::WatchStreak;
+        case ChannelNotice::ModeratorAnniversary:
+            return NoticeIcon::ModeratorAnniversary;
         case ChannelNotice::AutoModHeld:
             return NoticeIcon::AutoModHeld;
         case ChannelNotice::ModerationBan:
@@ -191,6 +193,8 @@ QColor noticeColor(NoticeIcon kind)
             return {132, 164, 190};
         case NoticeIcon::WatchStreak:
             return {156, 145, 212};
+        case NoticeIcon::ModeratorAnniversary:
+            return {132, 181, 164};
         case NoticeIcon::AutoModHeld:
             return {224, 174, 95};
         case NoticeIcon::Mail:

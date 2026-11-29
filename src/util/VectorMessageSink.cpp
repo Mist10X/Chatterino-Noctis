@@ -40,6 +40,7 @@ void VectorMessageSink::addOrReplaceTimeout(MessagePtr clearchatMessage,
             this->messages_[idx] = replacement;
         },
         [&](auto &&msg) {
+            msg->flags.set(this->additionalFlags);
             this->messages_.emplace_back(msg);
         },
         false);
@@ -55,6 +56,7 @@ void VectorMessageSink::addOrReplaceClearChat(MessagePtr clearchatMessage,
             this->messages_[idx] = replacement;
         },
         [&](auto &&msg) {
+            msg->flags.set(this->additionalFlags);
             this->messages_.emplace_back(msg);
         });
 }

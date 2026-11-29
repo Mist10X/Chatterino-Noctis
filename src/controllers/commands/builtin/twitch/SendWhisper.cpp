@@ -30,64 +30,53 @@ QString formatWhisperError(HelixWhisperError error, const QString &message)
 {
     using Error = HelixWhisperError;
 
-    QString errorMessage = "Failed to send whisper - ";
+    QString detail;
 
     switch (error)
     {
         case Error::NoVerifiedPhone: {
-            errorMessage += "Due to Twitch restrictions, you are now "
-                            "required to have a verified phone number "
-                            "to send whispers. You can add a phone "
-                            "number in Twitch settings. "
-                            "https://www.twitch.tv/settings/security";
+            detail = uiText("Twitch requires a verified phone number to send whispers. Add one in Twitch settings: %1")
+                         .arg(QStringLiteral("https://www.twitch.tv/settings/security"));
         };
         break;
 
         case Error::RecipientBlockedUser: {
-            errorMessage += "The recipient doesn't allow whispers "
-                            "from strangers or you directly.";
+            detail = uiText("The recipient does not accept whispers from you or from strangers.");
         };
         break;
 
         case Error::WhisperSelf: {
-            errorMessage += "You cannot whisper yourself.";
+            detail = uiText("You cannot whisper yourself.");
         };
         break;
 
         case Error::Forwarded: {
-            errorMessage += message;
+            detail = message;
         }
         break;
 
         case Error::Ratelimited: {
-            errorMessage += "You may only whisper a maximum of 40 "
-                            "unique recipients per day. Within the "
-                            "per day limit, you may whisper a "
-                            "maximum of 3 whispers per second and "
-                            "a maximum of 100 whispers per minute.";
+            detail = uiText("Twitch limited the number of whispers you can send. Try again later.");
         }
         break;
 
         case Error::UserMissingScope: {
-            errorMessage += "Missing required scope. "
-                            "Re-login with your "
-                            "account and try again.";
+            detail = uiText("Missing permission to send whispers. Sign in again and retry.");
         }
         break;
 
         case Error::UserNotAuthorized: {
-            errorMessage += "You don't have permission to "
-                            "perform that action.";
+            detail = uiText("You do not have permission to send this whisper.");
         }
         break;
 
         case Error::Unknown: {
-            errorMessage += "An unknown error has occurred.";
+            detail = uiText("Unknown Twitch error.");
         }
         break;
     }
 
-    return errorMessage;
+    return uiText("Failed to send whisper: %1").arg(detail);
 }
 
 /// Your whisper as a card: «Whisper to <Name>» above your global badges,
@@ -130,13 +119,16 @@ bool appendWhisperMessageWordsLocally(const QStringList &words,
         uiText("Whisper to %1").arg(targetName.isEmpty() ? words[1] : targetName),
         {});
 
-    whisperhistory::append(self->getUserId(), *messagexD, true, targetName);
+    const bool stored=whisperhistory::append(self->getUserId(), *messagexD, true, targetName);
     if (app->getAccounts()->twitch.getCurrent()->getUserId() != self->getUserId())
     {
         return true;
     }
     getApp()->getTwitch()->getWhispersChannel()->addMessage(
         messagexD, MessageContext::Original);
+    if (!stored)
+        getApp()->getTwitch()->getWhispersChannel()->addSystemMessage(
+            uiText("Whisper could not be saved locally. Check disk space and folder permissions."));
 
     if (getSettings()->inlineWhispers &&
         !(getSettings()->streamerModeSuppressInlineWhispers &&
@@ -163,7 +155,7 @@ QString sendWhisper(const CommandContext &ctx)
 
     if (ctx.words.size() < 3)
     {
-        ctx.channel->addSystemMessage("Usage: /w <username> <message>");
+        ctx.channel->addSystemMessage(uiText("Usage: /w <username> <message>"));
         return "";
     }
 
@@ -171,7 +163,7 @@ QString sendWhisper(const CommandContext &ctx)
     if (currentUser->isAnon())
     {
         ctx.channel->addSystemMessage(
-            "You must be logged in to send a whisper!");
+            uiText("Sign in to send a whisper."));
         return "";
     }
     auto target = ctx.words.at(1);
@@ -234,13 +226,12 @@ QString sendWhisper(const CommandContext &ctx)
                                 }
                             }, [] {});
                     },
-                    [channel, target, targetUser](auto error, auto message) {
-                        auto errorMessage = formatWhisperError(error, message);
-                        channel->addSystemMessage(errorMessage);
+                    [channel](auto error, auto message) {
+                        channel->addSystemMessage(formatWhisperError(error, message));
                     });
             },
             [channel{ctx.channel}] {
-                channel->addSystemMessage("No user matching that username.");
+                channel->addSystemMessage(uiText("No user matching that username."));
             });
         return "";
     }

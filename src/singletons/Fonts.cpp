@@ -16,6 +16,7 @@
 #include <qfontdatabase.h>
 #include <QFontDatabase>
 #include <QtGlobal>
+#include <algorithm>
 
 namespace {
 
@@ -98,6 +99,8 @@ float fontSize(FontStyle style)
             return 0.6F * chatSize();
         case FontStyle::ChatMediumSmall:
             return 0.8F * chatSize();
+        case FontStyle::ChatReply:
+            return 0.9F * chatSize();
         case FontStyle::ChatMedium:
         case FontStyle::ChatMediumBold:
         case FontStyle::ChatMediumItalic:
@@ -150,6 +153,8 @@ int fontWeight(FontStyle style)
 
         case FontStyle::ChatMediumBold:
             return getUsernameBoldness();
+        case FontStyle::ChatReply:
+            return std::max(int(QFont::Medium), getSettings()->chatFontWeight.getValue());
 
         case FontStyle::Tiny:
         case FontStyle::UiMedium:
@@ -174,6 +179,7 @@ bool isItalic(FontStyle style)
         case FontStyle::Tiny:
         case FontStyle::ChatSmall:
         case FontStyle::ChatMediumSmall:
+        case FontStyle::ChatReply:
         case FontStyle::ChatMedium:
         case FontStyle::ChatMediumMono:
         case FontStyle::ChatMediumStrikethrough:
@@ -204,6 +210,7 @@ QString fontFamily(FontStyle style)
 
         case FontStyle::ChatSmall:
         case FontStyle::ChatMediumSmall:
+        case FontStyle::ChatReply:
         case FontStyle::ChatMedium:
         case FontStyle::ChatMediumStrikethrough:
         case FontStyle::ChatMediumBold:

@@ -110,6 +110,32 @@ TEST(AutoModeration, ProfileRoundTripAndDuplicateRules)
     EXPECT_FALSE(validate(c));
 }
 
+TEST(AutoModeration, PermanentWordBanAndOldRewardPresetsAreSafe)
+{
+    Rule word{Kind::Words,"fixture phrase",{},600,"reason",true,WordBanAction,{}};
+    Rule reward{Kind::RewardTimeout,"313969fe-cc9f-4a0a-83c6-172acbd96957","Old",60,"",true,
+                "adaptive-reward",{{"min-seconds",90}}};
+    Config c{"111",true,true,{}, {word,reward}};
+    ASSERT_TRUE(validate(c));
+    const auto encoded=encode(c);
+    EXPECT_FALSE(encoded["rules"].toArray().first().toObject()["enabled"].toBool(true));
+    const auto decoded=decode(encoded);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(encode(*decoded),encoded);
+    ASSERT_TRUE(match(*decoded,"FIXTURE PHRASE",{}));
+    EXPECT_TRUE(isWordBan(*match(*decoded,"FIXTURE PHRASE",{})));
+    EXPECT_FALSE(match(*decoded,"target",reward.trigger));
+    c.rules[1].moduleAction=WordBanAction;
+    EXPECT_FALSE(validate(c));
+    c.rules[1].moduleAction=WordDeleteAction;
+    EXPECT_FALSE(validate(c));
+    c.rules={Rule{Kind::Words,"delete",{},600,"",true,WordDeleteAction,{}}};
+    const auto deletion=decode(encode(c));
+    ASSERT_TRUE(deletion);
+    ASSERT_TRUE(match(*deletion,"DELETE",{}));
+    EXPECT_TRUE(isWordDelete(*match(*deletion,"DELETE",{})));
+}
+
 TEST(AutoModeration, RoleRosterMustBeCompleteAndAgreeWithCurrentModerator)
 {
     const QJsonArray mods{QJsonObject{{"id","100"},{"login","moderator"}}};

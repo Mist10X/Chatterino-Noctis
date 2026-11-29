@@ -7,11 +7,13 @@
 #include "controllers/commands/Command.hpp"
 #include "controllers/commands/CommandContext.hpp"
 #include "controllers/commands/CommandController.hpp"
+#include "controllers/commands/builtin/twitch/SendWhisper.hpp"
 #include "controllers/commands/common/ChannelAction.hpp"
 #include "controllers/twitch/LiveController.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "mocks/EmoteController.hpp"
 #include "mocks/Helix.hpp"
+#include "mocks/LinkResolver.hpp"
 #include "mocks/Logging.hpp"
 #include "mocks/TwitchIrcServer.hpp"
 #include "messages/Emote.hpp"
@@ -88,6 +90,11 @@ public:
         return &this->chatLogger;
     }
 
+    ILinkResolver *getLinkResolver() override
+    {
+        return &this->linkResolver;
+    }
+
     PubSub *getTwitchPubSub() override
     {
         return &this->pubSub;
@@ -100,6 +107,7 @@ public:
 
     ::testing::NiceMock<MockLiveController> liveController;
     mock::EmptyLogging chatLogger;
+    mock::EmptyLinkResolver linkResolver;
     AccountController accounts;
     WindowManager windowManager;
     CommandController commands;
@@ -111,6 +119,35 @@ public:
 }  // namespace
 
 namespace chatterino {
+
+TEST(Commands, PhoneVerificationWhisperErrorIsLocalizedWithSettingsLink)
+{
+    MockApplication app;
+    testing::NiceMock<mock::Helix> helix;
+    initializeHelix(&helix);
+    const auto language = activeUiLanguage();
+    const auto restore = qScopeGuard([language] { initializeUiLanguage(language); });
+    initializeUiLanguage("ru");
+    auto &accounts = app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("sender","","","731001"));
+    accounts.load();
+    accounts.currentUsername = "sender";
+    auto channel = std::make_shared<TwitchChannel>("example");
+    EXPECT_CALL(helix, getUserByName(QString("target"), _, _))
+        .WillOnce([](auto, auto done, auto) {
+            done(HelixUser(QJsonObject{{"id","731002"},{"login","target"}}));
+        });
+    EXPECT_CALL(helix, sendWhisper(QString("731001"), QString("731002"), QString("hello"), _, _))
+        .WillOnce([](auto, auto, auto, auto, auto fail) {
+            fail(HelixWhisperError::NoVerifiedPhone, QString{});
+        });
+    commands::sendWhisper({{"/w","target","hello"}, "/w target hello", channel, channel.get(), nullptr});
+    const auto lines = channel->getMessageSnapshot();
+    ASSERT_EQ(lines.size(), 1);
+    EXPECT_TRUE(lines[0]->messageText.startsWith(QStringLiteral("Не удалось отправить личное сообщение:")));
+    EXPECT_TRUE(lines[0]->messageText.contains(QStringLiteral("подтверждённый номер телефона")));
+    EXPECT_TRUE(lines[0]->messageText.contains(QStringLiteral("https://www.twitch.tv/settings/security")));
+}
 
 TEST(Commands, parseBanActions)
 {

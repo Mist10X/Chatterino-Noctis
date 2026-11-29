@@ -1840,3 +1840,130 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     }
 }
 
+TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChannel)
+{
+    using namespace automoderation;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts=app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("fixturemoderator","","","730101"));
+    accounts.load();
+    accounts.currentUsername="fixturemoderator";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(),"730101");
+    auto module=std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
+    policy.allowed={"730101"};policy.source="return function(t,r) return nil end";
+    ModeratorAutoRepliesTestAccess::configure(*module,policy,"730101",{"banfixture"},"banfixture");
+    auto ch=std::make_shared<TwitchChannel>("banfixture");
+    TwitchChannelTestAccess::setRoomId(*ch,"730102");
+    TwitchChannelTestAccess::setMod(*ch,true);
+    app.twitch.mockChannels["banfixture"]=ch;
+    ASSERT_TRUE(permittedAutoModeration(*ch));
+    Config config{"730102",true,false,{"excluded"},{
+        {Kind::Words,"fixture phrase",{},600,"fixture ban",true,WordBanAction,{}},
+        {Kind::Words,"delete phrase",{},600,"",true,WordDeleteAction,{}}
+    }};
+    const auto path=QDir(app.getPaths().settingsDirectory).filePath("noctis-auto-moderation-730101.json");
+    {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{"schema",1},{"channels",QJsonObject{{"banfixture",encode(config)}}},{"journal",QJsonArray{}}}).toJson());
+    }
+    int actions=0;
+    EXPECT_CALL(app.helix,banUser(QString("730102"),QString("730101"),QString("730103"),std::optional<int>{},
+                                 QString("fixture ban"),testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto,auto,auto done,auto){++actions;done();});
+    const QString deleteId="534955fe-feea-4a0a-83c6-172acbd96957";
+    int deletions=0;
+    EXPECT_CALL(app.helix,deleteChatMessages(QString("730102"),QString("730101"),deleteId,testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto done,auto){++deletions;done();});
+    auto incoming=[&](QByteArray id,QByteArray name,QByteArray uid,QByteArray badges={},bool live=true,QByteArray text="FIXTURE PHRASE"){
+        const auto raw="@id="+id+";room-id=730102;user-id="+uid+";badges="+badges+
+            ";tmi-sent-ts="+QByteArray::number(QDateTime::currentMSecsSinceEpoch())+
+            " :"+name+"!"+name+"@"+name+".tmi.twitch.tv PRIVMSG #banfixture :"+text;
+        std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(raw,nullptr));
+        auto *priv=dynamic_cast<Communi::IrcPrivateMessage *>(message.get());
+        ASSERT_NE(priv,nullptr);
+        VectorMessageSink sink(ch->sinkTraits());
+        IrcMessageHandler::parsePrivMessageInto(priv,sink,ch.get(),live);
+    };
+    incoming("history","ordinary","730103",{},false);
+    EXPECT_EQ(actions,0);
+    incoming("live-ban","ordinary","730103");
+    EXPECT_EQ(actions,1);
+    QThread::msleep(1050);
+    incoming("live-ban","ordinary","730103");
+    EXPECT_EQ(actions,1);
+    incoming("vip-skip","vipuser","730104","vip/1");
+    QThread::msleep(1050);
+    incoming("excluded-skip","excluded","730105");
+    EXPECT_EQ(actions,1);
+    QThread::msleep(1050);
+    incoming(deleteId.toUtf8(),"ordinary2","730108",{},true,"DELETE PHRASE");
+    EXPECT_EQ(deletions,1);
+    QThread::msleep(1050);
+    incoming("not-a-uuid","ordinary2","730108",{},true,"DELETE PHRASE");
+    EXPECT_EQ(deletions,1);
+    QTimer::singleShot(0,[&]{
+        auto *dialog=automationdialog::current();
+        ASSERT_NE(dialog,nullptr);
+        auto *table=dialog->findChild<QTableWidget *>("AutoModerationWords");
+        auto *dry=dialog->findChild<QCheckBox *>("AutoModerationDryRun");
+        auto *save=dialog->findChild<QPushButton *>("SaveRules");
+        EXPECT_TRUE(table && dry && save);
+        if(table && dry && save)
+        {
+            auto *action=qobject_cast<QComboBox *>(table->cellWidget(0,2));
+            EXPECT_EQ(action->currentData(Qt::UserRole+1).toString(),WordBanAction);
+            EXPECT_FALSE(table->cellWidget(0,3)->isEnabled());
+            action->setCurrentIndex(0);
+            EXPECT_TRUE(table->cellWidget(0,3)->isEnabled());
+            action->setCurrentIndex(action->findData(WordBanAction,Qt::UserRole+1));
+            EXPECT_FALSE(table->cellWidget(0,3)->isEnabled());
+            auto *deleteAction=qobject_cast<QComboBox *>(table->cellWidget(1,2));
+            ASSERT_NE(deleteAction,nullptr);
+            EXPECT_EQ(deleteAction->currentData(Qt::UserRole+1).toString(),WordDeleteAction);
+            EXPECT_FALSE(table->cellWidget(1,3)->isEnabled());
+            EXPECT_FALSE(table->item(1,4)->flags().testFlag(Qt::ItemIsEditable));
+            dry->setChecked(true);
+            save->click();
+        }
+        dialog->reject();
+    });
+    openAutoModeration(nullptr);
+    QThread::msleep(1050);
+    incoming("dry","another","730106");
+    EXPECT_EQ(actions,1);
+    QThread::msleep(1050);
+    incoming("534955fe-feea-4a0a-83c6-172acbd96958","another","730106",{},true,"DELETE PHRASE");
+    EXPECT_EQ(deletions,1);
+    TwitchChannelTestAccess::setMod(*ch,false);
+    QThread::msleep(1050);
+    incoming("no-role","another","730107");
+    EXPECT_EQ(actions,1);
+    QFile journal(path);
+    ASSERT_TRUE(journal.open(QIODevice::ReadOnly));
+    const auto entries=QJsonDocument::fromJson(journal.readAll()).object()["journal"].toArray();
+    QHash<QString,QJsonObject> rows;
+    for(const auto &entry:entries)
+        rows.insert(entry.toObject()["id"].toString().section('/',1),entry.toObject());
+    EXPECT_EQ(rows.value("live-ban")["status"].toString(),"Action confirmed");
+    EXPECT_TRUE(rows.value("live-ban")["wordBan"].toBool());
+    EXPECT_TRUE(rows.value(deleteId)["wordDelete"].toBool());
+    EXPECT_EQ(rows.value(deleteId)["status"].toString(),"Action confirmed");
+    EXPECT_EQ(rows.value("not-a-uuid")["status"].toString(),"Invalid message ID");
+    EXPECT_EQ(rows.value("534955fe-feea-4a0a-83c6-172acbd96958")["status"].toString(),"Test: would perform action");
+    EXPECT_EQ(rows.value("vip-skip")["status"].toString(),"Protected or excluded target");
+    EXPECT_EQ(rows.value("excluded-skip")["status"].toString(),"Protected or excluded target");
+    EXPECT_EQ(rows.value("dry")["status"].toString(),"Test: would perform action");
+    EXPECT_FALSE(rows.contains("no-role"));
+    // Drain deferred dialog and channel work before the mock application dies.
+    journal.close();
+    for (int n = 0; n < 8; ++n)
+    {
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+}
+

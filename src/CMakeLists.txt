@@ -1032,6 +1032,8 @@ set(SOURCE_FILES
         widgets/helper/IconDelegate.hpp
         widgets/helper/InvisibleSizeGrip.cpp
         widgets/helper/InvisibleSizeGrip.hpp
+        widgets/helper/ImageLightbox.cpp
+        widgets/helper/ImageLightbox.hpp
         widgets/helper/KickAccountSwitchWidget.cpp
         widgets/helper/KickAccountSwitchWidget.hpp
         widgets/helper/LiveIndicator.cpp
@@ -1619,7 +1621,7 @@ if (WIN32)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp)
         target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
         set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
-            widgets/settingspages/MoltorinoPage.cpp APPEND PROPERTY
+            widgets/settingspages/MoltorinoPage.cpp widgets/dialogs/WhatsNewDialog.cpp APPEND PROPERTY
             COMPILE_DEFINITIONS NOCTIS_PUBLIC_RELAY=1)
     endif()
 endif ()

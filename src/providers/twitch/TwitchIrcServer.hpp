@@ -20,6 +20,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <queue>
 
@@ -266,8 +267,11 @@ private:
     pajlada::Signals::SignalHolder signalHolder;
 
     std::mutex lastMessageMutex_;
-    std::queue<std::chrono::steady_clock::time_point> lastMessagePleb_;
-    std::queue<std::chrono::steady_clock::time_point> lastMessageMod_;
+    struct SendHistory {
+        std::queue<std::chrono::steady_clock::time_point> normal;
+        std::queue<std::chrono::steady_clock::time_point> privileged;
+    };
+    std::map<QString, SendHistory> lastMessagesByAccount_;
     std::chrono::steady_clock::time_point lastErrorTimeSpeed_;
     std::chrono::steady_clock::time_point lastErrorTimeAmount_;
 

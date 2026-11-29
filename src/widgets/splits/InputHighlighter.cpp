@@ -491,8 +491,10 @@ void InputHighlighter::highlightEmotes(const QString &text)
     // regardless of its transparent character format. With large negative
     // letter spacing, those tall glyphs can overlap and extend outside the
     // emote's reserved width. Compress the glyphs themselves instead and
-    // allocate the remaining width using nonnegative spacing.
+    // allocate the remaining width with only a small residual correction.
     tall.setStretch(1);
+    tall.setHintingPreference(QFont::PreferNoHinting);
+    tall.setLetterSpacing(QFont::AbsoluteSpacing, 0);
     const QFontMetricsF tallMetrics(tall);
 
     auto it = this->tokenRegex.globalMatch(text);
@@ -543,9 +545,7 @@ void InputHighlighter::highlightEmotes(const QString &text)
         format.setFont(tall);
         format.setFontLetterSpacingType(QFont::AbsoluteSpacing);
         format.setFontLetterSpacing(
-            std::max<qreal>(0, width - tallMetrics.horizontalAdvance(
-                                           match.captured())) /
-            length);
+            (width - tallMetrics.horizontalAdvance(match.captured())) / length);
         this->setFormat(int(match.capturedStart()), length, format);
         data->emotes.push_back({int(match.capturedStart()), emote,
                                 QSizeF(width, height), int(length)});
