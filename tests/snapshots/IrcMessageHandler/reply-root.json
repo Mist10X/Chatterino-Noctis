@@ -38,7 +38,7 @@
                         "type": "ViewThread",
                         "value": "72d76cb2-f34d-4a93-8005-61bf244456ee"
                     },
-                    "style": "ChatMediumSmall",
+                    "style": "ChatReply",
                     "tooltip": "",
                     "trailingSpace": true,
                     "type": "TextElement",
@@ -54,7 +54,7 @@
                         "type": "UserInfo",
                         "value": "nerixyz"
                     },
-                    "style": "ChatMediumSmall",
+                    "style": "ChatReply",
                     "tooltip": "",
                     "trailingSpace": true,
                     "type": "TextElement",
@@ -69,7 +69,7 @@
                         "type": "ViewThread",
                         "value": "72d76cb2-f34d-4a93-8005-61bf244456ee"
                     },
-                    "style": "ChatMediumSmall",
+                    "style": "ChatReply",
                     "tooltip": "",
                     "trailingSpace": true,
                     "type": "SingleLineTextElement",

@@ -38,7 +38,7 @@
                         "type": "None",
                         "value": ""
                     },
-                    "style": "ChatMediumSmall",
+                    "style": "ChatReply",
                     "tooltip": "",
                     "trailingSpace": true,
                     "type": "TextElement",
@@ -54,7 +54,7 @@
                         "type": "None",
                         "value": ""
                     },
-                    "style": "ChatMediumSmall",
+                    "style": "ChatReply",
                     "tooltip": "",
                     "trailingSpace": true,
                     "type": "SingleLineTextElement",

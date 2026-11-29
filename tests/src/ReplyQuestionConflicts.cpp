@@ -123,7 +123,7 @@ TEST(RepeatCommand, BatchIsBoundedAndStopsOnRejectedDispatch)
     QElapsedTimer spacing;
     spacing.start();
     ASSERT_TRUE(batch.start(10, [&] {
-        EXPECT_GE(spacing.restart(), 100);
+        EXPECT_GE(spacing.restart(), IntervalMs - 1);
         if (++sent == 10) loop.quit();
         return true;
     }));

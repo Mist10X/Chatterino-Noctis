@@ -888,7 +888,7 @@ TEST(IrcMessageHandler, NoctisModifierGeometryAndEveryPairRenders)
     EXPECT_GT(qAlpha(canvas.pixel(canvas.width()/2, canvas.height()/2)), 0);
 }
 
-TEST(IrcMessageHandler, RaidBadgeRequiresExplicitMarkerAndWhisperCardsHaveNoModerationActions)
+TEST(IrcMessageHandler, RaidBadgesAreDisabledAndWhisperCardsHaveNoModerationActions)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
     initializeHelix(&app.helix);
@@ -912,10 +912,7 @@ TEST(IrcMessageHandler, RaidBadgeRequiresExplicitMarkerAndWhisperCardsHaveNoMode
     EXPECT_EQ(raidCount(*parse(";is_raider=0")), 0);
     EXPECT_EQ(raidCount(*parse({})), 0);
     const auto marked = parse(";is_raider=1");
-    EXPECT_EQ(raidCount(*marked), 1);
-    for (const auto &el : marked->elements)
-        if (dynamic_cast<const RaidOriginElement *>(el.get()))
-            EXPECT_EQ(el->getTooltip(), uiText("Arrived with a raid from %1").arg("FixtureChannel"));
+    EXPECT_EQ(raidCount(*marked), 0);
 
     Message whisper;
     whisper.elements.push_back(std::make_unique<TwitchModerationElement>(true, false, false));
@@ -926,7 +923,7 @@ TEST(IrcMessageHandler, RaidBadgeRequiresExplicitMarkerAndWhisperCardsHaveNoMode
     }));
 }
 
-TEST(IrcMessageHandler, RaidNoticeFromHistoryIdentifiesInitiatorOnly)
+TEST(IrcMessageHandler, RaidNoticeFromHistoryDoesNotGiveAnyoneABadge)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
     initializeHelix(&app.helix);
@@ -939,6 +936,7 @@ TEST(IrcMessageHandler, RaidNoticeFromHistoryIdentifiesInitiatorOnly)
     std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(notice, nullptr));
     VectorMessageSink history({}, MessageFlag::RecentMessage);
     IrcMessageHandler::parseMessageInto(irc.get(), history, channel.get());
+    ASSERT_FALSE(history.messages().empty());
     auto parse = [&](QByteArray id, QByteArray flag) {
         const QByteArray data = "@tmi-sent-ts=1790452460376;id=raid-message;"
             "room-id=11148817;user-id=" + id + ";display-name=FixtureUser;"
@@ -950,9 +948,9 @@ TEST(IrcMessageHandler, RaidNoticeFromHistoryIdentifiesInitiatorOnly)
             return dynamic_cast<const RaidOriginElement *>(el.get()) != nullptr;
         });
     };
-    EXPECT_EQ(parse("730001", {}), 1);
+    EXPECT_EQ(parse("730001", {}), 0);
     EXPECT_EQ(parse("730002", {}), 0);
-    EXPECT_EQ(parse("730002", ";is-raider=1"), 1);
+    EXPECT_EQ(parse("730002", ";is-raider=1"), 0);
     EXPECT_EQ(parse("730001", ";is-raider=0"), 0);
 }
 
@@ -1654,28 +1652,21 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
                 if(action)
                 {
                     const int index=action->findData("random-timeout-1-3-min",Qt::UserRole+1);
-                    EXPECT_GE(index,2);
-                    if(index>=2){action->setCurrentIndex(index);save->click();}
+                    EXPECT_EQ(index,-1);
+                    EXPECT_EQ(action->count(),2);
                 }
             }
             dialog->reject();
         });
         openAutoModeration(nullptr);
-        QThread::msleep(1050);
-        incoming("module-random","buyer","730005","Bob",mute.toUtf8());
-        EXPECT_EQ(actions,3);
         QFile updated(fileName);
         ASSERT_TRUE(updated.open(QIODevice::ReadOnly));
         const auto doc=QJsonDocument::fromJson(updated.readAll()).object();
         const auto entries=doc["journal"].toArray();
-        ASSERT_EQ(entries.size(),11);
-        const auto entry=entries.last().toObject();
-        EXPECT_EQ(entry["status"].toString(),"Test: would perform action");
-        EXPECT_GE(entry["duration"].toInt(),60);
-        EXPECT_LE(entry["duration"].toInt(),180);
+        ASSERT_EQ(entries.size(),10);
         const auto stored=decode(doc["channels"].toObject()["automodtest"].toObject());
         ASSERT_TRUE(stored);
-        EXPECT_EQ(stored->rules[1].moduleAction,"random-timeout-1-3-min");
+        EXPECT_TRUE(stored->rules[1].moduleAction.isEmpty());
     }
     if(hasV2)
     {
@@ -1695,23 +1686,9 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
                 if(action && configure)
                 {
                     const int index=action->findData("adaptive-reward",Qt::UserRole+1);
-                    EXPECT_GE(index,2);
-                    if(index>=2)
-                    {
-                        action->setCurrentIndex(index);
-                        EXPECT_TRUE(configure->isEnabled());
-                        QTimer::singleShot(0,[&]{
-                            auto *form=automationdialog::current();
-                            ASSERT_NE(form,nullptr);
-                            EXPECT_EQ(form->objectName(),"NoctisModuleActionParameters");
-                            auto *min=form->findChild<QSpinBox *>("ModuleParameter_min-seconds");
-                            auto *max=form->findChild<QSpinBox *>("ModuleParameter_max-seconds");
-                            EXPECT_TRUE(min && max);
-                            if(min && max){min->setValue(90);max->setValue(90);}
-                            form->accept();
-                        });
-                        configure->click();save->click();
-                    }
+                    EXPECT_EQ(index,-1);
+                    EXPECT_EQ(action->count(),2);
+                    EXPECT_FALSE(configure->isEnabled());
                 }
             }
             EXPECT_EQ(moderatorextension::store().offer(readPackage("NoctisModerator-2.1.0.json")),
@@ -1721,9 +1698,6 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         });
         openAutoModeration(nullptr);
         ASSERT_EQ(moderatorextension::active().revision,4);
-        QThread::msleep(1050);
-        incoming("module-configurable","buyer","730005","Bob",mute.toUtf8());
-        EXPECT_EQ(actions,3);
         QTimer::singleShot(0,[&]{
             auto *dialog=automationdialog::current();
             ASSERT_NE(dialog,nullptr);
@@ -1753,14 +1727,13 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         ASSERT_TRUE(updated.open(QIODevice::ReadOnly));
         const auto doc=QJsonDocument::fromJson(updated.readAll()).object();
         const auto entries=doc["journal"].toArray();
-        ASSERT_EQ(entries.size(),13);
-        EXPECT_EQ(entries[11].toObject()["duration"].toInt(),90);
-        EXPECT_EQ(entries[12].toObject()["status"].toString(),"Test: would perform action");
-        EXPECT_FALSE(entries[12].toObject()["reply"].toString().isEmpty());
+        ASSERT_EQ(entries.size(),11);
+        EXPECT_EQ(entries[10].toObject()["status"].toString(),"Test: would perform action");
+        EXPECT_FALSE(entries[10].toObject()["reply"].toString().isEmpty());
         const auto saved=decode(doc["channels"].toObject()["automodtest"].toObject());
         ASSERT_TRUE(saved);
         EXPECT_EQ(saved->rules[0].moduleAction,"word-warning");
-        EXPECT_EQ(saved->rules[1].moduleParameters.value("min-seconds").toInt(),90);
+        EXPECT_TRUE(saved->rules[1].moduleAction.isEmpty());
     }
     // A purchased reward can target someone who has not chatted this session.
     // The mocked public role roster replaces missing recent badge evidence,
