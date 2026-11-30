@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 #include "common/network/NetworkTask.hpp"
+#include "common/network/PublicContentPath.hpp"
 
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "common/Mist1XVersion.hpp"
 #    include "common/network/ProviderRelayPath.hpp"
-#    include "common/network/PublicContentPath.hpp"
 #    include "common/network/PublicServerAccess.hpp"
 #    include "common/network/PublicServerAccessPolicy.hpp"
 #    include "common/network/SeventvRelayMedia.hpp"
@@ -89,17 +89,17 @@ void forceCustomOperation(QNetworkReply *reply)
     d->operation = QNetworkAccessManager::CustomOperation;
 }
 
-#ifdef NOCTIS_PUBLIC_RELAY
-struct RelayPath {
-    QString path;
-    bool isContent = false;
-};
-
 bool publicOriginalOnly(const QNetworkRequest &request)
 {
     return request.attribute(chatterino::noctis::PublicContentAttribute).toInt() ==
            int(chatterino::noctis::PublicContentKind::Original);
 }
+
+#ifdef NOCTIS_PUBLIC_RELAY
+struct RelayPath {
+    QString path;
+    bool isContent = false;
+};
 
 RelayPath publicRelayPath(const chatterino::NetworkData &data)
 {
@@ -211,11 +211,7 @@ void NetworkTask::run()
     }
     // The deadline is already running before the first proxy/TCP/TLS attempt.
     this->reply_ = this->createPublicRelayReply();
-#ifdef NOCTIS_PUBLIC_RELAY
     if (!this->reply_ && !publicOriginalOnly(this->data_->request))
-#else
-    if (!this->reply_)
-#endif
         this->reply_ = this->createReply();
     if (!this->reply_)
     {

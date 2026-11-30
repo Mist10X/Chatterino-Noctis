@@ -6,6 +6,7 @@
 
 #include "common/network/NetworkManager.hpp"
 #include "common/network/NetworkResult.hpp"
+#include "common/network/PublicContentPath.hpp"
 #include "NetworkHelpers.hpp"
 #include "Test.hpp"
 #include "util/QMagicEnum.hpp"
@@ -79,6 +80,23 @@ TEST(NetworkRequest, Success)
     }
 
     EXPECT_TRUE(NetworkManager::workerThread->isRunning());
+}
+
+TEST(NetworkRequest, PublicOriginalCannotFallBackToDirect)
+{
+    RequestWaiter waiter;
+    NetworkRequest(QUrl("data:text/plain,unexpected-direct-response"))
+        .attribute(noctis::PublicContentAttribute, int(noctis::PublicContentKind::Original))
+        .onSuccess([&waiter](const NetworkResult &) {
+            ADD_FAILURE() << "A relay-only request reached the direct transport";
+            waiter.requestDone();
+        })
+        .onError([&waiter](const NetworkResult &result) {
+            EXPECT_EQ(result.error(), QNetworkReply::UnknownNetworkError);
+            waiter.requestDone();
+        })
+        .execute();
+    waiter.waitForRequest();
 }
 
 TEST(NetworkRequest, FinallyCallbackOnSuccess)

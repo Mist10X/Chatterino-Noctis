@@ -2,6 +2,7 @@
 #include "common/network/PublicServerAccessPolicy.hpp"
 #include "common/network/SeventvRelayMedia.hpp"
 #include "providers/recentmessages/RetryPolicy.hpp"
+#include "providers/links/ImagePreview.hpp"
 #include "Test.hpp"
 
 using namespace chatterino::noctis;
@@ -15,6 +16,17 @@ TEST(PublicContentPath, OriginalOnlyAllowsExactOlriteRead)
                            "https://olrite.lol/api/files/abcdef012345/extra",
                            "https://example.com/api/files/abcdef012345"})
         EXPECT_TRUE(publicContentPath(QUrl(QString::fromLatin1(url)), PublicContentKind::Original).isEmpty());
+}
+
+TEST(PublicContentPath, OriginalImageUsesOlriteFileInsteadOfThumbnail)
+{
+    using chatterino::imagepreview::originalImageUrl;
+    EXPECT_EQ(originalImageUrl("https://olrite.lol/abcdef012345",
+                               "https://olrite.lol/thumb/abcdef012345/400.webp"),
+              "https://olrite.lol/api/files/abcdef012345");
+    EXPECT_TRUE(originalImageUrl("https://olrite.lol/api/delete/abcdef012345", "").isEmpty());
+    EXPECT_TRUE(originalImageUrl("https://olrite.lol/abcdef012345?token=x", "").isEmpty());
+    EXPECT_TRUE(originalImageUrl("https://example.com/abcdef012345", "").isEmpty());
 }
 
 TEST(PublicContentPath, SevenTVRelayMediaSupportsProfilePictures)
