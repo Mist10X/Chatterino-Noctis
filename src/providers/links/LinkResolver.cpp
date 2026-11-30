@@ -7,6 +7,7 @@
 
 #include "common/Env.hpp"
 #include "common/network/NetworkRequest.hpp"
+#include "common/network/PublicContentPath.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "providers/links/LinkInfo.hpp"
 #include "singletons/Settings.hpp"
@@ -231,6 +232,7 @@ void resolveInfo(LinkInfo *info)
     // Only the public link is sent to the resolver, never an account token.
     NetworkRequest(Env::get().linkResolverUrl.arg(
                        QString::fromUtf8(QUrl::toPercentEncoding(url, {}, "/:"))))
+        .attribute(noctis::PublicContentAttribute,int(noctis::PublicContentKind::Resolve))
         .timeout(REQUEST_TIMEOUT_MS)
         .onSuccess([url](const NetworkResult &result) {
             const auto root = result.parseJson();

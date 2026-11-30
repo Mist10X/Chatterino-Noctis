@@ -12,6 +12,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QEvent>
+#include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -32,10 +33,11 @@ namespace {
 class ImageLightbox final : public QWidget
 {
 public:
-    ImageLightbox(QWidget *parent, ImagePtr image, QPixmap picture)
+    ImageLightbox(QWidget *parent, ImagePtr image, QPixmap picture, ImagePtr original)
         : QWidget(parent)
         , image_(std::move(image))
         , picture_(std::move(picture))
+        , original_(std::move(original))
         , previousFocus_(QApplication::focusWidget())
         , closeButton_(new QToolButton(this))
     {
@@ -72,11 +74,37 @@ public:
                     this->update();
                 });
 
-        if (this->image_->animated())
+        if (this->image_->animated() || this->original_)
         {
             // Static screenshots need no polling or extra decoding.
             this->frames_.setInterval(33);
+            this->originalDeadline_.start();
             connect(&this->frames_, &QTimer::timeout, this, [this] {
+                if (this->original_)
+                {
+                    if (auto frame = this->original_->pixmapOrLoad(); frame && !frame->isNull())
+                    {
+                        // Never swap in a lower-resolution or unrelated-aspect preview.
+                        const auto old = this->picture_.size();
+                        const auto next = frame->size();
+                        if (next.width() >= old.width() && next.height() >= old.height() &&
+                            qAbs(qreal(next.width()) / next.height() - qreal(old.width()) / old.height()) <= .05 * qreal(old.width()) / old.height())
+                        {
+                            this->image_ = this->original_;
+                            this->picture_ = *frame;
+                            this->positionCloseButton();
+                            this->update();
+                        }
+                        this->original_.reset();
+                    }
+                    else if (this->original_->isEmpty() || this->originalDeadline_.elapsed() >= 20000)
+                        this->original_.reset();
+                }
+                if (!this->original_ && !this->image_->animated())
+                {
+                    this->frames_.stop();
+                    return;
+                }
                 if (auto frame = this->image_->pixmapOrLoad(); frame && !frame->isNull())
                 {
                     const bool resized = this->picture_.size() != frame->size();
@@ -230,13 +258,17 @@ private:
         const QRectF area = QRectF(this->rect()).adjusted(margin, 50, -margin, -margin);
         if (area.isEmpty())
             return {};
-        auto size = this->picture_.deviceIndependentSize();
+        // Fill the useful viewing area even while the sharper original is
+        // loading, or if the source has only supplied a small thumbnail.
+        auto size = QSizeF(this->picture_.size()) / this->devicePixelRatioF();
         size.scale(area.size(), Qt::KeepAspectRatio);
         return QRectF(area.center() - QPointF(size.width() / 2, size.height() / 2), size);
     }
 
     ImagePtr image_;
     QPixmap picture_;
+    ImagePtr original_;
+    QElapsedTimer originalDeadline_;
     QPointer<QWidget> previousFocus_;
     QToolButton *closeButton_;
     QVariantAnimation fade_;
@@ -253,8 +285,7 @@ bool handleImageLightboxClick(QWidget *source,
     const auto *preview = dynamic_cast<const ImagePreviewLayoutElement *>(element);
     if (!preview || button != Qt::LeftButton)
         return false;
-    // The image is already resolved by the existing thumbnail proxy. Do not
-    // visit arbitrary URLs or disclose the viewer's address to an image host.
+    // Keep the preview available and reuse the locally cached upload original.
     const auto *mode = getApp()->getStreamerMode();
     if (!source || !getSettings()->showImagePreviews ||
         (mode && mode->isEnabled() && getSettings()->streamerModeHideLinkThumbnails) ||
@@ -268,7 +299,14 @@ bool handleImageLightboxClick(QWidget *source,
     if (auto *old = parent->findChild<QWidget *>(QStringLiteral("NoctisImageLightbox"),
                                                Qt::FindDirectChildrenOnly))
         old->close();
-    new ImageLightbox(parent, image, *pixmap);
+    auto original = imagepreview::cachedOriginal(preview->getLink().value);
+    if (!original)
+    {
+        const auto url = imagepreview::originalImageUrl(preview->getLink().value, image->url().string);
+        if (!url.isEmpty())
+            original = Image::fromLinkOriginal({url});
+    }
+    new ImageLightbox(parent, image, *pixmap, std::move(original));
     return true;
 }
 

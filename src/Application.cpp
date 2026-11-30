@@ -294,6 +294,12 @@ void Application::initialize(Settings &settings, const Paths &paths)
 
     this->accounts->load();
 
+#ifdef NOCTIS_PUBLIC_RELAY
+    // Accounts must be loaded first so an existing installation can begin
+    // checking access before tabs, emotes and global badges issue requests.
+    noctis::startPublicServerAccess();
+#endif
+
     this->windows->initialize();
     this->updates.startPeriodicChecks();
     countInstallOnce();
@@ -322,9 +328,6 @@ void Application::initialize(Settings &settings, const Paths &paths)
     this->folhinhaBadges->loadFolhinhaBadges();
     this->twitchBadges->loadTwitchBadges();
     mist1xmark::startOnline();
-#ifdef NOCTIS_PUBLIC_RELAY
-    noctis::startPublicServerAccess();
-#endif
 
 #ifdef CHATTERINO_HAVE_PLUGINS
     this->plugins->initialize(settings);
@@ -461,6 +464,23 @@ int Application::run()
                 QApplication::exit(0);
                 return;
             }
+#ifdef NOCTIS_PUBLIC_RELAY
+            if (this->args_.uiSnapshotSettings == QStringLiteral("noctis-server"))
+            {
+                showNoctisServerAccess(&this->windows->getMainWindow());
+                QCoreApplication::processEvents();
+                for (auto *widget : QApplication::topLevelWidgets())
+                {
+                    if (widget->objectName() == QStringLiteral("NoctisServerIntro") &&
+                        widget->isVisible())
+                    {
+                        widget->grab().save(*this->args_.uiSnapshot, "PNG");
+                    }
+                }
+                QApplication::exit(0);
+                return;
+            }
+#endif
             if (this->args_.uiSnapshotSettings)
             {
                 SettingsDialog::saveSnapshot(&this->windows->getMainWindow(),

@@ -8,6 +8,7 @@
 #include "common/websockets/WebSocketPool.hpp"
 #include "providers/liveupdates/BasicPubSubListener.hpp"
 #include "providers/liveupdates/Diag.hpp"
+#include "providers/liveupdates/RelayRouting.hpp"
 #include "util/DebugCount.hpp"
 #include "util/ExponentialBackoff.hpp"
 
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,12 +48,20 @@ public:
     using Subscription = ClientT::Subscription;
     using Client = ClientT;
 
-    BasicPubSubManager(QString host, QString shortName)
+    BasicPubSubManager(QString host, QString shortName,
+                       LiveUpdateRelayFactory relayFactory = {})
         : pool_(std::make_optional<WebSocketPool>(shortName))
         , host_(std::move(host))
+        , relayRouting_(std::move(relayFactory))
     {
         static_assert(liveupdates::IsManager<Derived, Client>);
         static_assert(liveupdates::IsClient<Client>);
+        if (this->relayRouting_.enabled())
+        {
+            QObject::connect(&this->routeTimer_, &QTimer::timeout, this,
+                             [this] { this->checkRelayRoutes(); });
+            this->routeTimer_.start(2000);
+        }
     }
 
     ~BasicPubSubManager() override
@@ -74,6 +84,7 @@ public:
         }
 
         this->stopping_ = true;
+        this->routeTimer_.stop();
         this->pool_.reset();
     }
 
@@ -82,6 +93,12 @@ protected:
     {
         assertInGuiThread();
 
+        const auto removed = std::erase(this->pendingSubscriptions_, subscription);
+        if (removed)
+        {
+            DebugCount::decrease(DebugObject::LiveUpdatesSubscriptionBacklog,
+                                 static_cast<int64_t>(removed));
+        }
         for (auto &client : this->clients_)
         {
             if (client.second->unsubscribe(subscription))
@@ -95,14 +112,19 @@ protected:
     {
         assertInGuiThread();
 
-        if (this->trySubscribe(subscription))
+        if (this->isSubscribed(subscription) || this->trySubscribe(subscription))
         {
             return;
         }
 
-        this->addClient();
+        if (std::ranges::find(this->pendingSubscriptions_, subscription) !=
+            this->pendingSubscriptions_.end())
+        {
+            return;
+        }
         this->pendingSubscriptions_.emplace_back(subscription);
         DebugCount::increase(DebugObject::LiveUpdatesSubscriptionBacklog);
+        this->addClient();
     }
 
     const std::unordered_map<size_t, std::shared_ptr<Client>> &clients() const
@@ -129,12 +151,19 @@ private:
         }
 
         DebugCount::increase(DebugObject::LiveUpdatesConnection);
-        this->addingClient_ = false;
+        if (this->addingClient_ == id)
+        {
+            this->addingClient_.reset();
+        }
         this->diag.connectionsOpened.fetch_add(1, std::memory_order_acq_rel);
 
         this->connectBackoff_.reset();
 
         client->onOpen();
+        if (this->isClosing(id))
+        {
+            return;
+        }
         auto pendingSubsToTake = std::min(this->pendingSubscriptions_.size(),
                                           client->maxSubscriptions);
 
@@ -148,6 +177,7 @@ private:
             this->pendingSubscriptions_.pop_back();
             if (this->isSubscribed(last))
             {
+                DebugCount::decrease(DebugObject::LiveUpdatesSubscriptionBacklog);
                 continue;
             }
 
@@ -182,13 +212,25 @@ private:
             return;
         }
 
-        this->addingClient_ = false;
+        if (this->addingClient_ == id)
+        {
+            this->addingClient_.reset();
+        }
 
         DebugCount::decrease(DebugObject::LiveUpdatesConnection);
         qCDebug(chatterinoLiveupdates) << "Connection" << id << "closed";
 
         auto subs = std::exchange(it->second->subscriptions_, {});
         bool wasOpen = it->second->isOpen();
+        if (auto state = this->socketRoutes_.find(id); state != this->socketRoutes_.end())
+        {
+            if (!state->second.intentional)
+            {
+                this->relayRouting_.failed(state->second.route,
+                                           state->second.generation);
+            }
+            this->socketRoutes_.erase(state);
+        }
 
         if (wasOpen)
         {
@@ -229,44 +271,91 @@ private:
         {
             this->subscribe(sub);
         }
+        this->addClient();
     }
 
     void addClient()
     {
         assertInGuiThread();
 
-        if (this->addingClient_ || !this->pool_)
+        if (this->addingClient_ || !this->pool_ || this->pendingSubscriptions_.empty())
         {
             return;
         }
 
         qCDebug(chatterinoLiveupdates) << "Adding an additional client";
 
-        this->addingClient_ = true;
-
         auto id = this->nextId_++;
+        this->addingClient_ = id;
         auto client = this->derived()->makeClient();
+        auto choice = this->relayRouting_.choose(this->host_);
+        if (this->relayRouting_.enabled())
+        {
+            this->socketRoutes_.emplace(id, SocketRoute{
+                choice.route, choice.generation,
+                LiveUpdateRelayRouting::Clock::now()});
+        }
         auto hdl = this->pool_->createSocket(
-            WebSocketOptions{
-                .url = this->host_,
-                .headers = {},
-            },
+            std::move(choice.options),
             std::make_unique<BasicPubSubListener<Derived>>(
                 std::weak_ptr{client}, this->derived(), id));
         client->ws_ = std::move(hdl);
         this->clients_.emplace(id, std::move(client));
     }
 
+    void checkRelayRoutes()
+    {
+        if (this->stopping_)
+        {
+            return;
+        }
+        auto desired = this->relayRouting_.choose(this->host_);
+        for (auto &[id, state] : this->socketRoutes_)
+        {
+            auto *client = this->resolve(id);
+            if (!client || state.closing)
+            {
+                continue;
+            }
+            const bool generationChanged = state.route >= 0 &&
+                                           state.generation != desired.generation;
+            const bool preferRelay = state.route < 0 && desired.route >= 0;
+            if (generationChanged || preferRelay)
+            {
+                state.intentional = true;
+                state.closing = true;
+                client->close();
+                continue;
+            }
+            // The ordinary WebSocket handshake has a much longer timeout.
+            // A slow relay must not hold the next transport attempt.
+            if (state.route >= 0 && !client->isOpen() &&
+                LiveUpdateRelayRouting::Clock::now() - state.startedAt >
+                    std::chrono::seconds(12))
+            {
+                state.closing = true;
+                client->close();
+            }
+        }
+    }
+
     bool trySubscribe(const Subscription &subscription)
     {
         for (auto &client : this->clients_)
         {
-            if (client.second->subscribe(subscription))
+            if (!this->isClosing(client.first) &&
+                client.second->subscribe(subscription))
             {
                 return true;
             }
         }
         return false;
+    }
+
+    bool isClosing(size_t id) const
+    {
+        const auto it = this->socketRoutes_.find(id);
+        return it != this->socketRoutes_.end() && it->second.closing;
     }
 
     bool isSubscribed(const Subscription &subscription) const
@@ -293,11 +382,21 @@ private:
     std::unordered_map<size_t, std::shared_ptr<Client>> clients_;
 
     const QString host_;
+    struct SocketRoute {
+        int route;
+        std::optional<quint64> generation;
+        LiveUpdateRelayRouting::Clock::time_point startedAt;
+        bool intentional = false;
+        bool closing = false;
+    };
+    LiveUpdateRelayRouting relayRouting_;
+    std::unordered_map<size_t, SocketRoute> socketRoutes_;
+    QTimer routeTimer_;
 
     size_t nextId_ = 0;
 
     bool stopping_ = false;
-    bool addingClient_ = false;
+    std::optional<size_t> addingClient_;
 
     friend BasicPubSubListener<Derived>;
 };

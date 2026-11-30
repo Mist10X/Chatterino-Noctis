@@ -60,6 +60,7 @@ private:
 
     QLabel *thumbnail_;
     QPixmap pendingThumbnail_;
+    QPixmap pendingOriginal_;
     QLabel *title_;
     QLabel *detail_;
     QPushButton *delete_;

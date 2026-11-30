@@ -8,6 +8,7 @@
 #include "providers/moltorino/MoltorinoAuth.hpp"
 #include "providers/translation/Translator.hpp"
 #include "providers/twitch/ChannelManagement.hpp"
+#include "providers/twitch/Mist1XMark.hpp"
 #include "singletons/Settings.hpp"
 #include "util/Clipboard.hpp"
 #include "util/FuzzyConvert.hpp"
@@ -685,6 +686,16 @@ MoltorinoPage::MoltorinoPage()
             "only to the Owner. Disabling this also disables the Noctis IRC "
             "marker. No token or messages are sent."))
         ->addTo(*view);
+    auto *directoryStatus = new QLabel(mist1xmark::registrationStatus(), this);
+    directoryStatus->setWordWrap(true);
+    directoryStatus->setObjectName("description");
+    view->addWidget(directoryStatus);
+    auto *directoryStatusTimer = new QTimer(directoryStatus);
+    QObject::connect(directoryStatusTimer, &QTimer::timeout, directoryStatus, [directoryStatus] {
+        if (directoryStatus->isVisible())
+            directoryStatus->setText(mist1xmark::registrationStatus());
+    });
+    directoryStatusTimer->start(1000);
 #ifdef NOCTIS_PUBLIC_RELAY
     routeSetting(*view, QStringLiteral("Emotes and badges"), QStringLiteral("Noctis Server"));
     auto *relayIntro = new QLabel(uiText("Use 7TV without a VPN after your Noctis Server access request is approved."), this);
@@ -695,6 +706,10 @@ MoltorinoPage::MoltorinoPage()
     relayStatus->setWordWrap(true);
     relayStatus->setObjectName("description");
     view->addWidget(relayStatus);
+    SettingWidget::checkbox(uiText("Automatically request Noctis Server access"),
+                            s.noctisAutoServerApplication)
+        ->setTooltip(uiText("Submit an application for the signed-in Twitch account when participation in the Noctis users list is enabled. Access still needs manual approval."))
+        ->addTo(*view);
     view->addButton(uiText("Request access to Noctis Server"), [] {
         noctis::requestPublicServerAccess();
     });

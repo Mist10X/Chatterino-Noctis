@@ -5,6 +5,7 @@
 #pragma once
 
 #include <QObject>
+#include <QElapsedTimer>
 #include <QTimer>
 
 #include <memory>
@@ -50,6 +51,9 @@ private:
     int publicRelayRoute_ = 0;
     quint64 publicRelayGeneration_ = 0;
     bool publicRelayActive_ = false;
+    bool publicContentActive_ = false;
+    QElapsedTimer publicRelayWait_;
+    qint64 publicRelayWaitRemaining_ = 0;
 
 private Q_SLOTS:
     void timeout();

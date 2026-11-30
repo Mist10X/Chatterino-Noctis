@@ -6,6 +6,7 @@
 
 #include "liveupdates/BttvLiveUpdateClient.hpp"
 #include "providers/liveupdates/BasicPubSubManager.hpp"
+#include "providers/liveupdates/PublicEventRouting.hpp"
 
 #include <QJsonDocument>
 
@@ -39,7 +40,8 @@ public:
 
 BttvLiveUpdatesPrivate::BttvLiveUpdatesPrivate(BttvLiveUpdates &parent,
                                                QString host)
-    : BasicPubSubManager(std::move(host), u"BTTV"_s)
+    : BasicPubSubManager(std::move(host), u"BTTV"_s,
+                         noctis::eventRelayFactory(noctis::EventProvider::BetterTTV))
     , parent(parent)
 {
 }

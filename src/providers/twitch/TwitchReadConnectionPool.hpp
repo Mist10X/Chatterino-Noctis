@@ -6,6 +6,7 @@
 
 namespace chatterino {
 
+class Channel;
 class TwitchChannel;
 class TwitchIrcServer;
 
@@ -25,9 +26,14 @@ public:
         privateMessageReceived;
 };
 
-/// True while this channel's connection trouble is recent (the status line
-/// is being updated in place); the "joined channel" line is skipped then.
-bool connectionTroubleRecent(const QString &channelName);
+/// Start or update the current read outage. A new outage must appear at the
+/// end of chat, even if an earlier outage notice is still in the scrollback.
+void noteTwitchReadDisconnected(Channel &channel, const QString &reason = {});
+/// Complete the current outage in-place. False if this is an initial JOIN.
+bool noteTwitchReadConnected(Channel &channel);
+/// True while this particular channel instance's connection trouble is recent;
+/// the "joined channel" line is skipped then.
+bool connectionTroubleRecent(const Channel &channel);
 
 class TwitchReadConnectionPoolSingle;
 class TwitchReadConnectionPoolMulti;

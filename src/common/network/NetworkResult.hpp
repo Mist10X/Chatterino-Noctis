@@ -20,7 +20,8 @@ public:
     using NetworkError = QNetworkReply::NetworkError;
 
     NetworkResult(NetworkError error, const QVariant &httpStatusCode,
-                  QByteArray data, QByteArray etag = {}, QString cachedFile = {});
+                  QByteArray data, QByteArray etag = {}, QString cachedFile = {},
+                  QByteArray retryAfter = {});
 
     QJsonObject parseJson() const;
 
@@ -31,6 +32,7 @@ public:
     rapidjson::Document parseRapidJson() const;
     const QByteArray &getData() const;
     const QByteArray &etag() const;
+    const QByteArray &retryAfter() const { return this->retryAfter_; }
 
     NetworkError error() const
     {
@@ -49,6 +51,7 @@ private:
     QByteArray data_;
     QByteArray etag_;
     QString cachedFile_;
+    QByteArray retryAfter_;
 
     NetworkError error_;
     std::optional<int> status_;

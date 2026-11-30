@@ -14,10 +14,12 @@
 namespace chatterino {
 
 NetworkResult::NetworkResult(NetworkError error, const QVariant &httpStatusCode,
-                             QByteArray data, QByteArray etag, QString cachedFile)
+                             QByteArray data, QByteArray etag, QString cachedFile,
+                             QByteArray retryAfter)
     : data_(std::move(data))
     , etag_(std::move(etag))
     , cachedFile_(std::move(cachedFile))
+    , retryAfter_(std::move(retryAfter))
     , error_(error)
 {
     if (httpStatusCode.isValid())

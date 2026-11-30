@@ -12,6 +12,10 @@
 #include "common/Modes.hpp"
 #include "common/QLogging.hpp"
 #include "common/Version.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#    include <QPainter>
+#endif
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/hotkeys/HotkeyController.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
@@ -261,6 +265,42 @@ void Window::addCustomTitlebarButtons()
     // shown only while a newer Chatterino Noctis is out
     auto *update = this->addTitleBarButton<PixmapButton>([] {});
     initUpdateButton(*update, [] {}, this->signalHolder_);
+#ifdef NOCTIS_PUBLIC_RELAY
+    auto *serverAccess = this->addTitleBarButton<PixmapButton>([this] {
+        showNoctisServerAccess(this);
+    });
+    serverAccess->setObjectName("NoctisServerAccessButton");
+    serverAccess->setAccessibleName(uiText("Noctis Server"));
+    QPixmap serverPixmap(48, 48);
+    serverPixmap.fill(Qt::transparent);
+    {
+        QPainter painter(&serverPixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(101, 87, 139));
+        painter.drawRoundedRect(QRectF(2, 2, 44, 44), 10, 10);
+        painter.setPen(QPen(QColor(227, 222, 243), 2.8));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRoundedRect(QRectF(11, 12, 26, 10), 3, 3);
+        painter.drawRoundedRect(QRectF(11, 26, 26, 10), 3, 3);
+        painter.drawPoint(QPointF(17, 17));
+        painter.drawPoint(QPointF(17, 31));
+    }
+    serverAccess->setPixmap(serverPixmap);
+    const auto refreshServerAccess = [serverAccess] {
+        const auto connected = noctis::publicServerCredential().has_value();
+        if (serverAccess->isHidden() != connected)
+            serverAccess->setVisible(!connected);
+        const auto status = noctis::publicServerStatus();
+        if (serverAccess->toolTip() != status)
+            serverAccess->setToolTip(status);
+    };
+    auto *serverAccessTimer = new QTimer(serverAccess);
+    QObject::connect(serverAccessTimer, &QTimer::timeout, serverAccess,
+                     refreshServerAccess);
+    serverAccessTimer->start(1000);
+    refreshServerAccess();
+#endif
     initUpdateBanner(this, this->signalHolder_);
     if (!getApp()->getArgs().uiSnapshot && !getApp()->getArgs().dontSaveSettings)
     {

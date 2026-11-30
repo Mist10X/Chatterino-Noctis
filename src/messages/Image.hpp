@@ -92,6 +92,7 @@ public:
     static ImagePtr fromUrl(const Url &url, qreal scale = 1,
                             QSize expectedSize = {});
     static ImagePtr fromLinkThumbnail(const Url &url);
+    static ImagePtr fromLinkOriginal(const Url &url);
     static ImagePtr fromPixmap(const QPixmap &pixmap, qreal scale = 1);
     static ImagePtr fromResourcePixmap(const QPixmap &pixmap, qreal scale = 1);
     static ImagePtr getEmpty();
@@ -139,6 +140,7 @@ private:
 
     bool shouldLoad_{false};
     bool retryThumbnailGatewayErrors_{false};
+    bool fullOriginal_{false};
     // Accessed only on the GUI thread, including completion callbacks.
     detail::ImageLoadRetry loadRetry_;
     bool retryScheduled_{false};

@@ -44,6 +44,9 @@ std::optional<EmotePtr> badgeFor(const QString &userID);
 /// GUI thread, once.
 void startOnline();
 
+/// Local confirmation of voluntary directory registration, on the GUI thread.
+QString registrationStatus();
+
 /// The users' service (Cloudflare Worker).
 QString serviceUrl();
 

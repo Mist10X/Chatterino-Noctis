@@ -1510,7 +1510,7 @@ void IrcMessageHandler::handleJoinMessage(Communi::IrcMessage *message)
     if (ownUser)
     {
         // After a drop the connection status line already says so.
-        if (!connectionTroubleRecent(twitchChannel->getName()))
+        if (!connectionTroubleRecent(*twitchChannel))
         {
             twitchChannel->addSystemMessage(uiText("joined channel"));
         }

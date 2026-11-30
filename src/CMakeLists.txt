@@ -555,6 +555,8 @@ set(SOURCE_FILES
         providers/liveupdates/BasicPubSubClient.hpp
         providers/liveupdates/BasicPubSubListener.hpp
         providers/liveupdates/BasicPubSubManager.hpp
+        providers/liveupdates/RelayRouting.hpp
+        providers/liveupdates/PublicEventRouting.hpp
 
         providers/pronouns/Pronouns.cpp
         providers/pronouns/Pronouns.hpp
@@ -1621,7 +1623,9 @@ if (WIN32)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp)
         target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
         set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
-            widgets/settingspages/MoltorinoPage.cpp widgets/dialogs/WhatsNewDialog.cpp APPEND PROPERTY
+            providers/recentmessages/Api.cpp widgets/settingspages/MoltorinoPage.cpp
+            widgets/dialogs/WhatsNewDialog.cpp widgets/Window.cpp
+            providers/bttv/BttvLiveUpdates.cpp providers/seventv/SeventvEventAPI.cpp APPEND PROPERTY
             COMPILE_DEFINITIONS NOCTIS_PUBLIC_RELAY=1)
     endif()
 endif ()

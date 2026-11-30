@@ -6,6 +6,7 @@
 
 #include "Application.hpp"
 #include "providers/liveupdates/BasicPubSubManager.hpp"
+#include "providers/liveupdates/PublicEventRouting.hpp"
 #include "providers/seventv/eventapi/Client.hpp"
 
 #include <QJsonArray>
@@ -61,7 +62,8 @@ public:
 SeventvEventAPIPrivate::SeventvEventAPIPrivate(
     SeventvEventAPI &parent, QString host,
     std::chrono::milliseconds defaultHeartbeatInterval)
-    : BasicPubSubManager(std::move(host), u"7TV"_s)
+    : BasicPubSubManager(std::move(host), u"7TV"_s,
+                         noctis::eventRelayFactory(noctis::EventProvider::SevenTV))
     , heartbeatInterval(defaultHeartbeatInterval)
     , parent(parent)
 {

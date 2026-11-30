@@ -12,6 +12,7 @@
 #include "mocks/TwitchIrcServer.hpp"
 #include "providers/twitch/ChannelPointReward.hpp"
 #include "providers/twitch/PubSubManager.hpp"
+#include "providers/twitch/TwitchReadConnectionPool.hpp"
 #include "Test.hpp"
 #include "TwitchChannelTestAccess.hpp"
 
@@ -85,6 +86,71 @@ TEST(TwitchChannel, LiveUpdateGrouping)
     // Updates more than five seconds apart start a new group.
     addEmote("FourthEmote", nextDay.addSecs(10));
     EXPECT_EQ(channel->countMessages(), 3);
+}
+
+TEST(TwitchConnectionNotice, NewOutageAppearsAtEndAndRetriesAreCoalesced)
+{
+    LiveUpdateApplication app;
+    auto channel = std::make_shared<Channel>("connection-status", Channel::Type::Twitch);
+    EXPECT_FALSE(noteTwitchReadConnected(*channel));
+
+    noteTwitchReadDisconnected(*channel, "first error");
+    ASSERT_EQ(channel->countMessages(), 1);
+    EXPECT_TRUE(channel->getLastMessage()->flags.has(MessageFlag::DisconnectedMessage));
+    EXPECT_TRUE(noteTwitchReadConnected(*channel));
+    auto previousRecovery = channel->getLastMessage();
+    EXPECT_TRUE(previousRecovery->flags.has(MessageFlag::ConnectedMessage));
+
+    // A previous outage notice remains in the scrollback. A new outage must
+    // not modify it while leaving the user looking at old chat messages.
+    channel->addSystemMessage("intervening chat");
+    const auto intervening = channel->getLastMessage();
+    noteTwitchReadDisconnected(*channel, "second error");
+    ASSERT_EQ(channel->countMessages(), 3);
+    EXPECT_EQ(channel->getMessageSnapshot().at(0), previousRecovery);
+    EXPECT_EQ(channel->getMessageSnapshot().at(1), intervening);
+    EXPECT_TRUE(channel->getLastMessage()->flags.has(MessageFlag::DisconnectedMessage));
+    EXPECT_TRUE(channel->getLastMessage()->messageText.contains("second error"));
+    EXPECT_FALSE(channel->getLastMessage()->messageText.contains("first error"));
+    const auto disconnected = channel->getLastMessage();
+    noteTwitchReadDisconnected(*channel, "second error");
+    EXPECT_EQ(channel->getLastMessage(), disconnected);
+    noteTwitchReadDisconnected(*channel, "retry error");
+    ASSERT_EQ(channel->countMessages(), 3);
+    EXPECT_TRUE(channel->getLastMessage()->messageText.contains("retry error"));
+    EXPECT_TRUE(noteTwitchReadConnected(*channel));
+    ASSERT_EQ(channel->countMessages(), 3);
+    EXPECT_TRUE(channel->getLastMessage()->flags.has(MessageFlag::ConnectedMessage));
+    EXPECT_FALSE(noteTwitchReadConnected(*channel));
+}
+
+TEST(TwitchConnectionNotice, RepeatedOutagesAtTailAndSameNameAreIndependent)
+{
+    LiveUpdateApplication app;
+    auto channel = std::make_shared<Channel>("same-name", Channel::Type::Twitch);
+    auto anonymous = std::make_shared<Channel>("same-name", Channel::Type::Twitch);
+    noteTwitchReadDisconnected(*channel, "old error");
+    EXPECT_TRUE(connectionTroubleRecent(*channel));
+    EXPECT_FALSE(connectionTroubleRecent(*anonymous));
+    EXPECT_FALSE(noteTwitchReadConnected(*anonymous));
+    noteTwitchReadDisconnected(*anonymous);
+    EXPECT_TRUE(connectionTroubleRecent(*anonymous));
+    EXPECT_TRUE(noteTwitchReadConnected(*channel));
+
+    // No new chat: maintain one row for a very fast repeated drop.
+    noteTwitchReadDisconnected(*channel);
+    ASSERT_EQ(channel->countMessages(), 1);
+    EXPECT_TRUE(channel->getLastMessage()->flags.has(MessageFlag::DisconnectedMessage));
+    EXPECT_FALSE(channel->getLastMessage()->messageText.contains("old error"));
+    EXPECT_TRUE(noteTwitchReadConnected(*channel));
+    ASSERT_EQ(anonymous->countMessages(), 1);
+    EXPECT_TRUE(anonymous->getLastMessage()->flags.has(MessageFlag::DisconnectedMessage));
+    EXPECT_TRUE(noteTwitchReadConnected(*anonymous));
+
+    auto reopened = std::make_shared<Channel>("same-name", Channel::Type::Twitch);
+    channel.reset();
+    EXPECT_FALSE(connectionTroubleRecent(*reopened));
+    EXPECT_FALSE(noteTwitchReadConnected(*reopened));
 }
 
 }  // namespace chatterino

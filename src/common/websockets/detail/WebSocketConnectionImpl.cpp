@@ -197,7 +197,6 @@ void WebSocketConnectionHelper<Derived, Inner>::doWsHandshake()
                 {
                     qCWarning(chatterinoWebsocket)
                         << "Invalid header - name:" << QUtf8StringView(key)
-                        << "value:" << QUtf8StringView(value)
                         << "error:" << QUtf8StringView(err.what());
                 }
             }
@@ -455,6 +454,19 @@ TlsWebSocketConnection::TlsWebSocketConnection(
 
 bool TlsWebSocketConnection::setupStream(const std::string &host)
 {
+    if (this->options.requireHostnameVerification)
+    {
+        auto *ssl = this->stream.next_layer().native_handle();
+        ::SSL_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                         ::SSL_get_verify_callback(ssl));
+        if (::SSL_set1_host(ssl, host.c_str()) != 1)
+        {
+            this->fail({static_cast<int>(::ERR_get_error()),
+                        asio::error::get_ssl_category()},
+                       u"Setting TLS verification hostname");
+            return false;
+        }
+    }
     if (::SSL_set_tlsext_host_name(this->stream.next_layer().native_handle(),
                                    host.c_str()) == 0)
     {

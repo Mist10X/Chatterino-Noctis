@@ -1,7 +1,9 @@
 #include "common/network/PublicServerAccess.hpp"
+#include "common/network/PublicServerAccessPolicy.hpp"
 #include "common/network/PublicServerIntro.hpp"
 
 #include "Application.hpp"
+#include "common/Args.hpp"
 #include "common/Mist1XVersion.hpp"
 #include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
@@ -13,6 +15,7 @@
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
@@ -38,45 +41,63 @@ namespace {
 QMutex leaseMutex;
 std::optional<PublicServerCredential> lease;
 QDeadlineTimer leaseExpiry;
+bool leasePending = false;
 
-std::optional<PublicServerCredential> loadCredential(const QByteArray &uid, bool create)
+enum class CredentialState { Missing, Unavailable, Unreadable };
+
+bool autoApplicationEnabled()
 {
-    const auto directory = getApp()->getPaths().miscDirectory;
-    const auto path = QDir(directory).filePath(QStringLiteral("noctis-relay-%1.dpapi")
-                                                  .arg(QString::fromLatin1(uid)));
-    QLockFile lock(path + QStringLiteral(".lock"));
-    if (!lock.tryLock())
+    const auto &args = getApp()->getArgs();
+    return getSettings()->noctisAutoServerApplication &&
+           getSettings()->mist1xShareId && !args.uiSnapshot &&
+           !args.dontSaveSettings && !args.isolationReport;
+}
+
+QString appliedMarker(const PublicServerCredential &credential)
+{
+    return QDir(getApp()->getPaths().miscDirectory)
+        .filePath(QStringLiteral("noctis-relay-%1-%2.applied")
+            .arg(QString::fromLatin1(credential.twitchId), QString::fromLatin1(credential.id)));
+}
+
+void rememberApplied(const PublicServerCredential &credential)
+{
+    const auto &args = getApp()->getArgs();
+    if (args.uiSnapshot || args.dontSaveSettings || args.isolationReport)
+        return;
+    const auto path = appliedMarker(credential);
+    if (QFileInfo::exists(path))
+        return;
+    QSaveFile marker(path);
+    if (marker.open(QIODevice::WriteOnly) && marker.write("1") == 1)
+        marker.commit();
+}
+
+std::optional<PublicServerCredential> readCredential(const QString &path,
+                                                     const QByteArray &uid,
+                                                     CredentialState &state)
+{
+    const QFileInfo info(path);
+    state = CredentialState::Unavailable;
+    if (info.isSymLink())
         return {};
-    QFile file(path);
-    if (!file.exists() && create)
+    if (!info.exists())
     {
-        QByteArray random(32, '\0');
-        for (auto &byte : random)
-            byte = char(QRandomGenerator::system()->generate());
-        auto plain = QJsonDocument(QJsonObject{
-            {"id", QUuid::createUuid().toString(QUuid::WithoutBraces)},
-            {"key", QString::fromLatin1(random.toBase64(QByteArray::Base64UrlEncoding |
-                                                      QByteArray::OmitTrailingEquals))},
-        }).toJson(QJsonDocument::Compact);
-        random.fill('\0');
-        DATA_BLOB input{DWORD(plain.size()), reinterpret_cast<BYTE *>(plain.data())};
-        DATA_BLOB output{};
-        const bool encrypted = CryptProtectData(&input, nullptr, nullptr, nullptr,
-                                                nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output);
-        plain.fill('\0');
-        if (!encrypted)
-            return {};
-        QSaveFile saved(path);
-        const bool written = saved.open(QIODevice::WriteOnly) &&
-            saved.write(reinterpret_cast<const char *>(output.pbData), output.cbData) == output.cbData &&
-            saved.commit();
-        LocalFree(output.pbData);
-        if (!written)
-            return {};
-    }
-    if (!file.open(QIODevice::ReadOnly) || file.size() < 1 || file.size() > 4096)
+        state = CredentialState::Missing;
         return {};
+    }
+    QFile file(path);
+    if (!info.isFile() || !file.open(QIODevice::ReadOnly))
+        return {};
+    if (file.size() < 1 || file.size() > 4096)
+    {
+        state = CredentialState::Unreadable;
+        return {};
+    }
     auto encrypted = file.readAll();
+    if (file.error() != QFileDevice::NoError)
+        return {};
+    state = CredentialState::Unreadable;
     DATA_BLOB input{DWORD(encrypted.size()), reinterpret_cast<BYTE *>(encrypted.data())};
     DATA_BLOB output{};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
@@ -96,6 +117,61 @@ std::optional<PublicServerCredential> loadCredential(const QByteArray &uid, bool
     return PublicServerCredential{id.toLatin1(), key.toLatin1(), uid, 0};
 }
 
+bool saveCredential(const QString &path)
+{
+    QByteArray random(32, '\0');
+    for (auto &byte : random)
+        byte = char(QRandomGenerator::system()->generate());
+    auto plain = QJsonDocument(QJsonObject{
+        {"id", QUuid::createUuid().toString(QUuid::WithoutBraces)},
+        {"key", QString::fromLatin1(random.toBase64(QByteArray::Base64UrlEncoding |
+                                                  QByteArray::OmitTrailingEquals))},
+    }).toJson(QJsonDocument::Compact);
+    random.fill('\0');
+    DATA_BLOB input{DWORD(plain.size()), reinterpret_cast<BYTE *>(plain.data())};
+    DATA_BLOB output{};
+    const bool encrypted = CryptProtectData(&input, nullptr, nullptr, nullptr,
+                                            nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output);
+    plain.fill('\0');
+    if (!encrypted)
+        return false;
+    QSaveFile saved(path);
+    const bool written = saved.open(QIODevice::WriteOnly) &&
+        saved.write(reinterpret_cast<const char *>(output.pbData), output.cbData) == output.cbData &&
+        saved.commit();
+    LocalFree(output.pbData);
+    return written;
+}
+
+std::optional<PublicServerCredential> loadCredential(const QByteArray &uid,
+                                                    bool create, bool recover,
+                                                    CredentialState &state)
+{
+    const auto directory = getApp()->getPaths().miscDirectory;
+    const auto path = QDir(directory).filePath(QStringLiteral("noctis-relay-%1.dpapi")
+                                                  .arg(QString::fromLatin1(uid)));
+    QLockFile lock(path + QStringLiteral(".lock"));
+    state = CredentialState::Unavailable;
+    if (!lock.tryLock())
+        return {};
+    auto credential = readCredential(path, uid, state);
+    if (credential || !create ||
+        (state != CredentialState::Missing && !(recover && state == CredentialState::Unreadable)))
+        return credential;
+    if (state == CredentialState::Unreadable)
+    {
+        // A separate explicit request is required after showing the key
+        // problem. Keep the encrypted original for recovery on its old PC.
+        const auto backup = path + QStringLiteral(".unreadable-") +
+            QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (!QFile::copy(path, backup))
+            return {};
+    }
+    if (!saveCredential(path))
+        return {};
+    return readCredential(path, uid, state);
+}
+
 class PublicAccess : public QObject
 {
 public:
@@ -111,6 +187,10 @@ public:
             this->update(false);
         });
         getSettings()->mist1xShareId.connect([guard = QPointer<PublicAccess>(this)](bool) {
+            if (guard)
+                guard->update(false);
+        }, false);
+        getSettings()->noctisAutoServerApplication.connect([guard = QPointer<PublicAccess>(this)](bool) {
             if (guard)
                 guard->update(false);
         }, false);
@@ -132,6 +212,7 @@ public:
             {
                 QMutexLocker guard(&leaseMutex);
                 lease.reset();
+                leasePending = false;
             }
             if (auto oldReply = this->reply_)
             {
@@ -148,6 +229,9 @@ public:
             this->status_ = QStringLiteral("request");
             this->requestCode_.clear();
             this->requestClicked_ = false;
+            this->applicationRetryQueued_ = false;
+            this->applicationRetries_ = 0;
+            this->timer_.setInterval(25000);
         }
         if (uid.isEmpty())
         {
@@ -156,20 +240,29 @@ public:
             return;
         }
         this->login_ = account->getUserName().toLatin1();
+        if (this->applicationRetryQueued_)
+            return; // the explicit click remains pending; periodic status does not cancel it
+        if (interactive)
+            this->applicationRetries_ = 0;
         if (this->reply_)
         {
             this->requestClicked_ |= interactive;
             return;
         }
+        CredentialState state = CredentialState::Missing;
         if (!this->credential_)
-            this->credential_ = loadCredential(uid, interactive);
+            this->credential_ = loadCredential(uid, interactive || autoApplicationEnabled(),
+                interactive && this->status_ == QStringLiteral("credential_unreadable"), state);
         if (!this->credential_)
         {
-            this->status_ = interactive ? QStringLiteral("unavailable") : QStringLiteral("request");
+            this->status_ = state == CredentialState::Unreadable
+                ? QStringLiteral("credential_unreadable")
+                : state == CredentialState::Missing && !interactive
+                    ? QStringLiteral("request") : QStringLiteral("unavailable");
             return;
         }
         this->credential_->generation = this->generation_;
-        this->query(interactive, false, 0);
+        this->query(interactive, interactive, 0);
     }
 
     QString status() const
@@ -190,7 +283,7 @@ private:
         request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-        request.setTransferTimeout(4500);
+        request.setTransferTimeout(PublicStatusTimeoutMs);
         request.setRawHeader("X-Noctis-Client", credential.id);
         request.setRawHeader("X-Noctis-Key", credential.key);
         request.setRawHeader("X-Noctis-Twitch", credential.twitchId);
@@ -198,6 +291,12 @@ private:
         if (path == QStringLiteral("/client/start"))
             request.setRawHeader("X-Noctis-Login", this->login_);
         auto *reply = this->manager_.post(request, QByteArray{});
+        // Qt's transfer timeout measures inactivity, not the whole operation.
+        // The startup gate needs a known upper bound for both sequential routes.
+        QTimer::singleShot(PublicStatusTimeoutMs, reply, [reply] {
+            if (!reply->isFinished())
+                reply->abort();
+        });
         QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply] {
             if (reply->bytesAvailable() > 8192)
                 reply->abort();
@@ -205,13 +304,23 @@ private:
         return reply;
     }
 
-    void query(bool interactive, bool application, int route)
+    void query(bool interactive, bool application, int route, bool automatic = false)
     {
+        {
+            QMutexLocker guard(&leaseMutex);
+            // A previously registered installation may still be obtaining its
+            // first lease when the tabs start requesting history.
+            leasePending = (!lease || leaseExpiry.hasExpired()) &&
+                (this->status_ == QStringLiteral("request") ||
+                 this->status_ == QStringLiteral("approved") ||
+                 this->status_ == QStringLiteral("reconnecting") ||
+                 this->status_ == QStringLiteral("unavailable"));
+        }
         const auto generation = this->generation_;
         auto *reply = this->send(application ? QStringLiteral("/client/start") : QStringLiteral("/client/status"),
                                  *this->credential_, route);
         this->reply_ = reply;
-        QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, generation, interactive, application, route] {
+        QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, generation, interactive, application, route, automatic] {
             reply->deleteLater();
             if (this->reply_ == reply)
                 this->reply_ = nullptr;
@@ -223,21 +332,69 @@ private:
             QString status = recognized ? result["status"].toString() : QString{};
             if (recognized && code == 429 && status.isEmpty())
                 status = QStringLiteral("busy");
+            if (recognized && (code == 401 || code == 403) && status.isEmpty())
+                status = QStringLiteral("denied");
             if ((status == QStringLiteral("approved") || status == QStringLiteral("pending")) &&
                 (code != 200 || reply->error() != QNetworkReply::NoError))
                 status.clear();
-            if (status.isEmpty() && route == 0)
+            if (transientPublicStatus(status) && route == 0 &&
+                (!automatic || autoApplicationEnabled()))
             {
-                this->query(interactive, application, 1);
+                this->query(interactive, application, 1, automatic);
                 return;
             }
             const bool clicked = interactive || this->requestClicked_;
             this->requestClicked_ = false;
+            if (recognized && applicationAlreadyProcessed(status))
+                rememberApplied(*this->credential_);
             if (!status.isEmpty())
                 this->lastRoute_ = route;
-            if (!application && status == QStringLiteral("request") && clicked)
+            if (!application && clicked &&
+                (status == QStringLiteral("request") || status == QStringLiteral("not_listed") ||
+                 transientPublicStatus(status)))
             {
                 this->query(false, true, route);
+                return;
+            }
+            if (!application && !clicked &&
+                shouldAutoApply(autoApplicationEnabled(), getSettings()->mist1xShareId,
+                                !this->uid_.isEmpty(),
+                                QFileInfo::exists(appliedMarker(*this->credential_)),
+                                status, this->status_))
+            {
+                this->applicationRetries_ = 0;
+                this->query(false, true, route, true);
+                return;
+            }
+            // A successful login and the directory write are independent
+            // network operations. Retain the user's explicit consent while
+            // the Worker/KV catches up; never create a request in background
+            // without explicit consent. /client/start is idempotent for this credential.
+            if (application && (status == QStringLiteral("not_listed") ||
+                                transientPublicStatus(status)) &&
+                (!automatic || autoApplicationEnabled()) &&
+                this->applicationRetries_ < 12)
+            {
+                const int delay = 1000 * (1 << qMin(this->applicationRetries_, 4));
+                ++this->applicationRetries_;
+                this->applicationRetryQueued_ = true;
+                this->status_ = QStringLiteral("registering");
+                {
+                    QMutexLocker guard(&leaseMutex);
+                    leasePending = false;
+                    if (!transientPublicStatus(status) || leaseExpiry.hasExpired())
+                        lease.reset();
+                }
+                QTimer::singleShot(delay, this, [this, generation, automatic] {
+                    if (generation != this->generation_ || !this->applicationRetryQueued_)
+                        return;
+                    this->applicationRetryQueued_ = false;
+                    if (this->credential_ && getSettings()->mist1xShareId &&
+                        (!automatic || autoApplicationEnabled()))
+                        this->query(false, true, 0, automatic); // retry primary, then the ordinary backup
+                    else
+                        this->update(false);
+                });
                 return;
             }
             if (application && status == QStringLiteral("approved"))
@@ -247,17 +404,39 @@ private:
                 this->query(false, false, route);
                 return;
             }
+            if (status == QStringLiteral("approved") && publicLeaseSeconds(result) == 0)
+                status = QStringLiteral("verify");
+            bool stillAuthorized = false;
             {
                 QMutexLocker guard(&leaseMutex);
+                leasePending = false;
                 if (status == QStringLiteral("approved"))
                 {
                     lease = this->credential_;
-                    leaseExpiry = QDeadlineTimer(65000);
+                    leaseExpiry = QDeadlineTimer(1000 * publicLeaseSeconds(result));
                 }
-                else
+                else if (!transientPublicStatus(status) || leaseExpiry.hasExpired())
                     lease.reset();
+                stillAuthorized = lease.has_value() && !leaseExpiry.hasExpired();
             }
-            this->status_ = status.isEmpty() || status == QStringLiteral("verify") ? QStringLiteral("unavailable") : status;
+            this->timer_.setInterval(transientPublicStatus(status) ? 5000 :
+                status == QStringLiteral("approved")
+                    ? std::clamp(publicLeaseSeconds(result) * 500, 1000, 25000)
+                    : 25000);
+            // Until the user explicitly tries again, distinguish a full
+            // installation quota from an ordinary unregistered client.
+            if (!application && !clicked && status == QStringLiteral("request") &&
+                this->status_ == QStringLiteral("installation_limit"))
+                return;
+            // A temporary network error does not cancel an already submitted
+            // application, or invalidate the code the user can give the owner.
+            if (!application && !clicked && transientPublicStatus(status) &&
+                (this->status_ == QStringLiteral("pending") ||
+                 this->status_ == QStringLiteral("installation_limit")))
+                return;
+            this->status_ = transientPublicStatus(status) && stillAuthorized
+                ? QStringLiteral("reconnecting")
+                : status.isEmpty() || status == QStringLiteral("verify") ? QStringLiteral("unavailable") : status;
             this->requestCode_.clear();
             if (status == QStringLiteral("pending"))
             {
@@ -279,6 +458,8 @@ private:
     quint64 generation_ = 0;
     int lastRoute_ = 0;
     bool requestClicked_ = false;
+    bool applicationRetryQueued_ = false;
+    int applicationRetries_ = 0;
     QString status_ = QStringLiteral("request");
     QString requestCode_;
 };
@@ -301,26 +482,39 @@ void requestPublicServerAccess()
 
 bool hasPublicServerRequest()
 {
-    QStringList uids;
     for (const auto &account : *getApp()->getAccounts()->twitch.accounts.readOnly())
     {
-        if (account && !account->isAnon())
-            uids.append(account->getUserId());
+        if (!account || account->isAnon() ||
+            !hasPublicServerRequestState(getApp()->getPaths().miscDirectory, {account->getUserId()}))
+            continue;
+        // A copied or corrupted DPAPI blob cannot provide access on this
+        // computer. Only a usable existing credential suppresses the intro.
+        CredentialState state = CredentialState::Missing;
+        if (loadCredential(account->getUserId().toLatin1(), false, false, state))
+            return true;
     }
-    return hasPublicServerRequestState(getApp()->getPaths().miscDirectory, uids);
+    return false;
 }
 
 QString publicServerStatus()
 {
     const auto status = controller ? controller->status() : QStringLiteral("request");
-    if (status == QStringLiteral("approved"))
+    if (status == QStringLiteral("approved") && publicServerCredential())
         return uiText("Noctis Server connected");
+    if (status == QStringLiteral("reconnecting") && publicServerCredential())
+        return uiText("Noctis Server connected. Rechecking access.");
     if (status == QStringLiteral("sign_in"))
         return uiText("Sign in to Twitch in Chatterino first.");
     if (status == QStringLiteral("participation"))
         return uiText("Noctis Server requires participation in the Noctis users list.");
     if (status == QStringLiteral("not_listed"))
         return uiText("Your account is not in the Noctis users list yet. Try again later.");
+    if (status == QStringLiteral("registering"))
+        return uiText("Registering your Noctis account. The application will be sent automatically.");
+    if (status == QStringLiteral("credential_unreadable"))
+        return uiText("The local Noctis access key cannot be read. Request access again to keep a backup and create a new application.");
+    if (status == QStringLiteral("installation_limit"))
+        return uiText("The limit of registered Noctis installations has been reached. Contact the server administrator.");
     if (status == QStringLiteral("pending"))
     {
         const auto code = controller->requestCode();
@@ -329,7 +523,8 @@ QString publicServerStatus()
     }
     if (status == QStringLiteral("rejected") || status == QStringLiteral("blocked") || status == QStringLiteral("denied"))
         return uiText("Noctis Server access is unavailable for this account.");
-    if (status == QStringLiteral("unavailable") || status == QStringLiteral("busy"))
+    if (status == QStringLiteral("unavailable") || status == QStringLiteral("busy") ||
+        status == QStringLiteral("reconnecting") || status == QStringLiteral("approved"))
         return uiText("Noctis Server is temporarily unavailable.");
     return uiText("Request access to Noctis Server. Approval is manual.");
 }
@@ -338,6 +533,22 @@ std::optional<PublicServerCredential> publicServerCredential()
 {
     QMutexLocker guard(&leaseMutex);
     return leaseExpiry.hasExpired() ? std::nullopt : lease;
+}
+
+bool publicServerLeasePending()
+{
+    QMutexLocker guard(&leaseMutex);
+    return leasePending && (!lease || leaseExpiry.hasExpired());
+}
+
+void rejectPublicServerLease(quint64 generation)
+{
+    QMutexLocker guard(&leaseMutex);
+    if (lease && lease->generation == generation)
+    {
+        lease.reset();
+        leasePending = false;
+    }
 }
 
 QUrl publicServerUrl(int route, const QString &path)

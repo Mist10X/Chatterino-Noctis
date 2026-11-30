@@ -53,6 +53,8 @@ struct WebSocketListener {
 struct WebSocketOptions {
     QUrl url;
     std::vector<std::pair<std::string, std::string>> headers;
+    // Relay credentials must only be sent to a TLS-authenticated hostname.
+    bool requireHostnameVerification = false;
 };
 
 class WebSocketPool

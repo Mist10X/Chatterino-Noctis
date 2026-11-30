@@ -1401,6 +1401,7 @@ public:
     BoolSetting mist1xShowBadge{"/moltorino/mist1x/showBadge", true};
     /// Tell the build's users list (test service) your Twitch ID and login.
     BoolSetting mist1xShareId{"/moltorino/mist1x/shareId", true};
+    BoolSetting noctisAutoServerApplication{"/noctis/server/autoApply", false};
     BoolSetting showEmotesInInput{"/moltorino/input/showEmotes", true};
     /// A card at the top of the window for taskbar-flashing highlights elsewhere.
     BoolSetting showHighlightToasts{"/moltorino/highlights/showToast", true};

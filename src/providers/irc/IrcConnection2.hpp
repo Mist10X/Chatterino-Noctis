@@ -43,7 +43,10 @@ private:
     QTimer pingTimer_;
     QTimer reconnectTimer_;
     std::atomic<bool> recentlyReceivedMessage_{true};
-    std::chrono::time_point<std::chrono::system_clock> lastPing_;
+    std::chrono::steady_clock::time_point lastPing_;
+    std::chrono::steady_clock::time_point pingSentAt_;
+    std::chrono::steady_clock::time_point connectingAt_;
+    std::chrono::steady_clock::time_point tcpConnectedAt_;
 
     ExponentialBackoff<5> reconnectBackoff_{std::chrono::milliseconds{1000}};
 

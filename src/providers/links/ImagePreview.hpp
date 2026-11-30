@@ -35,6 +35,9 @@ QString key(const QString &url);
 
 /// The higher-resolution local upload, if still cached.
 ImagePtr cachedUpload(const QString &url);
+ImagePtr cachedOriginal(const QString &url);
+/// Only a fixed media-host read route can be used for an original.
+QString originalImageUrl(const QString &link, const QString &thumbnail);
 
 /// Return a locally prepared or resolved thumbnail, starting one shared
 /// metadata request on demand. Called from layout on the GUI thread.
@@ -45,7 +48,7 @@ void forget(const QString &url);
 bool wasDeleted(const QString &url);
 
 /// Keep the thumbnail of a newly uploaded picture for its chat preview.
-void rememberUpload(const QString &url, ImagePtr thumbnail);
+void rememberUpload(const QString &url, ImagePtr thumbnail, ImagePtr original = {});
 
 }  // namespace imagepreview
 

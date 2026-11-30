@@ -36,9 +36,10 @@ constexpr int JOIN_RATELIMIT_COOLDOWN = 12500;
 
 constexpr size_t CHANNELS_PER_CONNECTION = 18;
 
-/// Connection trouble of one channel: one status line, updated in place,
-/// for as long as drops keep coming (a quiet quarter of an hour ends it).
+/// One status line for the current trouble; group the count of drops over
+/// recent incidents without overwriting a notice above intervening chat.
 struct Trouble {
+    std::weak_ptr<Channel> channel;
     MessagePtr line;
     QDateTime first;
     QDateTime last;
@@ -50,9 +51,9 @@ struct Trouble {
 
 constexpr qint64 TROUBLE_QUIET_SECS = 15 * 60;
 
-QHash<QString, Trouble> &troubles()
+QHash<const Channel *, Trouble> &troubles()
 {
-    static QHash<QString, Trouble> value;
+    static QHash<const Channel *, Trouble> value;
     return value;
 }
 
@@ -109,10 +110,15 @@ bool recentlyContains(Channel &chan, const MessagePtr &message)
     return false;
 }
 
-void showTrouble(Channel &chan, Trouble &t)
+void showTrouble(Channel &chan, Trouble &t, bool newOutage = false)
 {
     auto next = makeTroubleLine(t);
-    if (t.line && recentlyContains(chan, t.line))
+    // A previous incident may now be thousands of lines above the viewport.
+    // For a new drop, reuse its notice only if chat has not advanced. Once a
+    // drop is visible, however, retry reasons and recovery update that same
+    // row rather than adding a status message on each retry.
+    if (t.line && (newOutage ? chan.getLastMessage() == t.line
+                            : recentlyContains(chan, t.line)))
     {
         chan.replaceMessage(t.line, next);
     }
@@ -123,58 +129,17 @@ void showTrouble(Channel &chan, Trouble &t)
     t.line = next;
 }
 
-void noteDisconnected(Channel &chan, const QString &reason = {})
-{
-    const auto now = QDateTime::currentDateTime();
-    auto &t = troubles()[chan.getName()];
-    if (!t.line || t.last.secsTo(now) > TROUBLE_QUIET_SECS)
-    {
-        t = {};
-        t.first = now;
-    }
-    const bool changed = !t.down || (!reason.isEmpty() && reason != t.reason);
-    if (!t.down)
-    {
-        t.down = true;
-        t.downSince = now;
-        ++t.drops;
-    }
-    if (!reason.isEmpty())
-    {
-        t.reason = reason;
-    }
-    t.last = now;
-    if (changed)
-    {
-        showTrouble(chan, t);
-    }
-}
-
-/// False when there was no trouble to close (a first connect).
-bool noteConnected(Channel &chan)
-{
-    auto it = troubles().find(chan.getName());
-    if (it == troubles().end() || !it->down)
-    {
-        return false;
-    }
-    it->down = false;
-    it->last = QDateTime::currentDateTime();
-    showTrouble(chan, *it);
-    return true;
-}
-
 void appendConnectedMessage(std::span<const ChannelPtr> channels)
 {
     // connected/disconnected message
-    auto connectedMsg = makeSystemMessage("connected");
+    auto connectedMsg = makeSystemMessage(uiText("connected"));
     connectedMsg->flags.set(MessageFlag::ConnectedMessage);
-    auto reconnected = makeSystemMessage("reconnected");
+    auto reconnected = makeSystemMessage(uiText("reconnected"));
     reconnected->flags.set(MessageFlag::ConnectedMessage);
 
     for (const auto &chan : channels)
     {
-        if (noteConnected(*chan))
+        if (noteTwitchReadConnected(*chan))
         {
             continue;  // the trouble line now says the connection is back
         }
@@ -198,11 +163,70 @@ void appendConnectedMessage(std::span<const ChannelPtr> channels)
 
 namespace chatterino {
 
-bool connectionTroubleRecent(const QString &channelName)
+void noteTwitchReadDisconnected(Channel &chan, const QString &reason)
 {
-    const auto it = troubles().find(channelName);
-    return it != troubles().end() &&
-           it->last.secsTo(QDateTime::currentDateTime()) <= TROUBLE_QUIET_SECS;
+    const auto now = QDateTime::currentDateTime();
+    auto &all = troubles();
+    // A normal channel and an anonymous tab can have the same name. Do not
+    // share status for their independently connected channel instances.
+    for (auto it = all.begin(); it != all.end();)
+    {
+        if (it->channel.expired())
+        {
+            it = all.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    auto &t = all[&chan];
+    if (!t.line || (!t.down && t.last.secsTo(now) > TROUBLE_QUIET_SECS))
+    {
+        t = {};
+        t.channel = chan.weak_from_this();
+        t.first = now;
+    }
+    const bool newOutage = !t.down;
+    const bool changed =
+        newOutage || (!reason.isEmpty() && reason != t.reason);
+    if (newOutage)
+    {
+        t.down = true;
+        t.downSince = now;
+        t.reason.clear();  // do not carry an earlier incident's error forward
+        ++t.drops;
+    }
+    if (!reason.isEmpty())
+    {
+        t.reason = reason;
+    }
+    t.last = now;
+    if (changed)
+    {
+        showTrouble(chan, t, newOutage);
+    }
+}
+
+bool noteTwitchReadConnected(Channel &chan)
+{
+    auto it = troubles().find(&chan);
+    if (it == troubles().end() || it->channel.expired() || !it->down)
+    {
+        return false;
+    }
+    it->down = false;
+    it->last = QDateTime::currentDateTime();
+    showTrouble(chan, *it);
+    return true;
+}
+
+bool connectionTroubleRecent(const Channel &channel)
+{
+    const auto it = troubles().constFind(&channel);
+    return it != troubles().constEnd() && !it->channel.expired() &&
+           (it->down ||
+            it->last.secsTo(QDateTime::currentDateTime()) <= TROUBLE_QUIET_SECS);
 }
 
 TwitchReadConnectionPool::TwitchReadConnectionPool(TwitchIrcServer *parent)
@@ -300,7 +324,7 @@ TwitchReadConnectionPoolSingle::TwitchReadConnectionPoolSingle(
             {
                 if (auto chan = weak.lock())
                 {
-                    noteDisconnected(*chan, reason);
+                    noteTwitchReadDisconnected(*chan, reason);
                 }
             }
         });
@@ -425,7 +449,7 @@ void TwitchReadConnectionPoolSingle::onMessageReceived(Communi::IrcMessage *msg)
     if (command == "RECONNECT")
     {
         this->server->addGlobalSystemMessage(
-            "Twitch Servers requested us to reconnect, reconnecting");
+            uiText("Twitch Servers requested us to reconnect, reconnecting"));
         this->markChannelsConnected();
         this->reconnect();
         return;
@@ -504,7 +528,7 @@ void TwitchReadConnectionPoolSingle::onDisconnected()
             continue;
         }
 
-        noteDisconnected(*chan);
+        noteTwitchReadDisconnected(*chan);
         chan->markDisconnected();
     }
 }
@@ -554,12 +578,14 @@ private:
         void onConnected();
         void onDisconnected();
         void markChannelsConnected();
+        void confirmJoin(const QString &name);
 
         size_t id = 0;
         IrcConnection connection;
         /// Channel name -> Channel
         boost::unordered_flat_map<QString, std::weak_ptr<TwitchChannel>>
             channels;
+        QSet<QString> joinedChannels;
         pajlada::Signals::ScopedConnection heartbeatConnection;
         pajlada::Signals::ScopedConnection connectionLostConnection;
         TwitchReadConnectionPoolMulti *parent = nullptr;
@@ -609,6 +635,7 @@ void TwitchReadConnectionPoolMulti::onChannelCreated(TwitchChannel &channel)
             qCDebug(chatterinoIrc) << "[read] parting" << name;
             it->second->connection.sendRaw("PART #" + name);
             it->second->channels.erase(name);
+            it->second->joinedChannels.remove(name);
             if (it->second->channels.empty())
             {
                 qCDebug(chatterinoIrc)
@@ -670,15 +697,13 @@ TwitchReadConnectionPoolMulti::Connection::Connection(
             qCDebug(chatterinoIrc)
                 << "Read connection" << this->id
                 << "reconnect requested. Timeout:" << timeout;
-            if (timeout)
+            const auto reason = timeout ? QStringLiteral("сервер не отвечает")
+                                        : this->connection.lastError();
+            for (const auto &[name, weak] : this->channels)
             {
-                for (const auto &[name, weak] : this->channels)
+                if (auto chan = weak.lock())
                 {
-                    if (auto chan = weak.lock())
-                    {
-                        noteDisconnected(*chan,
-                                         QStringLiteral("сервер не отвечает"));
-                    }
+                    noteTwitchReadDisconnected(*chan, reason);
                 }
             }
             this->connection.smartReconnect();
@@ -727,7 +752,7 @@ void TwitchReadConnectionPoolMulti::Connection::onMessageReceived(
             if (auto chan = weak.lock())
             {
                 chan->addSystemMessage(
-                    "Twitch Servers requested us to reconnect, reconnecting");
+                    uiText("Twitch Servers requested us to reconnect, reconnecting"));
             }
         }
         this->markChannelsConnected();
@@ -735,7 +760,35 @@ void TwitchReadConnectionPoolMulti::Connection::onMessageReceived(
         return;
     }
 
+    // An IRC login is not a successful channel JOIN. Anonymous multi-read
+    // connections must preserve their outage until each channel acknowledges.
+    if (command == "JOIN" && msg->nick().compare(this->connection.nickName(),
+                                                 Qt::CaseInsensitive) == 0)
+    {
+        this->confirmJoin(msg->parameter(0).mid(1).toLower());
+    }
+
     this->parent->messageReceived.invoke(msg);
+}
+
+void TwitchReadConnectionPoolMulti::Connection::confirmJoin(
+    const QString &name)
+{
+    if (this->joinedChannels.contains(name))
+    {
+        return;
+    }
+    const auto it = this->channels.find(name);
+    if (it != this->channels.end())
+    {
+        if (auto channel = it->second.lock())
+        {
+            this->joinedChannels.insert(name);
+            this->connection.logEvent(QStringLiteral("channel joined: ") + name);
+            const std::array<ChannelPtr, 1> confirmed{channel};
+            appendConnectedMessage(confirmed);
+        }
+    }
 }
 
 void TwitchReadConnectionPoolMulti::Connection::reconnect()
@@ -768,12 +821,11 @@ void TwitchReadConnectionPoolMulti::Connection::onConnected()
         qCDebug(chatterinoIrc) << "[read] joining" << channel->getName();
         this->connection.sendRaw("JOIN #" + channel->getName());
     }
-
-    appendConnectedMessage(activeChannels);
 }
 
 void TwitchReadConnectionPoolMulti::Connection::onDisconnected()
 {
+    this->joinedChannels.clear();
     for (const auto &[name, weak] : this->channels)
     {
         auto chan = weak.lock();
@@ -782,7 +834,7 @@ void TwitchReadConnectionPoolMulti::Connection::onDisconnected()
             continue;
         }
 
-        noteDisconnected(*chan);
+        noteTwitchReadDisconnected(*chan);
         chan->markDisconnected();
     }
 }
@@ -791,7 +843,7 @@ void TwitchReadConnectionPoolMulti::Connection::markChannelsConnected()
 {
     for (const auto &[name, weak] : this->channels)
     {
-        if (auto chan = weak.lock())
+        if (auto chan = weak.lock(); chan && this->joinedChannels.contains(name))
         {
             chan->markConnected();
         }

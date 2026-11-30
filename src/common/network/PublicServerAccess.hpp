@@ -20,6 +20,8 @@ void requestPublicServerAccess();
 bool hasPublicServerRequest();
 QString publicServerStatus();
 std::optional<PublicServerCredential> publicServerCredential();
+bool publicServerLeasePending();
+void rejectPublicServerLease(quint64 generation);
 QUrl publicServerUrl(int route, const QString &path);
 
 }  // namespace chatterino::noctis

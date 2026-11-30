@@ -6,17 +6,23 @@
 
 #include "Application.hpp"
 #include "common/network/NetworkRequest.hpp"
+#include "common/network/PublicContentPath.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#endif
 #include "common/network/NetworkResult.hpp"
 #include "common/network/ServiceHealth.hpp"
 #include "common/QLogging.hpp"
 #include "common/UiLanguage.hpp"
 #include "messages/Message.hpp"
 #include "providers/recentmessages/Impl.hpp"
+#include "providers/recentmessages/RetryPolicy.hpp"
 #include "singletons/Settings.hpp"
 #include "util/PostToThread.hpp"
 
 #include <QDateTime>
 #include <QJsonArray>
+#include <QRandomGenerator>
 #include <QSet>
 #include <QTimeZone>
 #include <QUrlQuery>
@@ -34,6 +40,15 @@ using Time = std::chrono::system_clock::time_point;
 constexpr qint64 CheckGapMs = 5 * 60 * 1000;
 constexpr qint64 MaxLookbackMs = 24 * 60 * 60 * 1000;
 constexpr qsizetype MaxRawBytes = 8 * 1024 * 1024;
+
+int historyTimeout()
+{
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (noctis::publicServerCredential() || noctis::publicServerLeasePending())
+        return 15000;
+#endif
+    return 8000;
+}
 
 struct Window {
     qint64 from;
@@ -53,6 +68,7 @@ struct RequestState {
     int limit;
     bool partial = false;
     bool rmAnswered = false;
+    int retries = 0;
     std::set<qint64> timestamps;
     QSet<QString> ids;
     std::optional<Window> search;
@@ -155,6 +171,18 @@ ChannelPtr active(const State &state)
         return {};
     }
     return channel;
+}
+
+bool retryLater(const State &state, const NetworkResult &result,
+                std::function<void()> retry)
+{
+    const auto delay = historyRetryDelayMs(result, state->retries, QDateTime::currentDateTimeUtc());
+    if (!delay)
+        return false;
+    ++state->retries;
+    QTimer::singleShot(*delay + QRandomGenerator::global()->bounded(400),
+                       std::move(retry));
+    return true;
 }
 
 void deliverRaw(const State &state, const std::shared_ptr<QJsonArray> &lines, qsizetype offset)
@@ -265,7 +293,8 @@ void requestRaw(const State &state, Window range)
     query.addQueryItem("to", utc(range.to));
     url.setQuery(query);
     const auto seen = state->ids;
-    NetworkRequest(url).timeout(8000).followRedirects(false)
+    NetworkRequest(url).timeout(historyTimeout()).followRedirects(false)
+        .attribute(noctis::PublicContentAttribute,int(noctis::PublicContentKind::History))
         .header("Accept", "text/plain").concurrent()
         .onSuccess([state, range, seen](const NetworkResult &result) {
             auto lines = std::make_shared<QJsonArray>(
@@ -279,10 +308,12 @@ void requestRaw(const State &state, Window range)
                 deliverRaw(state, lines, 0);
             });
         })
-        .onError([state](const NetworkResult &result) {
-            postToThread([state, result] {
+        .onError([state, range](const NetworkResult &result) {
+            postToThread([state, range, result] {
                 if (auto channel = active(state))
                 {
+                    if (retryLater(state, result, [state, range] { requestRaw(state, range); }))
+                        return;
                     if (!state->rmAnswered)
                         servicehealth::failed(servicehealth::History,
                             constructRecentMessagesUrl(state->name, 1, {}, {}), result);
@@ -302,6 +333,8 @@ void handleResponse(const State &state, bool backup, bool success, const Network
     if (!channel)
         return;
     const auto status = result.status().value_or(0);
+    if (retryLater(state, result, [state, backup] { requestHistory(state, backup); }))
+        return;
     const auto root = result.parseJson();
     const auto error = root.value("error_code").toString();
     const bool partial = error == QStringLiteral("channel_not_joined");
@@ -452,7 +485,8 @@ void requestHistory(const State &state, bool backup)
     const auto url = backup
         ? constructRecentMessagesUrl(state->name, state->limit, after, before, state->backup)
         : state->primary;
-    NetworkRequest(url).timeout(8000)
+    NetworkRequest(url).timeout(historyTimeout())
+        .attribute(noctis::PublicContentAttribute,int(noctis::PublicContentKind::History))
         .onSuccess([state, backup](const NetworkResult &result) {
             postToThread([state, backup, result] {
                 handleResponse(state, backup, true, result);

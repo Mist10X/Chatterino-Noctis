@@ -8,6 +8,7 @@
 #include "common/Common.hpp"
 #include "common/network/NetworkProxy.hpp"
 #include "common/network/NetworkRequest.hpp"
+#include "common/network/PublicContentPath.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/QLogging.hpp"
 #include "controllers/emotes/EmoteController.hpp"
@@ -518,6 +519,14 @@ ImagePtr Image::fromLinkThumbnail(const Url &url)
     return image;
 }
 
+ImagePtr Image::fromLinkOriginal(const Url &url)
+{
+    assertInGuiThread();
+    auto image = ImagePtr(new Image(url, 1.0, {}));
+    image->fullOriginal_ = true;
+    return image;
+}
+
 ImagePtr Image::fromPixmap(const QPixmap &pixmap, qreal scale)
 {
     auto image = ImagePtr(new Image(scale));
@@ -816,7 +825,7 @@ void Image::actuallyLoad(bool refreshCache)
         // use "double" to prevent int overflows
         if (double(limitedSize.width()) * double(limitedSize.height()) *
                 double(reader.imageCount()) * 4.0 >
-            double(Image::maxBytesRam))
+            double(shared->fullOriginal_ ? 64 * 1024 * 1024 : Image::maxBytesRam))
         {
             qCDebug(chatterinoImage) << "image too large in RAM";
 
@@ -872,9 +881,14 @@ void Image::actuallyLoad(bool refreshCache)
     }
     else
     {
-        NetworkRequest(this->url().string)
+        auto request = NetworkRequest(this->url().string);
+        if(this->fullOriginal_)
+            request = std::move(request).followRedirects(false);
+        else
+            request = std::move(request).cache(refreshCache);
+        std::move(request)
+            .attribute(noctis::PublicContentAttribute,this->fullOriginal_ ? int(noctis::PublicContentKind::Original) : this->retryThumbnailGatewayErrors_ ? int(noctis::PublicContentKind::Thumbnail) : 0)
             .concurrent()
-            .cache(refreshCache)
             .timeout(15000)
             .onSuccess(std::move(onSuccess))
             .onError(std::move(onError))

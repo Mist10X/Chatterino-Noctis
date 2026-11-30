@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/irc/IrcConnection2.hpp"
+#include "providers/irc/IrcHeartbeat.hpp"
 
 #include "Application.hpp"
 #include "common/Env.hpp"
@@ -114,6 +115,7 @@ IrcConnection::IrcConnection(QObject *parent)
                     this->logEvent(QStringLiteral("tcp connecting"));
                     break;
                 case QAbstractSocket::ConnectedState:
+                    this->tcpConnectedAt_ = std::chrono::steady_clock::now();
                     this->logEvent(
                         QStringLiteral("tcp connected to %1:%2")
                             .arg(socket ? socket->peerAddress().toString()
@@ -126,9 +128,12 @@ IrcConnection::IrcConnection(QObject *parent)
                         QObject::connect(ssl, &QSslSocket::encrypted, this,
                                          [this, ssl] {
                                              this->logEvent(
-                                                 QStringLiteral("tls ok (%1)")
+                                                 QStringLiteral("tls ok (%1), after %2 ms TCP")
                                                      .arg(ssl->sessionCipher()
-                                                              .name()));
+                                                              .name())
+                                                     .arg(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::steady_clock::now() -
+                                                         this->tcpConnectedAt_).count()));
                                          });
                     }
                     break;
@@ -168,7 +173,7 @@ IrcConnection::IrcConnection(QObject *parent)
 
     this->pingTimer_.setInterval(5000);
     this->pingTimer_.start();
-    this->lastPing_ = std::chrono::system_clock::now();
+    this->lastPing_ = std::chrono::steady_clock::now();
     QObject::connect(&this->pingTimer_, &QTimer::timeout, [this] {
         if (this->isConnected())
         {
@@ -177,7 +182,7 @@ IrcConnection::IrcConnection(QObject *parent)
                 this->recentlyReceivedMessage_ = false;
                 this->waitingForPong_ = false;
 
-                auto now = std::chrono::system_clock::now();
+                auto now = std::chrono::steady_clock::now();
                 auto elapsed = now - this->lastPing_;
                 if (elapsed < 3 * 5000ms)
                 {
@@ -199,12 +204,17 @@ IrcConnection::IrcConnection(QObject *parent)
 
             if (this->waitingForPong_.load())
             {
-                this->logEvent(QStringLiteral("heartbeat timed out; closing connection"));
+                const auto elapsed = std::chrono::steady_clock::now() - this->pingSentAt_;
+                if (!irc::pingExpired(elapsed))
+                    return;
+                this->logEvent(QStringLiteral("heartbeat timed out; closing connection after %1 ms")
+                    .arg(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
                 this->close();
                 this->connectionLost.invoke(true);
             }
             else
             {
+                this->pingSentAt_ = std::chrono::steady_clock::now();
                 this->sendRaw("PING " + payload);
                 this->waitingForPong_ = true;
             }
@@ -213,6 +223,8 @@ IrcConnection::IrcConnection(QObject *parent)
 
     QObject::connect(this, &Communi::IrcConnection::connected, this, [this] {
         this->reconnectTimer_.stop();
+        this->lastPing_ = std::chrono::steady_clock::now();
+        this->waitingForPong_ = false;
         this->pingTimer_.start();
     });
 
@@ -220,6 +232,13 @@ IrcConnection::IrcConnection(QObject *parent)
                      [this](Communi::IrcPongMessage *message) {
                          if (message->argument() == payload)
                          {
+                             if (this->waitingForPong_.load())
+                             {
+                                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - this->pingSentAt_);
+                                 if (elapsed >= 1000ms)
+                                     this->logEvent(QStringLiteral("delayed pong after %1 ms").arg(elapsed.count()));
+                             }
                              this->waitingForPong_ = false;
                          }
                      });
@@ -235,7 +254,9 @@ IrcConnection::IrcConnection(QObject *parent)
                          }
                          if (message->command() == "001")
                          {
-                             this->logEvent(QStringLiteral("logged in"));
+                             this->logEvent(QStringLiteral("logged in after %1 ms")
+                                 .arg(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - this->connectingAt_).count()));
                          }
                          else if (message->command() == "NOTICE" &&
                                   message->parameter(0) == "*")
@@ -306,6 +327,8 @@ void IrcConnection::logEvent(const QString &text) const
 
 void IrcConnection::open()
 {
+    this->connectingAt_ = std::chrono::steady_clock::now();
+    this->tcpConnectedAt_ = this->connectingAt_;
     this->reconnectTimer_.stop();
     this->expectConnectionLoss_ = false;
     this->waitingForPong_ = false;

@@ -7525,42 +7525,29 @@ void UserInfoPopup::loadSevenTVAvatar(const QString &userID, bool isKick,
                 return;
             }
 
-            QNetworkRequest req(url);
-
-            // We're using this manager instead of the one provided
-            // in NetworkManager, because we're on a different thread.
-            static auto *manager = createNetworkAccessManager();
-            auto *reply = manager->get(req);
-            setNetworkReplyTimeout(reply, 15000);
-            QObject::connect(reply, &QNetworkReply::finished, reply,
-                             &QObject::deleteLater);
-
-            QObject::connect(
-                reply, &QNetworkReply::finished, this,
-                [this, reply, url, filename, format, generation] {
-                    if (generation != this->seventvUserRequestGeneration_)
+            NetworkRequest(url).caller(this).timeout(15000)
+                .onSuccess([this, filename, format, generation](const NetworkResult &result) {
+                    if (generation != this->seventvUserRequestGeneration_ ||
+                        !getSettings()->displaySevenTVAnimatedProfile)
                     {
                         return;
                     }
-                    if (reply->error() == QNetworkReply::NoError)
+                    QBuffer buffer;
+                    buffer.setData(result.getData());
+                    buffer.open(QIODevice::ReadOnly);
+                    QImageReader reader(&buffer, format);
+                    if (!reader.read().isNull() &&
+                        this->saveCacheAvatar(buffer.data(), filename))
                     {
-                        QBuffer buffer;
-                        buffer.setData(reply->readAll());
-                        buffer.open(QIODevice::ReadOnly);
-                        QImageReader reader(&buffer, format);
-                        if (!reader.read().isNull() &&
-                            this->saveCacheAvatar(buffer.data(), filename))
-                        {
-                            this->setSevenTVAvatar(filename, format);
-                        }
+                        this->setSevenTVAvatar(filename, format);
                     }
-                    else
-                    {
+                })
+                .onError([this, generation](const NetworkResult &result) {
+                    if (generation == this->seventvUserRequestGeneration_)
                         qCWarning(chatterinoSeventv)
-                            << "Error fetching Profile Picture:"
-                            << reply->error();
-                    }
-                });
+                            << "Error fetching Profile Picture:" << result.error();
+                })
+                .execute();
 
             return;
         })

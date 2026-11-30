@@ -988,6 +988,40 @@ void TwitchIrcServer::anonymousMessageReceived(Communi::IrcMessage *message)
     const auto target = message->parameter(0).startsWith('#')
                             ? message->parameter(0).mid(1)
                             : QString();
+    if (command == "JOIN" && !target.isEmpty() &&
+        this->anonymousReadConnection_ &&
+        message->nick().compare(this->anonymousReadConnection_->nickName(),
+                                Qt::CaseInsensitive) == 0)
+    {
+        const auto name = target.toLower();
+        auto chan = this->getAnonymousChannelOrEmpty(name);
+        if (chan && !chan->isEmpty())
+        {
+            bool firstJoin;
+            {
+                std::lock_guard lock(this->channelMutex);
+                firstJoin = !this->anonymousJoinedChannels_.contains(name);
+                this->anonymousJoinedChannels_.insert(name);
+            }
+            if (firstJoin)
+            {
+                if (!noteTwitchReadConnected(*chan))
+                {
+                    auto connected =
+                        makeSystemMessage(uiText("connected anonymously"));
+                    connected->flags.set(MessageFlag::ConnectedMessage);
+                    chan->addMessage(connected, MessageContext::Original);
+                }
+                // The tab's guest nickname is randomly generated, rather
+                // than the shared ANONYMOUS_USERNAME of anonymous-read mode.
+                if (auto *twitch = dynamic_cast<TwitchChannel *>(chan.get()))
+                {
+                    twitch->joined.invoke();
+                }
+            }
+        }
+        return;
+    }
     if (target.isEmpty() || this->hasAnonymousTab(target))
     {
         ScopedAnonymousTwitchLookup lookup(true);
@@ -1151,36 +1185,13 @@ void TwitchIrcServer::onAnonymousReadConnected(IrcConnection *connection)
         this->anonymousJoinBucket_->send(name);
     }
 
-    auto connectedMsg = makeSystemMessage(uiText("connected anonymously"));
-    connectedMsg->flags.set(MessageFlag::ConnectedMessage);
-    auto reconnected = makeSystemMessage(uiText("reconnected anonymously"));
-    reconnected->flags.set(MessageFlag::ConnectedMessage);
-
-    for (const auto &chan : activeChannels)
-    {
-        MessagePtr last = chan->getLastMessage();
-
-        bool replaceMessage =
-            last && last->flags.has(MessageFlag::DisconnectedMessage);
-
-        if (replaceMessage)
-        {
-            chan->replaceMessage(last, reconnected);
-        }
-        else
-        {
-            chan->addMessage(connectedMsg, MessageContext::Original);
-        }
-    }
+    // The channel is not recovered until Twitch acknowledges its JOIN.
 }
 
 void TwitchIrcServer::onAnonymousDisconnected()
 {
     std::lock_guard<std::mutex> lock(this->channelMutex);
-
-    MessageBuilder b(systemMessage, uiText("anonymous disconnected"));
-    b->flags.set(MessageFlag::DisconnectedMessage);
-    auto disconnectedMsg = b.release();
+    this->anonymousJoinedChannels_.clear();
 
     for (std::weak_ptr<Channel> &weak : this->anonymousChannels.values())
     {
@@ -1190,7 +1201,7 @@ void TwitchIrcServer::onAnonymousDisconnected()
             continue;
         }
 
-        chan->addMessage(disconnectedMsg, MessageContext::Original);
+        noteTwitchReadDisconnected(*chan);
 
         if (auto *channel = dynamic_cast<TwitchChannel *>(chan.get()))
         {
@@ -1211,7 +1222,8 @@ void TwitchIrcServer::markAnonymousChannelsConnected()
             continue;
         }
 
-        if (auto *channel = dynamic_cast<TwitchChannel *>(chan.get()))
+        if (auto *channel = dynamic_cast<TwitchChannel *>(chan.get());
+            channel && this->anonymousJoinedChannels_.contains(channel->getName()))
         {
             channel->markConnected();
         }
@@ -2305,6 +2317,7 @@ ChannelPtr TwitchIrcServer::getOrAddAnonymousChannel(
                     << "[TwitchIrcServer::addAnonymousChannel]" << channelName
                     << "was destroyed";
                 this->anonymousChannels.remove(channelName);
+                this->anonymousJoinedChannels_.remove(channelName);
                 const bool hasAnonymousChannels =
                     !this->anonymousChannels.isEmpty();
 

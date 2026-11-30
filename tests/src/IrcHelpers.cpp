@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "util/IrcHelpers.hpp"
+#include "providers/irc/IrcHeartbeat.hpp"
 
 #include "Test.hpp"
 
@@ -14,6 +15,14 @@
 #include <thread>
 
 using namespace chatterino;
+
+TEST(IrcHelpers, DelayedHeartbeat)
+{
+    using namespace std::chrono_literals;
+    EXPECT_FALSE(irc::pingExpired(5s));
+    EXPECT_FALSE(irc::pingExpired(14999ms));
+    EXPECT_TRUE(irc::pingExpired(15s));
+}
 
 TEST(IrcHelpers, ParseTagString)
 {

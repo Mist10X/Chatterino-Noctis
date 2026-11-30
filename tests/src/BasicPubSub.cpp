@@ -95,8 +95,9 @@ private:
 class MyManager : public BasicPubSubManager<MyManager, MyClient>
 {
 public:
-    MyManager(QString host, size_t limit = 100)
-        : BasicPubSubManager(std::move(host), "Test")
+    MyManager(QString host, size_t limit = 100,
+              LiveUpdateRelayFactory relayFactory = {})
+        : BasicPubSubManager(std::move(host), "Test", std::move(relayFactory))
         , limit_(limit)
     {
     }
@@ -126,6 +127,15 @@ public:
         this->unsubscribe(sub);
     }
 
+    void inspectRoutes()
+    {
+        for (const auto &entry : this->clients())
+        {
+            entry.second->sendText("/URL");
+            entry.second->sendText("/HEADER x-noctis-key");
+        }
+    }
+
     std::shared_ptr<MyClient> makeClient()
     {
         return std::make_shared<MyClient>(*this, this->limit_);
@@ -147,6 +157,95 @@ void MyClient::onMessage(const QByteArray &msg)
 }
 
 }  // namespace
+
+TEST(BasicPubSub, RelayRouteSelection)
+{
+    const QUrl direct(QStringLiteral("wss://provider.example/events"));
+    std::optional<quint64> generation = 11;
+    LiveUpdateRelayRouting routing([&](int route) -> std::optional<LiveUpdateRelayDestination> {
+        if (!generation)
+        {
+            return std::nullopt;
+        }
+        return LiveUpdateRelayDestination{
+            {.url = QUrl(QStringLiteral("wss://relay%1.example/events").arg(route)),
+             .headers = {{"X-Noctis-Key", "fixture"}},
+             .requireHostnameVerification = true},
+            *generation};
+    });
+    const auto now = LiveUpdateRelayRouting::Clock::now();
+    const auto primary = routing.choose(direct, now);
+    EXPECT_EQ(primary.route, 0);
+    EXPECT_TRUE(primary.options.requireHostnameVerification);
+    routing.failed(0, generation, now);
+    EXPECT_EQ(routing.choose(direct, now).route, 1);
+    routing.failed(1, generation, now);
+    const auto ordinary = routing.choose(direct, now);
+    EXPECT_EQ(ordinary.route, -1);
+    EXPECT_EQ(ordinary.options.url, direct);
+    EXPECT_TRUE(ordinary.options.headers.empty());
+    EXPECT_EQ(routing.choose(direct, now + 31s).route, 0);
+    generation = 12;
+    EXPECT_EQ(routing.choose(direct, now).route, 0);
+    routing.failed(0, 11, now);  // a stale socket from a previous account
+    EXPECT_EQ(routing.choose(direct, now).route, 0);
+    generation.reset();
+    const auto loggedOut = routing.choose(direct, now);
+    EXPECT_EQ(loggedOut.route, -1);
+    EXPECT_FALSE(loggedOut.generation.has_value());
+    EXPECT_TRUE(loggedOut.options.headers.empty());
+}
+
+TEST(BasicPubSub, RelayRoutesMigrateAndKeepSubscription)
+{
+    mock::BaseApplication app;
+    // The sub/unsub fixture has a fixed one-second lifetime. The echo
+    // fixture remains open and lets us verify both subscriptions and route
+    // headers after each migration.
+    const QString host("wss://127.0.0.1:9050/echo?route=direct");
+    const QUrl relay("wss://127.0.0.1:9050/echo?route=relay");
+    std::optional<quint64> generation;
+    MyManager manager(host, 1, [&](int) -> std::optional<LiveUpdateRelayDestination> {
+        if (!generation)
+        {
+            return std::nullopt;
+        }
+        return LiveUpdateRelayDestination{
+            {.url = relay, .headers = {{"X-Noctis-Key", "fixture"}}}, *generation};
+    });
+    const DummySubscription first{1, "migration-first"};
+    const DummySubscription second{2, "migration-second"};
+    const auto verify = [&](int opened, bool relayed) {
+        EXPECT_EQ(manager.diag.connectionsOpened, opened);
+        EXPECT_EQ(manager.diag.connectionsClosed, opened - 2);
+        EXPECT_EQ(manager.diag.connectionsFailed, 0);
+        manager.inspectRoutes();
+        QTest::qWait(250);
+        std::vector<QString> messages;
+        while (auto msg = manager.popMessage())
+        {
+            messages.push_back(std::move(*msg));
+        }
+        EXPECT_EQ(std::ranges::count(messages, QString::fromUtf8(first.encodeSubscribe())), 1);
+        EXPECT_EQ(std::ranges::count(messages, QString::fromUtf8(second.encodeSubscribe())), 1);
+        EXPECT_EQ(std::ranges::count(messages, relayed ? QStringLiteral("/echo?route=relay")
+                                                       : QStringLiteral("/echo?route=direct")), 2);
+        EXPECT_EQ(std::ranges::count(messages, relayed ? QString("fixture") : QString()), 2);
+        EXPECT_EQ(messages.size(), 6);
+    };
+    manager.sub(first);
+    manager.sub(second);
+    QTest::qWait(700);
+    verify(2, false);
+    generation = 11;
+    QTest::qWait(2800);
+    verify(4, true);
+    generation.reset();
+    QTest::qWait(2800);
+    verify(6, false);
+    manager.stop();
+    QCoreApplication::processEvents(QEventLoop::AllEvents);
+}
 
 TEST(BasicPubSub, SubscriptionCycle)
 {

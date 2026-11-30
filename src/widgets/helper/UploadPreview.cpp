@@ -115,6 +115,7 @@ void UploadPreview::apply(const ImageUploadUpdate &update)
         case Kind::Started: {
             QPixmap pixmap;
             pixmap.loadFromData(update.imageData);
+            this->pendingOriginal_ = qint64(pixmap.width()) * pixmap.height() * 4 <= 64LL * 1024 * 1024 ? pixmap : QPixmap{};
             // Keep enough real pixels for the expanded preview at 200% DPI.
             const QSize maxSize(1280, 1280);
             this->pendingThumbnail_ =
@@ -150,9 +151,11 @@ void UploadPreview::apply(const ImageUploadUpdate &update)
             if (!this->pendingThumbnail_.isNull() && !update.link.isEmpty())
             {
                 imagepreview::rememberUpload(
-                    update.link, Image::fromPixmap(this->pendingThumbnail_));
+                    update.link, Image::fromPixmap(this->pendingThumbnail_),
+                    this->pendingOriginal_.isNull() ? ImagePtr{} : Image::fromPixmap(this->pendingOriginal_));
             }
             this->pendingThumbnail_ = {};
+            this->pendingOriginal_ = {};
             this->link_ = update.link;
             this->delete_->setEnabled(true);
             this->delete_->setVisible(!update.deletionLink.isEmpty());
@@ -165,6 +168,7 @@ void UploadPreview::apply(const ImageUploadUpdate &update)
             break;
         case Kind::Failed:
             this->pendingThumbnail_ = {};
+            this->pendingOriginal_ = {};
             this->close();
             break;
     }

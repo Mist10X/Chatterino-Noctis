@@ -240,6 +240,7 @@ private:
 
     QMap<QString, std::weak_ptr<Channel>> channels;
     QMap<QString, std::weak_ptr<Channel>> anonymousChannels;
+    QSet<QString> anonymousJoinedChannels_;
     /// Normal channels read through the anonymous connection (see above).
     QSet<QString> bannedChatChannels_;
     std::mutex channelMutex;

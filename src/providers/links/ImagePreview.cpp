@@ -34,6 +34,12 @@ QCache<QString, ImagePtr> &uploads()
     return value;
 }
 
+QCache<QString, ImagePtr> &originals()
+{
+    static QCache<QString, ImagePtr> value(64);  // MiB, on-demand viewer only
+    return value;
+}
+
 QSet<QString> &deleted()
 {
     static QSet<QString> value;
@@ -218,6 +224,46 @@ ImagePtr cachedUpload(const QString &url)
     return uploaded ? *uploaded : nullptr;
 }
 
+ImagePtr cachedOriginal(const QString &url)
+{
+    const auto *image = originals().object(key(url));
+    return image ? *image : nullptr;
+}
+
+QString originalImageUrl(const QString &link, const QString &thumbnail)
+{
+    const QUrl proxy(thumbnail, QUrl::StrictMode);
+    const QString prefix = QStringLiteral("/chatterino/thumbnail/");
+    QString target;
+    if (proxy.scheme() == u"https" && proxy.host() == u"braize.pajlada.com" &&
+        proxy.userInfo().isEmpty() && !proxy.hasQuery() && !proxy.hasFragment() &&
+        (proxy.port() == -1 || proxy.port() == 443))
+    {
+        const auto encoded = proxy.path(QUrl::FullyEncoded);
+        if (encoded.startsWith(prefix))
+            target = QUrl::fromPercentEncoding(encoded.sliced(prefix.size()).toUtf8());
+    }
+    for (const auto &candidate : {target, link})
+    {
+        const QUrl url(candidate, QUrl::StrictMode);
+        if (!url.isValid() || url.scheme() != u"https" || url.host() != u"olrite.lol" ||
+            url.hasQuery() || url.hasFragment() || !url.userInfo().isEmpty() ||
+            (url.port() != -1 && url.port() != 443))
+            continue;
+        static const QRegularExpression post(QStringLiteral(R"(\A/(?:i/|api/files/)?([A-Fa-f0-9]{8,64})\z)"));
+        static const QRegularExpression thumb(QStringLiteral(R"(\A/thumb/([A-Fa-f0-9]{8,64})/[0-9]{1,5}\.webp\z)"));
+        auto match = post.match(url.path(QUrl::FullyEncoded));
+        if (!match.hasMatch()) match = thumb.match(url.path(QUrl::FullyEncoded));
+        if (match.hasMatch())
+        {
+            const auto original = QStringLiteral("https://olrite.lol/api/files/") + match.captured(1);
+            if (original != thumbnail)
+                return original;
+        }
+    }
+    return {};
+}
+
 ImagePtr getOrRequest(LinkInfo &info)
 {
     const auto k = key(info.originalUrl());
@@ -245,6 +291,7 @@ void forget(const QString &url)
     const auto k = key(url);
     deleted().insert(k);
     uploads().remove(k);
+    originals().remove(k);
     scheduleRelayout();
 }
 
@@ -253,7 +300,7 @@ bool wasDeleted(const QString &url)
     return !deleted().isEmpty() && deleted().contains(key(url));
 }
 
-void rememberUpload(const QString &url, ImagePtr thumbnail)
+void rememberUpload(const QString &url, ImagePtr thumbnail, ImagePtr original)
 {
     const auto k = key(url);
     if (!thumbnail)
@@ -265,6 +312,14 @@ void rememberUpload(const QString &url, ImagePtr thumbnail)
     constexpr qint64 mib = 1024 * 1024;
     const auto cost = std::max<qint64>(1, (bytes + mib - 1) / mib);
     uploads().insert(k, new ImagePtr(std::move(thumbnail)), cost);
+    originals().remove(k);
+    if (original)
+    {
+        const auto originalBytes = qint64(original->width()) * original->height() * 4;
+        const auto originalCost = std::max<qint64>(1, (originalBytes + mib - 1) / mib);
+        if (originalCost <= originals().maxCost())
+            originals().insert(k, new ImagePtr(std::move(original)), originalCost);
+    }
     scheduleRelayout();
 }
 

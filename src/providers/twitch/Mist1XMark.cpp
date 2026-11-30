@@ -6,6 +6,7 @@
 
 #include "Application.hpp"
 #include "common/Mist1XVersion.hpp"
+#include "common/UiLanguage.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "controllers/accounts/AccountController.hpp"
@@ -287,33 +288,119 @@ void fetchIds()
         .execute();
 }
 
+// All state belongs to the GUI thread. Ignore completions and timers from
+// an earlier account (including opting out while a request is in flight).
+struct HelloState {
+    QString uid;
+    quint64 generation = 0;
+    int failures = 0;
+    bool inFlight = false;
+    bool retryQueued = false;
+    bool confirmed = false;
+};
+
+HelloState helloState;
+
+void sayHello();
+
+void finishHello(quint64 generation, bool success)
+{
+    auto &state = helloState;
+    if (generation != state.generation)
+        return;
+    state.inFlight = false;
+    if (success)
+    {
+        state.failures = 0;
+        state.confirmed = true;
+        return;
+    }
+    if (state.retryQueued || !QCoreApplication::instance())
+        return;
+    const int delay = 1000 * (1 << qMin(state.failures, 5));
+    state.failures = qMin(state.failures + 1, 5);
+    state.retryQueued = true;
+    QTimer::singleShot(delay, QCoreApplication::instance(), [generation] {
+        if (generation != helloState.generation)
+            return;
+        helloState.retryQueued = false;
+        sayHello();
+    });
+}
+
+void sendHello(quint64 generation, const QJsonObject &body, int route)
+{
+    const auto &state = helloState;
+    if (generation != state.generation || !state.inFlight)
+        return;
+    // Alternate transport to the very same directory. It does not create a
+    // server access application or transmit any Twitch credentials.
+    const auto url = route == 0 ? serviceUrl() + QStringLiteral("/v1/hello")
+        : route == 1 ? QStringLiteral("https://fast-yak-7698.a.tuna.free/client/directory")
+                     : QStringLiteral("https://womanly-calm-fossa.cloudpub.ru/client/directory");
+    const auto complete = [generation, body, route](bool success) {
+        if (generation != helloState.generation)
+            return;
+        if (!success && route < 2)
+            sendHello(generation, body, route + 1);
+        else
+            finishHello(generation, success);
+    };
+    NetworkRequest(url, NetworkRequestType::Post)
+        .json(body)
+        .hideRequestBody()
+        .attribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual)
+        .attribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual)
+        .attribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual)
+        .followRedirects(false)
+        .timeout(route == 0 ? 5000 : 8000)
+        .onSuccess([complete](const NetworkResult &result) {
+            complete(result.parseJson().value("ok").toBool());
+        })
+        .onError([complete](const NetworkResult &) {
+            complete(false);
+        })
+        .execute();
+}
+
 void sayHello()
 {
     auto *app = tryGetApp();
-    if (app == nullptr || !getSettings()->mist1xShareId)
+    const auto account = app && getSettings()->mist1xShareId
+                             ? app->getAccounts()->twitch.getCurrent() : nullptr;
+    const auto uid = account && !account->isAnon() ? account->getUserId() : QString{};
+    auto &state = helloState;
+    if (state.uid != uid)
     {
-        return;
+        state = HelloState{uid, state.generation + 1};
     }
-    auto account = app->getAccounts()->twitch.getCurrent();
-    if (!account || account->isAnon() || account->getUserId().isEmpty())
-    {
+    if (uid.isEmpty() || state.inFlight || state.retryQueued)
         return;
-    }
+    state.inFlight = true;
     // only the Twitch ID, login and version: no token
-    NetworkRequest(serviceUrl() + QStringLiteral("/v1/hello"),
-                   NetworkRequestType::Post)
-        .json(QJsonObject{
-            {"id", account->getUserId()},
-            {"login", account->getUserName().toLower()},
-            {"version", QStringLiteral(MIST1X_VERSION)},
-        })
-        .timeout(15000)
-        .execute();
+    sendHello(state.generation, QJsonObject{
+        {"id", account->getUserId()},
+        {"login", account->getUserName().toLower()},
+        {"version", QStringLiteral(MIST1X_VERSION)},
+    }, 0);
     // you have the badge yourself right away
     remember(account->getUserId());
 }
 
 }  // namespace
+
+QString registrationStatus()
+{
+    if (!getSettings()->mist1xShareId)
+        return uiText("Noctis directory: sharing disabled");
+    if (helloState.uid.isEmpty())
+        return uiText("Noctis directory: sign in to Twitch");
+    if (helloState.confirmed)
+        return uiText("Noctis directory: registration confirmed");
+    if (helloState.failures)
+        return uiText("Noctis directory: waiting for connection, retrying");
+    return uiText("Noctis directory: registering");
+}
 
 void startOnline()
 {
@@ -330,14 +417,9 @@ void startOnline()
         sayHello();
     });
     hello->start(HELLO_EVERY_MS);
-    getSettings()->mist1xShareId.connect([](bool enabled) {
-        if (enabled)
-            sayHello();
-    }, false);
+    getSettings()->mist1xShareId.connect([](bool) { sayHello(); }, false);
     std::ignore = app->getAccounts()->twitch.currentUserChanged.connect([] {
-        QTimer::singleShot(2000, QCoreApplication::instance(), [] {
-            sayHello();
-        });
+        sayHello();
     });
 }
 

@@ -17,6 +17,7 @@
 #include "singletons/Settings.hpp"
 
 #include <QCoreApplication>
+#include <QCheckBox>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
@@ -25,10 +26,12 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScrollArea>
 #include <QUrl>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QVersionNumber>
 
@@ -265,7 +268,7 @@ void showNoctisServerIntro(QWidget *parent)
 {
 #ifdef NOCTIS_PUBLIC_RELAY
     const auto markerPath = QDir(getApp()->getPaths().miscDirectory)
-                                .filePath(QStringLiteral("noctis-server-intro-211"));
+                                .filePath(QStringLiteral("noctis-server-intro-213"));
     if (QFileInfo::exists(markerPath))
     {
         return;
@@ -278,13 +281,34 @@ void showNoctisServerIntro(QWidget *parent)
             marker.commit();
         }
     };
-    if (noctis::hasPublicServerRequest())
+    if (noctis::hasPublicServerRequest() ||
+        getSettings()->noctisAutoServerApplication)
     {
         remember();
         return;
     }
 
+    showNoctisServerAccess(parent);
+    remember();
+#else
+    Q_UNUSED(parent);
+#endif
+}
+
+void showNoctisServerAccess(QWidget *parent)
+{
+#ifdef NOCTIS_PUBLIC_RELAY
+    static QPointer<QDialog> existing;
+    if (existing)
+    {
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+
     auto *dialog = new QDialog(parent);
+    existing = dialog;
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setObjectName("NoctisServerIntro");
     dialog->setWindowTitle(uiText("Noctis Server"));
@@ -306,16 +330,32 @@ QPushButton:hover { background: palette(highlight); color: palette(highlighted-t
     titleFont.setWeight(QFont::DemiBold);
     title->setFont(titleFont);
     layout->addWidget(title);
-    auto *description = new QLabel(uiText("Noctis Server is in testing. To use 7TV without a VPN, sign in to Twitch in Noctis, then open Settings → Emotes and badges → Noctis Server → Request access to Noctis Server. Access is granted after manual approval."));
+    auto *description = new QLabel(uiText("Noctis Server helps load 7TV, chat history and link previews without a VPN. Access requires manual approval. You can allow Noctis to submit an application automatically when you sign in and participate in the users list."));
     description->setWordWrap(true);
     description->setMaximumWidth(int(425 * scale));
     layout->addWidget(description);
-    auto *done = new QPushButton(uiText("Got it"));
+    auto *status = new QLabel(noctis::publicServerStatus(), dialog);
+    status->setWordWrap(true);
+    status->setMaximumWidth(int(425 * scale));
+    layout->addWidget(status);
+    auto *automatic = new QCheckBox(uiText("Automatically request Noctis Server access"), dialog);
+    automatic->setChecked(getSettings()->noctisAutoServerApplication);
+    QObject::connect(automatic, &QCheckBox::toggled, dialog, [](bool checked) {
+        getSettings()->noctisAutoServerApplication.setValue(checked);
+    });
+    layout->addWidget(automatic);
+    auto *refresh = new QTimer(dialog);
+    QObject::connect(refresh, &QTimer::timeout, dialog, [status, automatic] {
+        status->setText(noctis::publicServerStatus());
+        if (automatic->isChecked() != getSettings()->noctisAutoServerApplication.getValue())
+            automatic->setChecked(getSettings()->noctisAutoServerApplication);
+    });
+    refresh->start(1000);
+    auto *done = new QPushButton(uiText("Close"));
     QObject::connect(done, &QPushButton::clicked, dialog, &QDialog::accept);
     layout->addWidget(done, 0, Qt::AlignRight);
     dialog->show();
     dialog->raise();
-    remember();
 #else
     Q_UNUSED(parent);
 #endif
