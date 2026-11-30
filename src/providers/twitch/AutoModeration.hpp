@@ -24,6 +24,10 @@ void openAutoModeration(QWidget *parent,
                         std::function<QWidget *(QWidget *)> commandPage = {});
 void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
                                   const QString &author, const QString &text);
+void observeAutoModerationHeldMessage(TwitchChannel &channel,
+                                      const QString &room, const QString &sender,
+                                      const QString &author, const QString &messageId,
+                                      const QString &text, qint64 heldAt, qint64 eventAt);
 void observeAutoModerationTimeout(TwitchChannel &channel, Communi::TagsRef tags);
 void invalidateAutoModerationTimeouts(TwitchChannel &channel);
 } // namespace chatterino

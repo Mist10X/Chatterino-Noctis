@@ -58,6 +58,62 @@ TEST(AutoModeration, LiteralWordsAndRewardRouting)
     c.enabled=false;
     EXPECT_FALSE(match(c,"@example",other));
 }
+TEST(AutoModeration, WordModesRespectUnicodeBoundariesAndLegacyEncoding)
+{
+    Config c{"111",true,false,{},{{Kind::Words,"p",{},600,"",true,WordDeleteAction,{}}}};
+    EXPECT_TRUE(match(c,"apple",{})); // unchanged legacy substring behavior
+    c.rules[0].matchMode=MatchMode::WholeWord;
+    for (const auto &text : {"p","P","hello p!","(p)","p?"})
+        EXPECT_TRUE(match(c,QString::fromLatin1(text),{})) << text;
+    for (const auto &text : {"apple","pp","p2","_p","p_name","p2p"})
+        EXPECT_FALSE(match(c,QString::fromLatin1(text),{})) << text;
+    EXPECT_FALSE(match(c,QStringLiteral("pривет"),{}));
+    EXPECT_FALSE(match(c,QStringLiteral("p\u0301"),{}));
+    auto encoded=encode(c);
+    const auto rule=encoded["rules"].toArray().first().toObject();
+    EXPECT_FALSE(rule["enabled"].toBool(true));
+    EXPECT_FALSE(rule["moduleEnabled"].toBool(true));
+    EXPECT_TRUE(rule["matchEnabled"].toBool());
+    const auto decoded=decode(encoded);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->rules[0].matchMode,MatchMode::WholeWord);
+    EXPECT_TRUE(decoded->rules[0].enabled);
+    EXPECT_FALSE(match(*decoded,"apple",{}));
+    c.rules[0].matchMode=MatchMode::Exact;
+    EXPECT_TRUE(match(c," P ",{}));
+    EXPECT_FALSE(match(c,"p!",{}));
+    EXPECT_FALSE(match(c,"say p",{}));
+    c.rules[0].matchMode=MatchMode::AllWords;
+    c.rules[0].trigger="p test";
+    EXPECT_TRUE(match(c,"TEST, then p!",{}));
+    EXPECT_FALSE(match(c,"test apple",{}));
+    EXPECT_FALSE(match(c,"testing p",{}));
+    EXPECT_FALSE(match(c,"p",{}));
+    EXPECT_FALSE(match(c,"p test","313969fe-cc9f-4a0a-83c6-172acbd96957"));
+    c.rules[0].enabled=false;
+    EXPECT_FALSE(decode(encode(c))->rules[0].enabled);
+}
+TEST(AutoModeration, HeldTimestampPreservesMillisecondPrecision)
+{
+    const auto held=heldTimestamp("2025-02-28T16:15:15.008668809Z");
+    EXPECT_TRUE(held.isValid());
+    EXPECT_EQ(held.time().msec(),8);
+    EXPECT_EQ(heldTimestamp("2025-02-28T16:15:15Z").time().msec(),0);
+    EXPECT_FALSE(heldTimestamp("2025-02-28T16:15:15").isValid());
+    EXPECT_FALSE(heldTimestamp("invalid").isValid());
+}
+TEST(AutoModeration, HeldMessageSkipsInapplicableChatRules)
+{
+    const Config c{"111",true,false,{},{
+        {Kind::Words,"test",{},60,"",true},
+        {Kind::Words,"test word",{},60,"",true,WordDeleteAction,{}},
+        {Kind::Words,"word",{},60,"",true,WordBanAction,{},MatchMode::WholeWord}
+    }};
+    const auto result=match(c,"test word",{},nullptr,"held");
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(isWordBan(*result));
+    EXPECT_FALSE(isWordBan(*match(c,"test word",{})));
+}
 TEST(AutoModeration, ValidatesNicknameRolesAndFiniteTimeout)
 {
     EXPECT_EQ(login("  @ExAmPlE_1 "), "example_1");

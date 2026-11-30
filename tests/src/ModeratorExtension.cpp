@@ -82,7 +82,7 @@ TEST(ModeratorExtension, RejectsUntrustedAndIncompatiblePackages)
     FixtureSigner signer,other;
     Store store({},signer.pub);
     EXPECT_EQ(store.offer(other.envelope(fixture(1))),Store::Result::Rejected);
-    auto bad=fixture(1);bad["host_api"]=3;
+    auto bad=fixture(1);bad["host_api"]=4;
     EXPECT_EQ(store.offer(signer.envelope(bad)),Store::Result::Rejected);
     bad=fixture(2);bad["allowed_twitch_ids"]=QJsonArray{"999"};
     EXPECT_EQ(store.offer(signer.envelope(bad)),Store::Result::Rejected);
@@ -171,4 +171,178 @@ TEST(ModeratorExtension, V2RejectsUnknownExpressionsAndDuplicateLayout)
     EXPECT_TRUE(claimReplyEvent("fixture-room","fixture-id"));
     EXPECT_FALSE(claimReplyEvent("fixture-room","fixture-id"));
     EXPECT_TRUE(claimReplyEvent("another-room","fixture-id"));
+}
+
+TEST(ModeratorExtension, V3SignedModesAndEventActionsUpdateWithoutChangingRules)
+{
+    using namespace chatterino::automoderation;
+    FixtureSigner signer;
+    auto first=fixture(5);
+    first["host_api"]=3;
+    const auto exact=QJsonDocument::fromJson(R"({
+        "id":"exact-case","title":{"en":"Exact case","ru":"Точный регистр"},
+        "condition":{"eq":[{"trim":[{"event":"message"}]},{"trim":[{"event":"trigger"}]}]}
+    })").object();
+    first["word_matchers"]=QJsonArray{exact};
+    const auto held=QJsonDocument::fromJson(R"({
+        "id":"held-ban","title":{"en":"Held ban","ru":"Бан за AutoMod"},
+        "sources":["held"],"fields":[],"program":{"operation":"ban"}
+    })").object();
+    first["reward_actions"]=QJsonArray{held};
+    auto next=first;
+    next["revision"]=6;
+    const auto any=QJsonDocument::fromJson(R"({
+        "id":"any-word","title":{"en":"Any word","ru":"Любое слово"},
+        "condition":{"any-word":[{"event":"message"},{"event":"trigger"}]}
+    })").object();
+    const auto del=QJsonDocument::fromJson(R"({
+        "id":"delete-rule","title":{"en":"Delete","ru":"Удалить"},
+        "sources":["message"],"fields":[],"program":{"operation":"delete"}
+    })").object();
+    next["word_matchers"]=QJsonArray{exact,any};
+    next["reward_actions"]=QJsonArray{held,del};
+    QTemporaryDir folder;
+    ASSERT_TRUE(folder.isValid());
+    Store store(folder.filePath("extension.json"),signer.pub);
+    ASSERT_EQ(store.offer(signer.envelope(first)),Store::Result::Activated);
+    ASSERT_TRUE(store.active().wordMatcher("exact-case"));
+    EXPECT_FALSE(store.active().wordMatcher("any-word"));
+    Config c{"100",true,true,{},{{Kind::Words,"p",{},600,{},true,
+        "held-ban",{},MatchMode::Substring,"exact-case"}}};
+    const auto saved=encode(c);
+    const auto row=saved["rules"].toArray().first().toObject();
+    EXPECT_FALSE(row["enabled"].toBool(true));
+    EXPECT_FALSE(row["moduleEnabled"].toBool(true));
+    EXPECT_TRUE(row["matcherEnabled"].toBool());
+    ASSERT_TRUE(decode(saved));
+    EXPECT_EQ(encode(*decode(saved)),saved);
+    EXPECT_TRUE(match(c," p ",{},&store.active(),"held"));
+    EXPECT_FALSE(match(c,"P",{},&store.active(),"held"));
+    EXPECT_FALSE(match(c,"p",{},&store.active(),"message"));
+    EXPECT_FALSE(match(c,"p",{})); // missing bundle never falls back
+    const auto heldAction=store.active().rewardAction("held-ban");
+    ASSERT_TRUE(heldAction);
+    const auto decision=decide(*heldAction,{},{{"source","held"}});
+    ASSERT_TRUE(decision);
+    EXPECT_EQ(decision->operation,Operation::Ban);
+    EXPECT_FALSE(decide(*heldAction,{},{{"source","reward"}}));
+    store.beginUi();
+    EXPECT_EQ(store.offer(signer.envelope(next)),Store::Result::Deferred);
+    EXPECT_FALSE(store.active().wordMatcher("any-word"));
+    store.endUi();
+    ASSERT_EQ(store.active().revision,6);
+    EXPECT_EQ(store.active().hostApi,3);
+    auto legacyTrack=fixture(9);
+    legacyTrack["host_api"]=2;
+    EXPECT_EQ(store.offer(signer.envelope(legacyTrack)),Store::Result::Rejected);
+    EXPECT_EQ(store.active().revision,6);
+    EXPECT_TRUE(store.active().wordMatcher("any-word"));
+    EXPECT_EQ(encode(c),saved);
+    const auto newAction=store.active().rewardAction("delete-rule");
+    ASSERT_TRUE(newAction);
+    const auto deletion=decide(*newAction,{},{{"source","message"}});
+    ASSERT_TRUE(deletion);
+    EXPECT_EQ(deletion->operation,Operation::DeleteMessage);
+    EXPECT_FALSE(decide(*newAction,{},{{"source","held"}}));
+    c.rules[0].moduleMatcher="any-word";
+    c.rules[0].moduleAction="delete-rule";
+    c.rules[0].trigger="p ping";
+    EXPECT_TRUE(match(c,"hello p!",{},&store.active()));
+    EXPECT_FALSE(match(c,"apple apples",{},&store.active()));
+    auto removed=next;
+    removed["revision"]=7;
+    removed["word_matchers"]=QJsonArray{exact};
+    EXPECT_EQ(store.offer(signer.envelope(removed)),Store::Result::Activated);
+    EXPECT_FALSE(match(c,"p",{},&store.active()));
+    EXPECT_EQ(decode(encode(c))->rules[0].moduleMatcher,"any-word");
+    Store reopened(folder.filePath("extension.json"),signer.pub);
+    EXPECT_EQ(reopened.active().revision,7);
+    EXPECT_EQ(reopened.offer(signer.envelope(next)),Store::Result::Rejected);
+}
+
+TEST(ModeratorExtension, V3RejectsUnsafeOrUnboundedMatcherAndActionDefinitions)
+{
+    FixtureSigner signer;
+    auto spec=fixture(5);
+    spec["host_api"]=3;
+    auto matcher=QJsonObject{{"id","bad"},{"title",QJsonObject{{"en","Bad"},{"ru","Ошибка"}}},
+                            {"condition",true}};
+    spec["word_matchers"]=QJsonArray{matcher};
+    EXPECT_FALSE(verify(signer.envelope(spec),signer.pub));
+    matcher["condition"]=QJsonObject{{"open-file",QJsonArray{QJsonObject{{"event","message"}},QJsonObject{{"event","trigger"}}}}};
+    spec["word_matchers"]=QJsonArray{matcher};
+    EXPECT_FALSE(verify(signer.envelope(spec),signer.pub));
+    matcher["condition"]=QJsonObject{{"eq",QJsonArray{QJsonObject{{"event","message"}},QJsonObject{{"event","trigger"}}}}};
+    spec["word_matchers"]=QJsonArray{matcher,matcher};
+    EXPECT_FALSE(verify(signer.envelope(spec),signer.pub));
+    spec["word_matchers"]=QJsonArray{matcher};
+    spec["host_api"]=2;
+    EXPECT_FALSE(verify(signer.envelope(spec),signer.pub));
+    spec["host_api"]=3;
+    auto action=QJsonDocument::fromJson(R"({
+        "id":"bad-source","title":{"en":"Bad","ru":"Ошибка"},
+        "sources":["held","reward","message"],"fields":[],"program":{"operation":"delete"}
+    })").object();
+    spec["reward_actions"]=QJsonArray{action};
+    const auto bundle=verify(signer.envelope(spec),signer.pub);
+    ASSERT_TRUE(bundle);
+    const auto safeAction=bundle->rewardAction("bad-source");
+    ASSERT_TRUE(safeAction);
+    EXPECT_FALSE(decide(*safeAction,{},{{"source","held"}}));
+    EXPECT_FALSE(decide(*safeAction,{},{{"source","reward"}}));
+    action["program"]=QJsonObject{{"operation","ban"}};
+    spec["reward_actions"]=QJsonArray{action};
+    const auto ban=verify(signer.envelope(spec),signer.pub);
+    ASSERT_TRUE(ban);
+    EXPECT_FALSE(decide(*ban->rewardAction("bad-source"),{},{{"source","reward"}}));
+}
+
+TEST(ModeratorExtension, V3ModerationPackageUsesExistingModesAndHeldAction)
+{
+    using namespace chatterino::automoderation;
+    const auto path=qEnvironmentVariable("NOCTIS_MODERATION_PACKAGE");
+    if(path.isEmpty())GTEST_SKIP()<<"Local signed moderation package not provided";
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto envelope=file.readAll();
+    QTemporaryDir profile;
+    ASSERT_TRUE(profile.isValid());
+    Store store(profile.filePath("extension.json"),ownerKey());
+    ASSERT_EQ(store.offer(envelope),Store::Result::Activated);
+    const auto &bundle=store.active();
+    EXPECT_EQ(bundle.hostApi,3);
+    EXPECT_EQ(bundle.revision,7);
+    EXPECT_EQ(bundle.version,"3.2.0");
+    EXPECT_TRUE(bundle.wordMatchers.isEmpty()); // avoid duplicate built-in modes
+    for(const auto key:{"word_substring","word_whole","word_exact","word_all","word_ban","word_hint"})
+        EXPECT_TRUE(bundle.labels.contains(key));
+    EXPECT_TRUE(bundle.rewardAction("random-timeout-1-3-min"));
+    EXPECT_TRUE(bundle.rewardAction("adaptive-reward"));
+    const auto action=bundle.rewardAction("held-only-ban");
+    ASSERT_TRUE(action);
+    const auto outcome=decide(*action,{},{{"source","held"}});
+    ASSERT_TRUE(outcome);
+    EXPECT_EQ(outcome->operation,Operation::Ban);
+    EXPECT_FALSE(decide(*action,{},{{"source","message"}}));
+    EXPECT_FALSE(decide(*action,{},{{"source","reward"}}));
+    const auto check=[&](MatchMode mode,QString trigger,QString yes,QString no){
+        const Config config{"42",true,true,{},{
+            {Kind::Words,trigger,{},600,{},true,"held-only-ban",{},mode}
+        }};
+        const auto encoded=encode(config);
+        EXPECT_TRUE(match(config,yes,{},&bundle,"held"));
+        EXPECT_FALSE(match(config,no,{},&bundle,"held"));
+        EXPECT_FALSE(match(config,yes,{},&bundle,"message"));
+        EXPECT_FALSE(match(config,yes,"some-reward",&bundle,"held"));
+        EXPECT_EQ(encode(config),encoded);
+        const auto saved=decode(encoded);
+        ASSERT_TRUE(saved);
+        EXPECT_EQ(encode(*saved),encoded);
+    };
+    check(MatchMode::Substring,"abc","x ABC y","ab");
+    check(MatchMode::WholeWord,"p","hello P!","apple");
+    check(MatchMode::Exact,"hello","HELLO","hello world");
+    check(MatchMode::AllWords,"давно пузатую смотрите","смотрите ли пузатую давно?","давно смотрите");
+    const Store restarted(profile.filePath("extension.json"),ownerKey());
+    EXPECT_EQ(restarted.active().digest,bundle.digest);
 }

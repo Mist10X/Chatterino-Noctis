@@ -222,13 +222,15 @@ struct Intent {
     qint64 at;
     int moduleRevision;
     QString message, buyer;
+    bool held = false;
 };
 bool proceed(const Intent &i)
 {
     if (!i.state->healthy || activeUid() != i.state->uid ||
         i.generation != i.state->generation ||
         !freshEvent(i.at, QDateTime::currentMSecsSinceEpoch()) ||
-        (!i.rule.moduleAction.isEmpty() && i.moduleRevision!=moderatorextension::active().revision))
+        ((!i.rule.moduleAction.isEmpty() || !i.rule.moduleMatcher.isEmpty()) &&
+         i.moduleRevision!=moderatorextension::active().revision))
         return false;
     const auto c = i.state->configs.value(i.channel);
     if (!c.enabled || c.roomId != i.room) return false;
@@ -257,28 +259,19 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
         finish(i.state,i.event,"Protected or excluded target"); return;
     }
     using moderatorextension::Operation;
-    const bool permanentBan = isWordBan(i.rule);
-    const bool deleteMessage = isWordDelete(i.rule);
-    const auto messageId = i.event.mid(i.room.size()+1);
-    // The Helix endpoint without a message ID deletes the entire chat.
-    // Never send an empty, truncated or non-message identifier.
-    if (deleteMessage && (!rewardId(messageId) || messageId == "00000000-0000-0000-0000-000000000000"))
-    {
-        finish(i.state,i.event,"Invalid message ID");
-        return;
-    }
     moderatorextension::Decision decision{
+        isWordBan(i.rule)?Operation::Ban:isWordDelete(i.rule)?Operation::DeleteMessage:
         i.rule.kind==Kind::RewardUntimeout?Operation::Untimeout:Operation::Timeout,
         i.rule.seconds,{}};
     if(prepared)
         decision=*prepared;
-    else if(!i.rule.moduleAction.isEmpty() && !permanentBan && !deleteMessage)
+    else if(!i.rule.moduleAction.isEmpty() && !isWordBan(i.rule) && !isWordDelete(i.rule))
     {
         const auto profile=moderatorextension::active().rewardAction(i.rule.moduleAction);
         const auto result=profile?moderatorextension::decide(*profile,i.rule.moduleParameters,
-            QJsonObject{{"source",i.rule.kind==Kind::Words?"message":"reward"},
+            QJsonObject{{"source",i.held?"held":i.rule.kind==Kind::Words?"message":"reward"},
                          {"message",i.message.left(500)},{"target",i.targetLogin},
-                         {"channel",i.channel},{"buyer",i.buyer}}):std::nullopt;
+                         {"channel",i.channel},{"buyer",i.buyer},{"trigger",i.rule.trigger}}):std::nullopt;
         if(!result){finish(i.state,i.event,"Module action unavailable");return;}
         decision=*result;
         if(decision.operation==Operation::Skip){finish(i.state,i.event,"Module condition did not match");return;}
@@ -287,9 +280,22 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
             {
                 if(decision.operation==Operation::Timeout)entry["duration"]=decision.seconds;
                 if(decision.operation==Operation::Reply)entry["reply"]=decision.reply;
+                if(decision.operation==Operation::Ban)entry["wordBan"]=true;
+                if(decision.operation==Operation::DeleteMessage)entry["wordDelete"]=true;
                 break;
             }
     }
+    const bool permanentBan=decision.operation==Operation::Ban;
+    const bool deleteMessage=decision.operation==Operation::DeleteMessage;
+    // The host, not a downloaded definition, decides which operations are
+    // safe on each event type. No redirected target, no action chain.
+    if ((i.rule.kind!=Kind::Words && (permanentBan || deleteMessage)) ||
+        (i.held && !permanentBan && decision.operation!=Operation::Timeout))
+    { finish(i.state,i.event,"Module action unavailable"); return; }
+    const auto messageId=i.event.mid(i.room.size()+1);
+    // The Helix endpoint without a message ID deletes the entire chat.
+    if(deleteMessage && (!rewardId(messageId) || messageId=="00000000-0000-0000-0000-000000000000"))
+    { finish(i.state,i.event,"Invalid message ID"); return; }
     const bool untimeout = decision.operation==Operation::Untimeout;
     const auto evidence=i.state->timeouts.value(tk);
     if (untimeout && (!observedChannel || evidence.source.lock()!=observedChannel ||
@@ -301,13 +307,13 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
     // never have sent a message in this session, so request the channel's
     // public role roster once instead of treating the missing evidence as a
     // permanent failure. Keep all known protected-role observations.
-    if (decision.operation==Operation::Timeout && !roleSnapshotConfirmed &&
-        (known.seenAt <= 0 || now - known.seenAt > 30 * 60 * 1000 ||
+    if ((decision.operation==Operation::Timeout || permanentBan || deleteMessage) && !roleSnapshotConfirmed &&
+        (i.held || known.seenAt <= 0 || now - known.seenAt > 30 * 60 * 1000 ||
          known.login != targetLogin))
     {
         // A successful Twitch user lookup must explicitly report an ordinary
         // global account type before a channel roster can establish eligibility.
-        if (i.rule.kind==Kind::Words || !accountType || !accountType->isEmpty())
+        if ((i.rule.kind==Kind::Words && !i.held) || !accountType || !accountType->isEmpty())
         { finish(i.state,i.event,"Target role could not be confirmed"); return; }
         auto resolved=std::make_shared<bool>(false);
         const auto succeeded=[i,targetId,targetLogin,accountType,decision,resolved]
@@ -480,7 +486,8 @@ void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
     const auto key = room + u'/' + event;
     if (!c.enabled || s->keys.contains(key) || s->skipped.contains(key)) return;
     const auto reward = tags.getOrEmpty("custom-reward-id");
-    const auto rule = match(c,text,reward);
+    const auto &bundle=moderatorextension::active();
+    const auto rule = match(c,text,reward,&bundle);
     if (!rule) return;
     if (s->lastAction.isValid() && !s->lastAction.hasExpired(1000))
     {
@@ -496,7 +503,7 @@ void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
     if (!reserve(*s,key,channel.getName(),*rule,target,"Pending action")) return;
     if (target.isEmpty())
     { finish(s,key,"Invalid target login"); return; }
-    const int moduleRevision=rule->moduleAction.isEmpty()?0:moderatorextension::active().revision;
+    const int moduleRevision=rule->moduleAction.isEmpty() && rule->moduleMatcher.isEmpty()?0:bundle.revision;
     const Intent action{s,key,channel.getName(),room,sender,target,*rule,s->generation,timestamp,moduleRevision,text.left(500),name};
     if (words)
     {
@@ -508,6 +515,60 @@ void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
         if (user.login.toLower() != target || !validId(user.id))
         { finish(action.state,action.event,"Invalid target login"); return; }
         execute(action,user.id,target,user.accountType);
+    },[action] { finish(action.state,action.event,"Target lookup failed"); });
+}
+
+void observeAutoModerationHeldMessage(TwitchChannel &channel,
+                                      const QString &room, const QString &sender,
+                                      const QString &author, const QString &messageId,
+                                      const QString &text, qint64 heldAt, qint64 eventAt)
+{
+    if (!permittedAutoModeration(channel)) return;
+    const auto s = stateFor(activeUid());
+    if (!s || !s->healthy || !s->configs.contains(channel.getName())) return;
+    const auto c = s->configs.value(channel.getName());
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const auto name = login(author);
+    if (!c.enabled || !validId(room) || room != channel.roomId() || room != c.roomId ||
+        !validId(sender) || name.isEmpty() || !rewardId(messageId) ||
+        messageId == "00000000-0000-0000-0000-000000000000" ||
+        heldAt < sessionStart || eventAt < sessionStart ||
+        !freshEvent(heldAt,now) || !freshEvent(eventAt,now)) return;
+    const auto key = room + u'/' + messageId;
+    if (s->keys.contains(key) || s->skipped.contains(key)) return;
+    const auto &bundle=moderatorextension::active();
+    const auto rule = match(c,text,{},&bundle,QStringLiteral("held"));
+    if (!rule) return;
+    // A held message is not yet in chat. Only the built-in ban or a signed
+    // action explicitly declaring support for held messages can run here.
+    if (!isWordBan(*rule))
+    {
+        const auto action=bundle.rewardAction(rule->moduleAction);
+        if(!action || !action->sources.contains("held"))return;
+    }
+    if (s->lastAction.isValid() && !s->lastAction.hasExpired(1000))
+    {
+        s->skipped.insert(key);
+        s->skippedOrder.enqueue(key);
+        if (s->skippedOrder.size() > 8192)
+            s->skipped.remove(s->skippedOrder.dequeue());
+        return;
+    }
+    s->lastAction.start();
+    if (!reserve(*s,key,channel.getName(),*rule,name,"Pending action")) return;
+    const Intent action{s,key,channel.getName(),room,sender,name,*rule,
+        s->generation,heldAt,bundle.revision,text.left(500),name,true};
+    if (!proceed(action)) { finish(s,key,"Action canceled"); return; }
+    // AutoMod payloads carry no badge information. Never assume an ordinary
+    // role: check the target's identity/type and the channel's mod/VIP roster.
+    if (sender == room || sender == s->uid || c.exceptions.contains(name) ||
+        (s->roles.value(targetKey(room,sender)).seenAt > 0 &&
+         s->roles.value(targetKey(room,sender)).protectedRole))
+    { finish(s,key,"Protected or excluded target"); return; }
+    getHelix()->getUserById(sender,[action,sender,name](HelixUser user) {
+        if (user.id != sender || login(user.login) != name)
+        { finish(action.state,action.event,"Invalid target login"); return; }
+        execute(action,sender,name,user.accountType);
     },[action] { finish(action.state,action.event,"Target lookup failed"); });
 }
 
@@ -593,12 +654,14 @@ void openAutoModeration(QWidget *parent,
         return pageLayout;
     };
     auto *wordPage = setupPage(bundle.label("words","Words"));
-    auto *wordHint = new QLabel(uiText("A contiguous fragment, ignoring letter case. Timeout, ban or delete the matching message."),&dialog);
+    auto *wordHint = new QLabel(bundle.label("word_hint","Choose how each rule matches, ignoring letter case. Whole word: p matches a separate p, not apple. Permanent bans also apply to messages held by AutoMod."),&dialog);
+    wordHint->setTextFormat(Qt::PlainText);
     wordHint->setWordWrap(true);
     wordPage->addWidget(wordHint);
-    auto *words = new AutoModerationTable(6,&dialog);
+    auto *words = new AutoModerationTable(7,&dialog);
     words->setObjectName("AutoModerationWords");
-    words->setHorizontalHeaderLabels({uiText("Enabled"),uiText("Contains phrase"),uiText("Action"),uiText("Timeout duration"),uiText("Reason"),uiText("Parameters")});
+    words->setHorizontalHeaderLabels({uiText("Enabled"),bundle.label("word_pattern","Word or phrase"),uiText("Action"),uiText("Timeout duration"),uiText("Reason"),uiText("Parameters"),bundle.label("word_match_mode","Matching mode")});
+    words->horizontalHeader()->moveSection(6,2);
     wordPage->addWidget(words,1);
     auto *wordButtons = new QHBoxLayout;
     auto *addWord = new QPushButton(uiText("Add rule"),&dialog);
@@ -698,15 +761,16 @@ void openAutoModeration(QWidget *parent,
         action->addItem(uiText("Timeout"),int(Kind::RewardTimeout));
         if(word)
         {
-            action->addItem(uiText("Ban"),int(Kind::RewardTimeout));
+            action->addItem(bundle.label("word_ban","Ban"),int(Kind::RewardTimeout));
             action->setItemData(action->count()-1,QString::fromLatin1(WordBanAction),Qt::UserRole+1);
-            action->addItem(uiText("Delete message"),int(Kind::RewardTimeout));
+            action->addItem(bundle.label("word_delete","Delete message"),int(Kind::RewardTimeout));
             action->setItemData(action->count()-1,QString::fromLatin1(WordDeleteAction),Qt::UserRole+1);
         }
         if(!word)action->addItem(uiText("Remove timeout"),int(Kind::RewardUntimeout));
         for(const auto &preset:bundle.rewardActions)
         {
-            if(!word || preset.id==WordBanAction || preset.id==WordDeleteAction || !preset.sources.contains("message"))continue;
+            if(!word || preset.id==WordBanAction || preset.id==WordDeleteAction ||
+               (!preset.sources.contains("message") && !preset.sources.contains("held")))continue;
             action->addItem(preset.title.localized(),int(Kind::RewardTimeout));
             action->setItemData(action->count()-1,preset.id,Qt::UserRole+1);
         }
@@ -794,6 +858,36 @@ void openAutoModeration(QWidget *parent,
     auto appendWord = [&](const Rule &r) {
         const int row=words->rowCount();words->insertRow(row);checkCell(words,row,r.enabled);
         words->setItem(row,1,new QTableWidgetItem(r.trigger));
+        auto *mode = new QComboBox(words);
+        mode->setObjectName("AutoModerationMatchMode");
+        mode->addItem(bundle.label("word_substring","Contains phrase"),int(MatchMode::Substring));
+        mode->addItem(bundle.label("word_whole","Whole word"),int(MatchMode::WholeWord));
+        mode->addItem(bundle.label("word_exact","Full match"),int(MatchMode::Exact));
+        mode->addItem(bundle.label("word_all","All words"),int(MatchMode::AllWords));
+        for(const auto &matcher:bundle.wordMatchers)
+        {
+            mode->addItem(matcher.title.localized(),int(MatchMode::Substring));
+            const int index=mode->count()-1;
+            mode->setItemData(index,matcher.id,Qt::UserRole+1);
+            if(matcher.help)mode->setItemData(index,QStringLiteral("<qt>%1</qt>")
+                .arg(matcher.help->localized().toHtmlEscaped()),Qt::ToolTipRole);
+        }
+        int index=mode->findData(int(r.matchMode));
+        if(!r.moduleMatcher.isEmpty())
+        {
+            index=mode->findData(r.moduleMatcher,Qt::UserRole+1);
+            if(index<0)
+            {
+                mode->addItem(uiText("Unavailable module matcher (%1)").arg(r.moduleMatcher),int(MatchMode::Substring));
+                index=mode->count()-1;
+                mode->setItemData(index,r.moduleMatcher,Qt::UserRole+1);
+            }
+        }
+        mode->setCurrentIndex(index);
+        const auto updateModeHint=[mode]{mode->setToolTip(mode->currentData(Qt::ToolTipRole).toString());};
+        QObject::connect(mode,&QComboBox::currentIndexChanged,mode,[updateModeHint](int){updateModeHint();});
+        updateModeHint();
+        words->setCellWidget(row,6,mode);
         appendAction(words,row,r,true);
     };
     auto appendReward = [&](const Rule &r) {
@@ -814,10 +908,12 @@ void openAutoModeration(QWidget *parent,
         for(int row=0; row<words->rowCount();++row)
         {
             auto *action=qobject_cast<QComboBox *>(words->cellWidget(row,2));
+            auto *mode=qobject_cast<QComboBox *>(words->cellWidget(row,6));
             config.rules.append(Rule{Kind::Words,words->item(row,1)->text().trimmed(),{},
                 qobject_cast<QSpinBox *>(words->cellWidget(row,3))->value(), words->item(row,4)->text().trimmed(),
                 words->item(row,0)->checkState()==Qt::Checked, action->currentData(Qt::UserRole+1).toString(),
-                words->cellWidget(row,5)->property("moduleParams").value<QJsonObject>()});
+                words->cellWidget(row,5)->property("moduleParams").value<QJsonObject>(),
+                MatchMode(mode->currentData().toInt()),mode->currentData(Qt::UserRole+1).toString()});
         }
         for(int row=0; row<rewards->rowCount();++row)
         {

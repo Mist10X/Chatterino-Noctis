@@ -40,24 +40,34 @@ struct RewardAction {
     QStringList sources = {"reward"};
     QList<Field> fields;
     QJsonObject program; // bounded declarative expression tree, not executable code
+    int hostApi = 2;
+};
+struct WordMatcher {
+    QString id;
+    Text title;
+    std::optional<Text> help;
+    QJsonValue condition; // deterministic, bounded predicate over message and trigger
 };
 struct Bundle {
     int revision = 0;
+    int hostApi = 0;
     QString version = "1.0.0";
     QByteArray digest;
     QHash<QString,Text> labels;
     QList<Page> pages;
     QList<RewardAction> rewardActions;
+    QList<WordMatcher> wordMatchers;
     QStringList replyOrder = {"rules","options","timer"};
     QStringList moderationOrder = {"words","rewards","history"};
     QString label(const QString &key, const QString &fallback) const;
     std::optional<RewardAction> rewardAction(const QString &id) const;
+    std::optional<WordMatcher> wordMatcher(const QString &id) const;
 };
 
 QByteArray ownerKey();
 std::optional<Bundle> verify(const QByteArray &envelope, const QByteArray &key);
 bool validActionId(const QString &id);
-enum class Operation { Skip, Timeout, Untimeout, Reply };
+enum class Operation { Skip, Timeout, Untimeout, Reply, Ban, DeleteMessage };
 struct Decision {
     Operation operation=Operation::Skip;
     int seconds=0;
@@ -67,6 +77,8 @@ struct Decision {
 // dispatches at most one allowlisted action.
 std::optional<Decision> decide(const RewardAction &action,const QJsonObject &parameters,
                                const QJsonObject &event);
+bool matches(const WordMatcher &matcher, const QString &message,
+             const QString &trigger, const QString &source);
 std::optional<QJsonObject> editParameters(QWidget *parent,const RewardAction &action,
                                           const QJsonObject &current);
 

@@ -4,6 +4,9 @@
 
 #include "providers/twitch/IrcMessageHandler.hpp"
 #include "providers/twitch/AutoModeration.hpp"
+#include "providers/twitch/eventsub/Connection.hpp"
+#include "twitch-eventsub-ws/messages/metadata.hpp"
+#include "twitch-eventsub-ws/payloads/automod-message-hold-v2.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
@@ -1428,6 +1431,234 @@ TEST(IrcMessageHandler, DuplicateChannelPointRewardIrcMessageIgnored)
     ASSERT_NE(channel->getLastMessage(), nullptr);
     ASSERT_NE(channel->getLastMessage()->reward, nullptr);
     EXPECT_EQ(channel->getLastMessage()->reward->title, "my reward");
+}
+
+TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApproval)
+{
+    using namespace automoderation;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts=app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("heldmoderator","","","730201"));
+    accounts.load();
+    accounts.currentUsername="heldmoderator";
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
+    policy.allowed={"730201"};policy.source="return function(t,r) return nil end";
+    ModeratorAutoRepliesTestAccess::configure(*module,policy,"730201",{"heldfixture"},"heldfixture");
+    auto channel=std::make_shared<TwitchChannel>("heldfixture");
+    TwitchChannelTestAccess::setRoomId(*channel,"730202");
+    TwitchChannelTestAccess::setMod(*channel,true);
+    app.twitch.mockChannels["heldfixture"]=channel;
+    ASSERT_TRUE(permittedAutoModeration(*channel));
+    const Config config{"730202",true,false,{"excluded"},{
+        {Kind::Words,"p",{},600,"fixture held ban",true,WordBanAction,{},MatchMode::WholeWord},
+        {Kind::Words,"delete fixture",{},600,"",true,WordDeleteAction,{}}
+    }};
+    const auto path=QDir(app.getPaths().settingsDirectory).filePath("noctis-auto-moderation-730201.json");
+    {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{"schema",1},{"channels",QJsonObject{{"heldfixture",encode(config)}}},{"journal",QJsonArray{}}}).toJson());
+    }
+    const QString id="534955fe-feea-4a0a-83c6-172acbd96961";
+    const QString vipId="534955fe-feea-4a0a-83c6-172acbd96962";
+    const QJsonArray mods{QJsonObject{{"id","730201"},{"login","heldmoderator"}}};
+    const QJsonArray vips{QJsonObject{{"id","730204"},{"login","heldvip"}}};
+    int rosterCalls=0, bans=0;
+    setAutoModerationRoleFetcherForTesting([&](const QString &name,auto success,auto) {
+        EXPECT_EQ(name,"heldfixture"); ++rosterCalls; success(mods,vips);
+    });
+    EXPECT_CALL(app.helix,getUserById(QString("730203"),testing::_,testing::_))
+        .WillOnce([](auto,auto done,auto){done(HelixUser(QJsonObject{{"id","730203"},{"login","helduser"},{"type",""}}));});
+    EXPECT_CALL(app.helix,getUserById(QString("730204"),testing::_,testing::_))
+        .WillOnce([](auto,auto done,auto){done(HelixUser(QJsonObject{{"id","730204"},{"login","heldvip"},{"type",""}}));});
+    EXPECT_CALL(app.helix,banUser(QString("730202"),QString("730201"),QString("730203"),
+            std::optional<int>{},QString("fixture held ban"),testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto,auto,auto done,auto){++bans;done();});
+    EXPECT_CALL(app.helix,deleteChatMessages(testing::_,testing::_,testing::_,testing::_,testing::_)).Times(0);
+    auto observe=[&](QString messageId,QString sender,QString loginName,QString text,qint64 age=0){
+        const auto now=QDateTime::currentMSecsSinceEpoch();
+        observeAutoModerationHeldMessage(*channel,"730202",sender,loginName,messageId,text,now-age,now);
+    };
+    observe(id,"730203","helduser","apple");
+    observe(id,"730203","helduser","delete fixture");
+    EXPECT_EQ(bans,0);
+    // Exercise the actual EventSub adapter, including a nine-digit timestamp.
+    QString time=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    time.insert(time.size()-1,QStringLiteral("123456"));
+    const QJsonObject event{
+        {"broadcaster_user_id","730202"},{"broadcaster_user_login","heldfixture"},
+        {"broadcaster_user_name","heldfixture"},{"user_id","730203"},
+        {"user_login","helduser"},{"user_name","helduser"},{"message_id",id},
+        {"held_at",time},{"reason","automod"},
+        {"automod",QJsonObject{{"category","swearing"},{"level",1},{"boundaries",QJsonArray{}}}},
+        {"blocked_term",QJsonValue::Null},
+        {"message",QJsonObject{{"text","p!"},{"fragments",QJsonArray{QJsonObject{{"text","p!"},{"type","text"}}}}}}
+    };
+    using Payload=eventsub::lib::payload::automod_message_hold::v2::Payload;
+    Payload payload{};
+    payload.event=boost::json::value_to<decltype(payload.event)>(
+        boost::json::parse(QJsonDocument(event).toJson(QJsonDocument::Compact).toStdString()));
+    eventsub::Connection connection;
+    eventsub::lib::messages::Metadata metadata{};
+    metadata.messageTimestamp=std::chrono::system_clock::now();
+    connection.onAutomodMessageHold(metadata,payload);
+    EXPECT_EQ(bans,1);
+    EXPECT_EQ(rosterCalls,1);
+    observe(id,"730203","helduser","p");
+    const auto raw="@id="+id.toUtf8()+";room-id=730202;user-id=730203;badges=;tmi-sent-ts="+
+        QByteArray::number(QDateTime::currentMSecsSinceEpoch())+
+        " :helduser!helduser@helduser.tmi.twitch.tv PRIVMSG #heldfixture :p";
+    std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(raw,nullptr));
+    VectorMessageSink sink(channel->sinkTraits());
+    IrcMessageHandler::parsePrivMessageInto(dynamic_cast<Communi::IrcPrivateMessage *>(irc.get()),sink,channel.get(),true);
+    EXPECT_EQ(bans,1);
+    QThread::msleep(1050);
+    observe(vipId,"730204","heldvip","p");
+    EXPECT_EQ(bans,1);
+    EXPECT_EQ(rosterCalls,2);
+    observe("534955fe-feea-4a0a-83c6-172acbd96963","730203","helduser","p",31000);
+    EXPECT_EQ(bans,1);
+    setAutoModerationRoleFetcherForTesting({});
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto entries=QJsonDocument::fromJson(file.readAll()).object()["journal"].toArray();
+    ASSERT_EQ(entries.size(),2);
+    EXPECT_EQ(entries[0].toObject()["status"].toString(),"Action confirmed");
+    EXPECT_EQ(entries[1].toObject()["status"].toString(),"Protected or excluded target");
+}
+
+TEST(IrcMessageHandler, ModuleV3HotUpdateAddsModesAndActionsToLiveEditor)
+{
+    using namespace automoderation;
+    const auto packages=qEnvironmentVariable("NOCTIS_MODERATOR_API3_PACKAGES");
+    if(packages.isEmpty())GTEST_SKIP()<<"Local signed API 3 packages not provided";
+    auto package=[&](const QString &name) {
+        QFile file(QDir(packages).filePath(name));
+        return file.open(QIODevice::ReadOnly)?file.readAll():QByteArray{};
+    };
+    const auto first=package("NoctisModerator-3.0.0.json");
+    const auto next=package("NoctisModerator-3.1.0.json");
+    ASSERT_FALSE(first.isEmpty());
+    ASSERT_FALSE(next.isEmpty());
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts=app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("modulemoderator","","","730301"));
+    accounts.load();
+    accounts.currentUsername="modulemoderator";
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
+    policy.allowed={"730301"};policy.source="return function(t,r) return nil end";
+    ModeratorAutoRepliesTestAccess::configure(*module,policy,"730301",{"modulefixture"},"modulefixture");
+    auto channel=std::make_shared<TwitchChannel>("modulefixture");
+    TwitchChannelTestAccess::setRoomId(*channel,"730302");
+    TwitchChannelTestAccess::setMod(*channel,true);
+    app.twitch.mockChannels["modulefixture"]=channel;
+    ASSERT_TRUE(permittedAutoModeration(*channel));
+    const Config config{"730302",true,false,{},{
+        {Kind::Words,"p",{},600,"fixture ban",true,"held-only-ban",{},MatchMode::Substring,"exact-case"},
+        {Kind::Words,"ping test",{},600,"",true,"word-delete-preset",{},MatchMode::Substring,"any-word"}
+    }};
+    const auto path=QDir(app.getPaths().settingsDirectory).filePath("noctis-auto-moderation-730301.json");
+    {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{"schema",1},{"channels",QJsonObject{{"modulefixture",encode(config)}}},{"journal",QJsonArray{}}}).toJson());
+    }
+    const QString heldId="534955fe-feea-4a0a-83c6-172acbd96971";
+    const QString deleteId="534955fe-feea-4a0a-83c6-172acbd96972";
+    int bans=0,deletions=0,rosters=0;
+    setAutoModerationRoleFetcherForTesting([&](const QString &,auto success,auto) {
+        ++rosters;success(QJsonArray{QJsonObject{{"id","730301"},{"login","modulemoderator"}}},QJsonArray{});
+    });
+    EXPECT_CALL(app.helix,getUserById(QString("730303"),testing::_,testing::_))
+        .WillOnce([](auto,auto done,auto){done(HelixUser(QJsonObject{{"id","730303"},{"login","moduleuser"},{"type",""}}));});
+    EXPECT_CALL(app.helix,banUser(QString("730302"),QString("730301"),QString("730303"),
+        std::optional<int>{},QString("fixture ban"),testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto,auto,auto done,auto){++bans;done();});
+    EXPECT_CALL(app.helix,deleteChatMessages(QString("730302"),QString("730301"),deleteId,testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto done,auto){++deletions;done();});
+    auto held=[&](QString text) {
+        const auto now=QDateTime::currentMSecsSinceEpoch();
+        observeAutoModerationHeldMessage(*channel,"730302","730303","moduleuser",heldId,text,now,now);
+    };
+    auto incoming=[&](QString id,QByteArray text){
+        const auto raw="@id="+id.toUtf8()+";room-id=730302;user-id=730303;badges=;tmi-sent-ts="+
+            QByteArray::number(QDateTime::currentMSecsSinceEpoch())+
+            " :moduleuser!moduleuser@moduleuser.tmi.twitch.tv PRIVMSG #modulefixture :"+text;
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(raw,nullptr));
+        VectorMessageSink sink(channel->sinkTraits());
+        IrcMessageHandler::parsePrivMessageInto(dynamic_cast<Communi::IrcPrivateMessage *>(irc.get()),sink,channel.get(),true);
+    };
+    held("p"); // definition unavailable; no fallback or network lookup
+    EXPECT_EQ(bans,0);
+    ASSERT_EQ(moderatorextension::store().offer(first),moderatorextension::Store::Result::Activated);
+    held("P"); // signed matching definition is case-sensitive
+    EXPECT_EQ(bans,0);
+    held("p");
+    EXPECT_EQ(bans,1);
+    EXPECT_EQ(rosters,1);
+    incoming(heldId,"p");
+    EXPECT_EQ(bans,1);
+    QTimer::singleShot(0,[&]{
+        auto *dialog=automationdialog::current();
+        ASSERT_NE(dialog,nullptr);
+        auto *table=dialog->findChild<QTableWidget *>("AutoModerationWords");
+        ASSERT_NE(table,nullptr);
+        auto *mode=qobject_cast<QComboBox *>(table->cellWidget(0,6));
+        auto *action=qobject_cast<QComboBox *>(table->cellWidget(0,2));
+        ASSERT_TRUE(mode && action);
+        EXPECT_EQ(mode->currentData(Qt::UserRole+1).toString(),"exact-case");
+        EXPECT_EQ(action->currentData(Qt::UserRole+1).toString(),"held-only-ban");
+        EXPECT_EQ(mode->findData("any-word",Qt::UserRole+1),-1);
+        EXPECT_EQ(moderatorextension::store().offer(next),moderatorextension::Store::Result::Deferred);
+        EXPECT_EQ(moderatorextension::active().revision,5);
+        EXPECT_EQ(mode->findData("any-word",Qt::UserRole+1),-1);
+        dialog->reject();
+    });
+    openAutoModeration(nullptr);
+    EXPECT_EQ(moderatorextension::active().revision,6);
+    QTimer::singleShot(0,[&]{
+        auto *dialog=automationdialog::current();
+        ASSERT_NE(dialog,nullptr);
+        auto *table=dialog->findChild<QTableWidget *>("AutoModerationWords");
+        ASSERT_NE(table,nullptr);
+        auto *mode=qobject_cast<QComboBox *>(table->cellWidget(1,6));
+        auto *action=qobject_cast<QComboBox *>(table->cellWidget(1,2));
+        ASSERT_TRUE(mode && action);
+        EXPECT_EQ(mode->currentData(Qt::UserRole+1).toString(),"any-word");
+        EXPECT_EQ(action->currentData(Qt::UserRole+1).toString(),"word-delete-preset");
+        EXPECT_TRUE(mode->findData("exact-case",Qt::UserRole+1)>=0);
+        auto *save=dialog->findChild<QPushButton *>("SaveRules");
+        ASSERT_NE(save,nullptr);
+        save->click(); // unchanged selections; no confirmation necessary
+        dialog->reject();
+    });
+    openAutoModeration(nullptr);
+    QThread::msleep(1050);
+    incoming(deleteId,"pingpong");
+    EXPECT_EQ(deletions,0);
+    incoming(deleteId,"hello PING!");
+    EXPECT_EQ(deletions,1);
+    incoming(deleteId,"ping");
+    EXPECT_EQ(deletions,1);
+    setAutoModerationRoleFetcherForTesting({});
+    QFile journal(path);
+    ASSERT_TRUE(journal.open(QIODevice::ReadOnly));
+    const auto doc=QJsonDocument::fromJson(journal.readAll()).object();
+    const auto saved=decode(doc["channels"].toObject()["modulefixture"].toObject());
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(encode(*saved),encode(config));
+    const auto entries=doc["journal"].toArray();
+    ASSERT_EQ(entries.size(),2);
+    EXPECT_TRUE(entries[0].toObject()["wordBan"].toBool());
+    EXPECT_TRUE(entries[1].toObject()["wordDelete"].toBool());
+    EXPECT_EQ(entries[0].toObject()["status"].toString(),"Action confirmed");
+    EXPECT_EQ(entries[1].toObject()["status"].toString(),"Action confirmed");
 }
 
 TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
