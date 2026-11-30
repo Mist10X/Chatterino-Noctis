@@ -1,5 +1,6 @@
 #pragma once
 
+#include "providers/twitch/ModeratorExtension.hpp"
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -12,6 +13,7 @@
 namespace chatterino::automoderation {
 
 enum class Kind { Words, RewardTimeout, RewardUntimeout };
+enum class MatchMode { Substring, WholeWord, Exact, AllWords };
 struct Rule {
     Kind kind = Kind::Words;
     QString trigger; // literal phrase or confirmed custom reward ID
@@ -21,6 +23,8 @@ struct Rule {
     bool enabled = true;
     QString moduleAction; // optional signed action preset; empty = legacy action
     QJsonObject moduleParameters;
+    MatchMode matchMode = MatchMode::Substring;
+    QString moduleMatcher; // optional signed matcher ID; never fall back to a substring
 };
 struct Config {
     QString roomId;
@@ -132,6 +136,14 @@ inline RoleSnapshot checkRoleSnapshot(const QJsonArray &mods, const QJsonArray &
 }
 inline bool validRule(const Rule &r)
 {
+    if (!r.moduleMatcher.isEmpty() &&
+        (r.kind != Kind::Words || r.matchMode != MatchMode::Substring ||
+         !moderatorextension::validActionId(r.moduleMatcher)))
+        return false;
+    if (int(r.matchMode) < int(MatchMode::Substring) ||
+        int(r.matchMode) > int(MatchMode::AllWords) ||
+        (r.kind != Kind::Words && r.matchMode != MatchMode::Substring))
+        return false;
     if ((r.moduleAction == WordBanAction || r.moduleAction == WordDeleteAction) &&
         (r.kind != Kind::Words || !r.moduleParameters.isEmpty()))
         return false;
@@ -144,7 +156,38 @@ inline bool validRule(const Rule &r)
                                : rewardId(r.trigger)) &&
         (r.kind == Kind::RewardUntimeout || (r.seconds >= 1 && r.seconds <= 86400));
 }
-inline std::optional<Rule> match(const Config &c, const QString &text, const QString &reward)
+inline bool containsWholePhrase(const QString &text, const QString &phrase)
+{
+    if (phrase.isEmpty()) return false;
+    // Unicode letters, marks, numbers and connector punctuation belong to
+    // words. Punctuation and whitespace otherwise delimit literal matches.
+    const QRegularExpression boundary(
+        QStringLiteral(R"((?<![\p{L}\p{M}\p{N}\p{Pc}])%1(?![\p{L}\p{M}\p{N}\p{Pc}]))")
+            .arg(QRegularExpression::escape(phrase)));
+    return boundary.match(text).hasMatch();
+}
+inline bool matchesWordRule(const Rule &rule, const QString &foldedText)
+{
+    const auto phrase = rule.trigger.toCaseFolded();
+    switch (rule.matchMode)
+    {
+        case MatchMode::Substring: return foldedText.contains(phrase);
+        case MatchMode::WholeWord: return containsWholePhrase(foldedText, phrase);
+        case MatchMode::Exact: return foldedText.trimmed() == phrase.trimmed();
+        case MatchMode::AllWords:
+        {
+            const auto words = phrase.simplified().split(u' ', Qt::SkipEmptyParts);
+            if (words.isEmpty()) return false;
+            for (const auto &word : words)
+                if (!containsWholePhrase(foldedText, word)) return false;
+            return true;
+        }
+    }
+    return false;
+}
+inline std::optional<Rule> match(const Config &c, const QString &text, const QString &reward,
+                                const moderatorextension::Bundle *bundle=nullptr,
+                                const QString &source=QStringLiteral("message"))
 {
     if (!c.enabled) return {};
     // A reward message is never also interpreted as a word-rule violation.
@@ -160,8 +203,26 @@ inline std::optional<Rule> match(const Config &c, const QString &text, const QSt
             if (rule.kind != Kind::Words && rule.trigger.compare(reward, Qt::CaseInsensitive) == 0)
                 return rule;
         }
-        else if (rule.kind == Kind::Words && key.contains(rule.trigger.toCaseFolded()))
-            return rule;
+        else if (rule.kind == Kind::Words)
+        {
+            // A normal mute or delete rule cannot consume a held event
+            // before a later rule which explicitly handles AutoMod.
+            if(source==QStringLiteral("held") && !isWordBan(rule) &&
+               (rule.moduleAction.isEmpty() || isWordDelete(rule)))continue;
+            if(bundle && !rule.moduleAction.isEmpty() && !isWordBan(rule) && !isWordDelete(rule))
+            {
+                const auto action=bundle->rewardAction(rule.moduleAction);
+                if(!action || !action->sources.contains(source))continue;
+            }
+            if (!rule.moduleMatcher.isEmpty())
+            {
+                const auto matcher=bundle?bundle->wordMatcher(rule.moduleMatcher):std::nullopt;
+                if(matcher && moderatorextension::matches(*matcher,text,rule.trigger,source))
+                    return rule;
+            }
+            else if(matchesWordRule(rule,key))
+                return rule;
+        }
     }
     return {};
 }
@@ -196,6 +257,22 @@ inline QJsonObject encode(const Config &c)
             object["moduleEnabled"]=r.enabled;
             if(!r.moduleParameters.isEmpty())object["moduleParameters"]=r.moduleParameters;
         }
+        if (r.matchMode != MatchMode::Substring)
+        {
+            // Older clients only know substring matching. An old host must
+            // not punish a broader set of messages when opening this file.
+            object["matchMode"] = int(r.matchMode);
+            object["matchEnabled"] = r.enabled;
+            object["enabled"] = false;
+            if (!r.moduleAction.isEmpty()) object["moduleEnabled"] = false;
+        }
+        if (!r.moduleMatcher.isEmpty())
+        {
+            object["moduleMatcher"]=r.moduleMatcher;
+            object["matcherEnabled"]=r.enabled;
+            object["enabled"]=false;
+            if(!r.moduleAction.isEmpty())object["moduleEnabled"]=false;
+        }
         rules.append(object);
     }
     return {{"roomId",c.roomId},{"enabled",c.enabled},{"dryRun",c.dryRun},
@@ -213,16 +290,38 @@ inline std::optional<Config> decode(const QJsonObject &obj)
         const int kind = r.value("kind").toInt(-1);
         if (kind < 0 || kind > 2) return {};
         const auto profile=r.value("moduleAction").toString();
+        const int mode = r.value("matchMode").toInt(0);
+        if (mode < int(MatchMode::Substring) || mode > int(MatchMode::AllWords) ||
+            (r.contains("matchMode") && (!r.value("matchMode").isDouble() ||
+             r.value("matchMode").toDouble() != mode ||
+             (mode != 0 && !r.value("matchEnabled").isBool())))) return {};
+        const auto matcher=r.value("moduleMatcher").toString();
+        if(r.contains("moduleMatcher") &&
+           (matcher.isEmpty() || !r.value("matcherEnabled").isBool() || mode!=0))
+            return {};
+        const bool enabled = !matcher.isEmpty()?r.value("matcherEnabled").toBool(false):
+            mode != 0 ? r.value("matchEnabled").toBool(false) :
+            (profile.isEmpty()?r.value("enabled").toBool(true):r.value("moduleEnabled").toBool(false));
         c.rules.append(Rule{Kind(kind),r.value("trigger").toString(),r.value("title").toString(),
             r.value("seconds").toInt(600),r.value("reason").toString(),
-            profile.isEmpty()?r.value("enabled").toBool(true):r.value("moduleEnabled").toBool(false),profile,
-            r.value("moduleParameters").toObject()});
+            enabled,profile,r.value("moduleParameters").toObject(),MatchMode(mode),matcher});
     }
     return validate(c) ? std::optional<Config>(std::move(c)) : std::nullopt;
 }
 inline bool freshEvent(qint64 eventMs, qint64 nowMs)
 {
     return eventMs > 0 && eventMs <= nowMs + 5000 && nowMs - eventMs <= 30000;
+}
+inline QDateTime heldTimestamp(const QString &input)
+{
+    // EventSub timestamps may carry nanosecond precision. Qt uses ms.
+    static const QRegularExpression timestamp(QStringLiteral(
+        R"(\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})\z)"));
+    const auto match = timestamp.match(input);
+    if (!match.hasMatch()) return {};
+    return QDateTime::fromString(match.captured(1) + u'.' +
+        match.captured(2).left(3).leftJustified(3,u'0') + match.captured(3),
+        Qt::ISODateWithMs);
 }
 // Only consider a confirmed finite timeout that has not essentially expired.
 inline bool canRemoveTimeout(qint64 until, qint64 now)

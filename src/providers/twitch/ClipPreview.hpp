@@ -14,7 +14,7 @@ namespace chatterino {
 class Image;
 using ImagePtr = std::shared_ptr<Image>;
 
-/// What the clip card under a message shows (like Chatterino+).
+/// What the clip card under a message shows.
 struct ClipPreviewInfo {
     QString slug;
     QString url;

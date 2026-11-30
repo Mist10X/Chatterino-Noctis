@@ -396,7 +396,7 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
           imagepreview::key(QStringLiteral("https://example.org/a%2Fb.png")) !=
               imagepreview::key(QStringLiteral("https://example.org/a/b.png")));
 
-    // 9. titles in chat (like Chatterino+): the link shows "title (domain)"
+    // 9. titles in chat: the link shows "title (domain)"
     const QString clonedUrl = "https://history.example.org/article";
     MessageBuilder sourceBuilder;
     sourceBuilder.addLink(*linkparser::parse(clonedUrl), clonedUrl);
@@ -495,7 +495,7 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
     }
     settings.showLinkTitles = false;
 
-    // 10. clip cards (like Chatterino+): which links get one, and where
+    // 10. clip cards: which links get one, and where
     check("clip links are recognised, other links are not",
           clippreview::clipSlug(QStringLiteral(
               "https://www.twitch.tv/morphe_ya/clip/"

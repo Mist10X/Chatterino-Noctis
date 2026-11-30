@@ -1731,7 +1731,7 @@ void MessageBuilder::triggerHighlights(const Channel *channel,
                               alert.windowAlert);
 
     // «Мигать на панели задач» also shows a card at the top of the window
-    // (like Chatterino+), unless that channel is on the open tab.
+    // unless that channel is on the open tab.
     if (alert.windowAlert && message)
     {
         runInGuiThread([channelName, message] {

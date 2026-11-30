@@ -747,7 +747,7 @@ public:
     BoolSetting enableSevenTVEventAPI = {"/emotes/seventv/eventapi", true};
     BoolSetting sendSevenTVActivity = {"/emotes/seventv/sendActivity", true};
 
-    // WEBP like Chatterino+: AVIF decodes several times slower (libaom)
+    // WebP is preferred because AVIF takes longer to decode with libaom.
     BoolSetting allowAvifImages = {"/emotes/allowAvif", false};
 
     ChatterinoSetting<QStringList> favouriteEmotes = {

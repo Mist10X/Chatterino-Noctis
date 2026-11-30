@@ -193,7 +193,7 @@ private:
     void updateLiveIndicatorDisplay();
     void updateResponsiveLayout();
     /// Header line above messages/roles: "Сообщения в чате #channel",
-    /// page switch and history (one line, like Chatterino+).
+    /// page switch and history on one line.
     void updateMessagesHeader();
     void updateMessagesHeadingLayout();
     void setMessagesHeading(const QString &channel);

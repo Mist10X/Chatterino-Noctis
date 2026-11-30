@@ -13,7 +13,7 @@
 #include <QFrame>
 #include <QVariantAnimation>
 
-// The own timeout in the input box (like Chatterino+): red with a countdown,
+// The own timeout in the input box: red with a countdown,
 // green once it is over, normal after the first message. Synthetic channel,
 // no IRC / PubSub connection; the state is driven through the same
 // TwitchChannel entry points that IRC and PubSub use.

@@ -204,7 +204,7 @@ protected:
     void anonymousMessageReceived(Communi::IrcMessage *message);
     /// While the current account is banned in a channel, Twitch hides its chat
     /// from that account: the channel is then read through the anonymous
-    /// connection instead (like Chatterino+).
+    /// connection instead.
     void updateBannedChatReading(const QString &channelName);
     void updateAllBannedChatReading();
     bool readsBannedChat(const QString &channelName);

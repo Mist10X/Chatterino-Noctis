@@ -16,8 +16,8 @@ struct Message;
 using MessagePtr = std::shared_ptr<const Message>;
 
 /// A highlight that flashes the taskbar also shows a small card at the top of
-/// the main window (like Chatterino+), unless its channel is already on the
-/// open tab. Click: switch to that channel's tab and scroll to the message.
+/// the main window unless its channel is already on the open tab.
+/// Click the card to switch to the channel and scroll to the message.
 void showHighlightToast(const QString &channelName, const MessagePtr &message);
 
 /// Offline preview only: the same card on any widget.

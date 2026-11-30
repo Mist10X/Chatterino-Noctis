@@ -38,7 +38,7 @@ QString openURL(const CommandContext &ctx);
 QString sendRawMessage(const CommandContext &ctx);
 QString injectFakeMessage(const CommandContext &ctx);
 
-/// /reconnect: reconnect this tab's chat right away (like Chatterino+).
+/// /reconnect: reconnect this tab's chat right away.
 QString reconnectChat(const CommandContext &ctx);
 QString injectStreamUpdateNoStream(const CommandContext &ctx);
 QString copyToClipboard(const CommandContext &ctx);

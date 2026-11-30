@@ -839,7 +839,7 @@ private:
 };
 
 /// Card under a message with a Twitch clip link: thumbnail, duration,
-/// channel, game, clipper, views, age (like Chatterino+). Shows nothing
+/// channel, game, clipper, views, age. Shows nothing
 /// until the clip is loaded.
 class ClipCardElement : public MessageElement
 {

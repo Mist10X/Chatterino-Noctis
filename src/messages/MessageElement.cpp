@@ -1851,7 +1851,7 @@ void LinkElement::addToContainer(MessageLayoutContainer &container,
     const auto &source =
         getSettings()->lowercaseDomains ? this->lowercase_ : this->original_;
 
-    // "Page title (domain)" instead of the address, like Chatterino+.
+    // "Page title (domain)" instead of the address.
     if (!this->titleText_.isEmpty() && getSettings()->showLinkTitles)
     {
         container.markLinkTitle(this, this->linkInfo_.originalUrl());

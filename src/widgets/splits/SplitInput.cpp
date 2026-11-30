@@ -1083,7 +1083,7 @@ void SplitInput::initLayout()
     connect(textEdit.getElement(), &ResizingTextEdit::textChanged, this,
             &SplitInput::editTextChanged);
     textEdit->setFrameStyle(QFrame::NoFrame);
-    // a little taller than the text, like Chatterino+'s input
+    // Leave a little vertical padding around the text.
     textEdit->setVerticalPadding(0.15);
     this->ui_.inputHbox->setStretch(0, 1);
 
@@ -2838,7 +2838,7 @@ void SplitInput::updateOwnRestriction()
     const bool blocked = kind == Kind::TimedOut || kind == Kind::Banned;
     if (blocked && !this->ownRestrictionBlocked_)
     {
-        // Like Chatterino+: the countdown replaces the input; a draft waits.
+        // Keep the draft while the countdown replaces the input.
         this->ownRestrictionDraft_ = this->ui_.textEdit->toPlainText();
         this->ui_.textEdit->clear();
     }

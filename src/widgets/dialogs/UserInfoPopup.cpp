@@ -2502,7 +2502,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                        .withoutMargin();
     this->ui_.profileDetails->hide();
 
-    // Right column: one header line (like Chatterino+) above the pages.
+    // Right column: one header line above the pages.
     this->ui_.rightColumn = new QWidget(this->ui_.columns);
     this->ui_.rightColumn->setObjectName("UsercardRight");
     this->ui_.rightColumn->setMouseTracking(true);
@@ -4211,7 +4211,7 @@ void UserInfoPopup::updateResponsiveLayout()
     this->ui_.profileScroll->setMinimumHeight(int(125 * scale));
     this->ui_.profileScroll->setMaximumHeight(QWIDGETSIZE_MAX);
     this->ui_.rightColumn->setMinimumWidth(narrow ? 0 : int(195 * scale));
-    // Two equal columns, like Chatterino+ (until the user drags the handle).
+    // Keep the columns equal until the user drags the handle.
     if (orientationChanged || (!narrow && !this->columnsBalanced_))
     {
         this->ui_.columns->setSizes(narrow ? QList<int>{2, 3}

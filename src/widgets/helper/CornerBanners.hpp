@@ -19,7 +19,7 @@ class QTimer;
 namespace chatterino {
 
 /// What a corner banner announces. Raids are lavender with the raider's
-/// avatar, mass gifted subs green with a gift icon (as in Chatterino+).
+/// avatar, mass gifted subs green with a gift icon.
 struct CornerBannerData {
     enum class Kind : std::uint8_t { Raid, GiftSubs };
 

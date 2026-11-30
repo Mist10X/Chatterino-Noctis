@@ -1,4 +1,5 @@
 #include "providers/twitch/ModeratorExtension.hpp"
+#include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
 #include "Application.hpp"
 #include "common/Args.hpp"
@@ -42,6 +43,7 @@ namespace chatterino::moderatorextension {
 namespace {
 constexpr qsizetype MAX_BUNDLE=128*1024;
 constexpr auto MODULE_URL="https://raw.githubusercontent.com/Mist10X/Chatterino-Noctis/main/moderator/extension.json";
+constexpr auto MODULE_API3_URL="https://raw.githubusercontent.com/Mist10X/Chatterino-Noctis/main/moderator/extension-api3.json";
 
 QByteArray boundedRead(const QString &path)
 {
@@ -89,7 +91,8 @@ bool fieldValue(const Field &f,const QJsonValue &v)
     return false;
 }
 const QSet<QString> eventKeys{"source","message","target","channel","buyer"};
-bool checkExpr(const QJsonValue &expr,const QSet<QString> &fields,int depth,int &budget)
+bool checkExpr(const QJsonValue &expr,const QSet<QString> &fields,int depth,int &budget,
+               bool modern=false,bool matcher=false)
 {
     if(depth>8 || --budget<0)return false;
     if(expr.isBool() || integer(expr))return true;
@@ -98,15 +101,29 @@ bool checkExpr(const QJsonValue &expr,const QSet<QString> &fields,int depth,int 
     if(obj.size()!=1)return false;
     const auto op=obj.begin().key();const auto value=obj.begin().value();
     if(op=="param" || op=="event")
-        return value.isString() && (op=="param"?fields:eventKeys).contains(value.toString());
+        return value.isString() && (op=="param"?fields.contains(value.toString()):
+            (matcher ? QStringList{"message","trigger","source"}.contains(value.toString()) :
+             (eventKeys.contains(value.toString()) || (modern && value.toString()=="trigger"))));
     if(!value.isArray())return false;
     const auto args=value.toArray();
-    if(op=="if" ? args.size()!=3 : op=="not" ? args.size()!=1 :
+    if(matcher && op=="random")return false;
+    if(op=="if" ? args.size()!=3 : (op=="not" || (modern && (op=="fold" || op=="trim" || op=="length"))) ? args.size()!=1 :
        op=="concat" ? (args.isEmpty() || args.size()>8) :
        (op=="eq" || op=="less" || op=="contains" || op=="random" || op=="add" ||
-        op=="min" || op=="max" || op=="and" || op=="or") ? args.size()!=2 : true)return false;
-    for(auto arg:args)if(!checkExpr(arg,fields,depth+1,budget))return false;
+        op=="min" || op=="max" || op=="and" || op=="or" || (modern &&
+        (op=="contains-case" || op=="starts-with" || op=="ends-with" ||
+         op=="whole-word" || op=="all-words" || op=="any-word"))) ? args.size()!=2 : true)return false;
+    for(auto arg:args)if(!checkExpr(arg,fields,depth+1,budget,modern,matcher))return false;
     return true;
+}
+bool referencesEvent(const QJsonValue &expr,const QString &key)
+{
+    const auto object=expr.toObject();
+    if(object.size()!=1)return false;
+    if(object.value("event").toString()==key)return true;
+    for(const auto arg:object.begin().value().toArray())
+        if(referencesEvent(arg,key))return true;
+    return false;
 }
 std::optional<QJsonValue> eval(const QJsonValue &expr,const QJsonObject &params,
                                const QJsonObject &ctx,int depth,int &budget)
@@ -147,11 +164,37 @@ std::optional<QJsonValue> eval(const QJsonValue &expr,const QJsonObject &params,
     const auto a=arg(0);
     if(!a)return {};
     if(op=="not")return a->isBool()?std::optional<QJsonValue>(QJsonValue(!a->toBool())):std::nullopt;
+    if(op=="fold" || op=="trim" || op=="length")
+    {
+        if(!a->isString() || a->toString().size()>1000)return {};
+        const auto value=a->toString();
+        if(op=="length")return QJsonValue(int(value.size()));
+        const auto out=op=="fold"?value.toCaseFolded():value.trimmed();
+        return out.size()<=1000?std::optional<QJsonValue>(QJsonValue(out)):std::nullopt;
+    }
     const auto b=arg(1);
     if(!b)return {};
     if(op=="eq")return QJsonValue(*a==*b);
     if(op=="contains")
         return a->isString()&&b->isString()?std::optional<QJsonValue>(QJsonValue(a->toString().contains(b->toString(),Qt::CaseInsensitive))):std::nullopt;
+    if(op=="contains-case" || op=="starts-with" || op=="ends-with" ||
+       op=="whole-word" || op=="all-words" || op=="any-word")
+    {
+        if(!a->isString() || !b->isString() || a->toString().size()>1000 ||
+           b->toString().size()>500 || b->toString().isEmpty())return {};
+        const auto haystack=a->toString(),needle=b->toString();
+        if(op=="contains-case")return QJsonValue(haystack.contains(needle));
+        if(op=="starts-with")return QJsonValue(haystack.startsWith(needle,Qt::CaseInsensitive));
+        if(op=="ends-with")return QJsonValue(haystack.endsWith(needle,Qt::CaseInsensitive));
+        const auto folded=haystack.toCaseFolded(),phrase=needle.toCaseFolded();
+        if(op=="whole-word")return QJsonValue(automoderation::containsWholePhrase(folded,phrase));
+        const auto words=phrase.simplified().split(u' ',Qt::SkipEmptyParts);
+        // Count token comparisons towards the evaluation budget as well.
+        if(words.isEmpty() || words.size()>32 || (budget-=int(words.size()))<0)return {};
+        const auto match=[&](const QString &word){return automoderation::containsWholePhrase(folded,word);};
+        return QJsonValue(op=="all-words"?std::all_of(words.begin(),words.end(),match):
+                                         std::any_of(words.begin(),words.end(),match));
+    }
     if(op=="and" || op=="or")
         return a->isBool()&&b->isBool()?std::optional<QJsonValue>(QJsonValue(op=="and"?a->toBool()&&b->toBool():a->toBool()||b->toBool())):std::nullopt;
     if(!integer(*a)||!integer(*b))return {};
@@ -227,14 +270,23 @@ struct Runtime : QObject {
            getApp()->getArgs().dontSaveSettings || getApp()->getArgs().uiSnapshot)return;
         fetching=true;
         status=uiText("Checking module updates...");
-        NetworkRequest(QUrl(QString::fromLatin1(MODULE_URL))).caller(this)
+        fetch(true);
+    }
+    void fetch(bool modern)
+    {
+        // Separate distribution tracks let existing hosts continue to get
+        // their API 1–2 packages. Until API 3 is published, use the old track.
+        NetworkRequest(QUrl(QString::fromLatin1(modern?MODULE_API3_URL:MODULE_URL))).caller(this)
             .timeout(12000).followRedirects(false)
             .header("Cache-Control","no-cache")
-            .onSuccess([this](const NetworkResult &result){
+            .onSuccess([this,modern](const NetworkResult &result){
+                const auto offered=storage.offer(result.getData());
+                if(modern && offered==Store::Result::Rejected){fetch(false);return;}
                 fetching=false;
-                setStatus(storage.offer(result.getData()));
+                setStatus(offered);
             })
-            .onError([this](const NetworkResult &){
+            .onError([this,modern](const NetworkResult &){
+                if(modern){fetch(false);return;}
                 fetching=false;
                 status=uiText("No compatible module update available.");
             }).execute();
@@ -272,6 +324,9 @@ void openModuleDialog(QWidget *parent)
     version->setObjectName("ModeratorExtensionVersion");
     version->setTextFormat(Qt::PlainText);
     layout->addWidget(version);
+    auto *hostApi=new QLabel(uiText("Supported host API: %1").arg(3),&dialog);
+    hostApi->setTextFormat(Qt::PlainText);
+    layout->addWidget(hostApi);
     auto pages=new QTabWidget(&dialog);
     pages->setObjectName("ModeratorExtensionPages");
     for(const auto &p:r.storage.active().pages)
@@ -337,6 +392,11 @@ std::optional<RewardAction> Bundle::rewardAction(const QString &id) const
     for(const auto &action:rewardActions)if(action.id==id)return action;
     return {};
 }
+std::optional<WordMatcher> Bundle::wordMatcher(const QString &id) const
+{
+    for(const auto &matcher:wordMatchers)if(matcher.id==id)return matcher;
+    return {};
+}
 QByteArray ownerKey()
 {
     return QByteArray::fromBase64("3GB9OcyrH3zdcuR5xZAkeoyhQgO1AhhHpsJmWnU8owM=");
@@ -356,24 +416,54 @@ std::optional<Bundle> verify(const QByteArray &envelope,const QByteArray &key)
     if(raw.isEmpty() || !signatureOk(key,raw,sig))return {};
     const auto obj=QJsonDocument::fromJson(raw).object();
     const int api=obj.value("host_api").toInt();
-    if(!onlyKeys(obj,{"type","schema","host_api","revision","version","labels","pages","reward_actions","layout"}) ||
+    if(!onlyKeys(obj,{"type","schema","host_api","revision","version","labels","pages","reward_actions","layout","word_matchers"}) ||
        obj.value("type").toString()!="noctis-moderator-extension" || obj.value("schema").toInt()!=1 ||
-       (api!=1 && api!=2) || (api==1 && obj.contains("layout")) || !obj.value("labels").isObject() ||
+       !integer(obj.value("host_api")) || (api!=1 && api!=2 && api!=3) || (api==1 && obj.contains("layout")) ||
+       (api<3 && obj.contains("word_matchers")) || !obj.value("labels").isObject() ||
        !obj.value("pages").isArray() || !obj.value("reward_actions").isArray())return {};
     Bundle b;
+    b.hostApi=api;
     b.revision=obj.value("revision").toInt(0);
     b.version=obj.value("version").toString();
     static const QRegularExpression version(QStringLiteral("\\A[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}\\z"));
     if(b.revision<=0 || !version.match(b.version).hasMatch())return {};
     b.digest=QCryptographicHash::hash(raw,QCryptographicHash::Sha256);
-    const QSet<QString> allowedLabels{"rules","options","timer","moderation","words","rewards","history","module","action_settings"};
+    QSet<QString> allowedLabels{"rules","options","timer","moderation","words","rewards","history","module","action_settings"};
+    if(api>=3)allowedLabels.unite({"word_hint","word_pattern","word_match_mode","word_substring",
+                                  "word_whole","word_exact","word_all","word_ban","word_delete"});
     const auto labels=obj.value("labels").toObject();
     if(!onlyKeys(labels,allowedLabels))return {};
     for(auto it=labels.begin();it!=labels.end();++it)
     {
-        auto label=text(it.value(),36);
+        auto label=text(it.value(),it.key()=="word_hint"?500:36);
         if(!label)return {};
         b.labels.insert(it.key(),*label);
+    }
+    if(obj.contains("word_matchers"))
+    {
+        const auto value=obj.value("word_matchers");
+        if(!value.isArray() || value.toArray().size()>16)return {};
+        QSet<QString> ids;
+        for(const auto entry:value.toArray())
+        {
+            const auto matcher=entry.toObject();
+            if(!onlyKeys(matcher,{"id","title","help","condition"}))return {};
+            const auto id=matcher.value("id").toString();
+            const auto title=text(matcher.value("title"),52);
+            if(!validActionId(id) || ids.contains(id) || !title)return {};
+            std::optional<Text> help;
+            if(matcher.contains("help"))
+            {
+                help=text(matcher.value("help"),300);
+                if(!help)return {};
+            }
+            int budget=64;
+            const auto condition=matcher.value("condition");
+            if(!checkExpr(condition,{},0,budget,true,true) ||
+               !referencesEvent(condition,"message") || !referencesEvent(condition,"trigger"))return {};
+            b.wordMatchers.append({id,*title,help,matcher.value("condition")});
+            ids.insert(id);
+        }
     }
     const auto pages=obj.value("pages").toArray();
     if(pages.size()>6)return {};
@@ -414,15 +504,16 @@ std::optional<Bundle> verify(const QByteArray &envelope,const QByteArray &key)
         const int min=action.value("minimum_seconds").toInt(0),max=action.value("maximum_seconds").toInt(0);
         if(!validActionId(id) || ids.contains(id) || !title)return {};
         RewardAction a{id,*title,min,max};
+        a.hostApi=api;
         if(action.contains("program"))
         {
-            if(api!=2 || !action.value("program").isObject() || !action.value("fields").isArray() ||
+            if(api<2 || !action.value("program").isObject() || !action.value("fields").isArray() ||
                !action.value("sources").isArray())return {};
             a.sources.clear();
             for(const auto source:action.value("sources").toArray())
             {
                 const auto name=source.toString();
-                if((name!="message" && name!="reward") || a.sources.contains(name))return {};
+                if((name!="message" && name!="reward" && !(api==3 && name=="held")) || a.sources.contains(name))return {};
                 a.sources.append(name);
             }
             if(a.sources.isEmpty())return {};
@@ -440,7 +531,7 @@ std::optional<Bundle> verify(const QByteArray &envelope,const QByteArray &key)
                !a.program.contains("operation"))return {};
             int budget=96;
             for(auto it=a.program.begin();it!=a.program.end();++it)
-                if(!checkExpr(it.value(),names,0,budget))return {};
+                if(!checkExpr(it.value(),names,0,budget,api>=3))return {};
         }
         else
         {
@@ -460,7 +551,9 @@ Store::Result Store::offer(const QByteArray &envelope)
     const auto candidate=verify(envelope,key_);
     if(!candidate)return Result::Rejected;
     const auto &latest=pending_?*pending_:active_;
-    if(candidate->revision<latest.revision ||
+    // When the modern distribution endpoint is temporarily unreachable,
+    // a newer legacy-track package must not remove the active capabilities.
+    if(candidate->hostApi<latest.hostApi || candidate->revision<latest.revision ||
        (candidate->revision==latest.revision && candidate->digest!=latest.digest))return Result::Rejected;
     if(candidate->revision==latest.revision)return Result::Unchanged;
     if(!cache_.isEmpty())
@@ -535,6 +628,14 @@ std::optional<Decision> decide(const RewardAction &action,const QJsonObject &par
     if(!type || !type->isString())return {};
     const auto kind=type->toString();
     if(kind=="skip")return Decision{Operation::Skip};
+    const auto source=event.value("source").toString();
+    if(kind=="ban")
+        return action.hostApi>=3 && (source=="message" || source=="held")
+            ? std::optional<Decision>(Decision{Operation::Ban}) : std::nullopt;
+    if(kind=="delete")
+        return action.hostApi>=3 && source=="message"
+            ? std::optional<Decision>(Decision{Operation::DeleteMessage}) : std::nullopt;
+    if(source=="held" && kind!="timeout")return {};
     if(kind=="untimeout")return Decision{Operation::Untimeout};
     if(kind=="timeout")
     {
@@ -553,6 +654,16 @@ std::optional<Decision> decide(const RewardAction &action,const QJsonObject &par
         return Decision{Operation::Reply,0,plain};
     }
     return {};
+}
+bool matches(const WordMatcher &matcher,const QString &message,
+             const QString &trigger,const QString &source)
+{
+    if((source!="message" && source!="held") || message.size()>500 ||
+       trigger.size()>200 || trigger.simplified().isEmpty())return false;
+    int budget=64;
+    const auto result=eval(matcher.condition,{},{{"message",message},
+        {"trigger",trigger},{"source",source}},0,budget);
+    return result && result->isBool() && result->toBool();
 }
 std::optional<QJsonObject> editParameters(QWidget *parent,const RewardAction &action,
                                           const QJsonObject &current)

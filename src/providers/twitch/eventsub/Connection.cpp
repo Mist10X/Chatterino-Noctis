@@ -13,6 +13,8 @@
 #include "messages/Message.hpp"
 #include "messages/MessageBuilder.hpp"
 #include "messages/MessageElement.hpp"
+#include "providers/twitch/AutoModeration.hpp"
+#include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/eventsub/Controller.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "providers/twitch/eventsub/MessageHandlers.hpp"
@@ -458,11 +460,8 @@ void Connection::onAutomodMessageHold(
     const lib::messages::Metadata &metadata,
     const lib::payload::automod_message_hold::v2::Payload &payload)
 {
-    auto *channel = dynamic_cast<TwitchChannel *>(
-        getApp()
-            ->getTwitch()
-            ->getChannelOrEmpty(payload.event.broadcasterUserLogin.qt())
-            .get());
+    const auto channel = std::dynamic_pointer_cast<TwitchChannel>(
+        getApp()->getTwitch()->getChannelOrEmpty(payload.event.broadcasterUserLogin.qt()));
     if (!channel || channel->isEmpty())
     {
         qCDebug(LOG)
@@ -473,10 +472,20 @@ void Connection::onAutomodMessageHold(
 
     auto time = chronoToQDateTime(metadata.messageTimestamp);
     auto [message, messageAlert] =
-        makeAutomodHoldMessage(channel, time, payload.event);
+        makeAutomodHoldMessage(channel.get(), time, payload.event);
 
-    runInGuiThread([channel, message, messageAlert] {
-        MessageBuilder::triggerHighlights(channel, messageAlert);
+    const auto held = automoderation::heldTimestamp(
+        QString::fromStdString(payload.event.heldAt));
+    const auto room = payload.event.broadcasterUserID.qt();
+    const auto sender = payload.event.userID.qt();
+    const auto author = payload.event.userLogin.qt();
+    const auto messageId = payload.event.messageID.qt();
+    const auto text = payload.event.message.text.qt();
+    runInGuiThread([channel, message, messageAlert, room, sender, author, messageId, text, held, time] {
+        MessageBuilder::triggerHighlights(channel.get(), messageAlert);
+        if (held.isValid())
+            observeAutoModerationHeldMessage(*channel, room, sender, author,
+                messageId, text, held.toMSecsSinceEpoch(), time.toMSecsSinceEpoch());
 
         channel->addMessage(message, MessageContext::Original);
 
