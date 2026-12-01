@@ -387,8 +387,24 @@ void appendLiveUpdateAddRemoveElements(
             builder.emplaceSystemTextAndUpdate(sep, messageText);
         }
 
-        auto *el = appendLiveUpdateEmoteName(builder, emotes[i].name,
-                                              emotes[i].emote, messageText);
+        MessageElement *el;
+        if (emotes[i].emote)
+        {
+            messageText.append(emotes[i].name);
+            messageText.append(' ');
+            el = builder.emplace<EmoteElement>(
+                emotes[i].emote, MessageElementFlags{MessageElementFlag::Text,
+                                                     MessageElementFlag::Emote},
+                MessageColor::System);
+            if (!emotes[i].url.isEmpty())
+            {
+                el->setLink({Link::Url, emotes[i].url});
+            }
+        }
+        else
+        {
+            el = builder.emplaceSystemTextAndUpdate(emotes[i].name, messageText);
+        }
         if (i == emotes.size() - 1)
         {
             el->setTrailingSpace(false);
@@ -1359,6 +1375,10 @@ MessageBuilder::MessageBuilder(LiveUpdatesAddEmoteMessageTag /*unused*/,
 
     this->message().flags.set(MessageFlag::System);
     this->message().flags.set(MessageFlag::LiveUpdatesAdd);
+    if (platform == u"7TV")
+    {
+        this->message().channelNotice = Message::ChannelNotice::SevenTVEmoteAdded;
+    }
     this->message().flags.set(MessageFlag::DoNotTriggerNotification);
 }
 
@@ -1397,6 +1417,10 @@ MessageBuilder::MessageBuilder(LiveUpdatesRemoveEmoteMessageTag /*unused*/,
 
     this->message().flags.set(MessageFlag::System);
     this->message().flags.set(MessageFlag::LiveUpdatesRemove);
+    if (platform == u"7TV")
+    {
+        this->message().channelNotice = Message::ChannelNotice::SevenTVEmoteRemoved;
+    }
     this->message().flags.set(MessageFlag::DoNotTriggerNotification);
 }
 
@@ -1915,11 +1939,22 @@ MessagePtr MessageBuilder::makeHostingSystemMessage(const QString &channelName,
 }
 
 MessagePtr MessageBuilder::makeDeletionMessageFromIRC(
-    const MessagePtr &originalMessage)
+    const MessagePtr &originalMessage, const QDateTime &time)
 {
     MessageBuilder builder;
 
-    builder.emplace<TimestampElement>();
+    // History and live IRC use the deletion event's full timestamp. If an
+    // older history provider omitted it, never sort the deletion before its
+    // original message.
+    const auto &originalTime = originalMessage->serverReceivedTime;
+    const auto eventTime = originalTime.isValid() &&
+                                   (!time.isValid() || time < originalTime)
+                               ? originalTime
+                               : time;
+    builder.emplace<TimestampElement>(eventTime.time());
+    builder.message().serverReceivedTime = eventTime;
+    builder.message().channelName = originalMessage->channelName;
+    builder.message().platform = originalMessage->platform;
     builder.message().flags.set(MessageFlag::System);
     builder.message().flags.set(MessageFlag::DoNotTriggerNotification);
     builder.message().flags.set(MessageFlag::ModerationAction);

@@ -71,6 +71,7 @@ TEST(SeventvEventAPI, SnapshotDetectsOnlyActualMapChanges)
     ASSERT_EQ(changes.removed.size(),1u);
     EXPECT_EQ(changes.added.front()->name.string,QStringLiteral("hero"));
     EXPECT_EQ(changes.removed.front()->name.string,QStringLiteral("old"));
+    EXPECT_EQ(changes.removed.front(), previous.at(EmoteName{"old"}));
     const auto none = seventv::detail::diffEmotes(current,current);
     EXPECT_TRUE(none.added.empty());
     EXPECT_TRUE(none.removed.empty());

@@ -5,7 +5,9 @@
 #pragma once
 
 #include <QByteArray>
+#include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -35,7 +37,8 @@ using PageCallback = std::function<void(const QJsonObject &page)>;
 /// `caller` is gone.
 void requestPage(const QString &userId, const QString &login,
                  const QString &channel, const QJsonObject &before,
-                 const QObject *caller, PageCallback callback);
+                 const QObject *caller, PageCallback callback,
+                 bool sampleCount = false, bool fresh = false);
 
 /// Starts on the newest page in the background (the usercard calls it when
 /// it opens). A requestPage for that page shortly after gets it at once, or
@@ -45,6 +48,37 @@ void prefetch(const QString &userId, const QString &login,
 
 /// Messages a page returns at most.
 constexpr int PAGE_SIZE = 100;
+/// Display saturates at 999 confirmed distinct messages, independently of
+/// the upstream raw-line limits (which may include duplicates).
+constexpr int COUNT_LIMIT = 999;
+constexpr int COUNT_FETCH_LIMIT = 1100;
+QString countDisplay(int count);
+
+/// A card can obtain the same message from several pages and Twitch
+/// moderation history. Keep IDs, not page totals, and
+/// never shrink the count when the scrollback discards older visible rows.
+/// Public data is kept separately so a source refusal can revoke it.
+class MessageCount
+{
+public:
+    enum class Source { Public, Other };
+    void observePage(const QJsonObject &page, const QString &userId,
+                     const QString &channel, Source source);
+    void observeMessage(const QString &id, Source source);
+    void markAvailable(Source source);
+    int total() const;
+    QString display() const { return countDisplay(this->total()); }
+    QJsonArray publicIds() const;
+
+private:
+    struct Observed {
+        QSet<QString> ids;
+        bool available = false;
+    };
+    Observed &bucket(Source source);
+    Observed public_;
+    Observed other_;
+};
 
 /// One raw IRC line of a mirror's answer as a history row, or nothing when it
 /// is not this person's chat message in this channel.

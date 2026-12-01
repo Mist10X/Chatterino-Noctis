@@ -8,6 +8,8 @@
 #include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/moderationactions/ModerationAction.hpp"
+#include "messages/Emote.hpp"
+#include "messages/Image.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "messages/Message.hpp"
@@ -25,6 +27,7 @@
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
 #include "util/ChannelHelpers.hpp"
+#include "widgets/helper/CornerBanners.hpp"
 
 #include <QDebug>
 #include <QFontDatabase>
@@ -105,6 +108,79 @@ public:
 
 }  // namespace
 
+TEST(CornerBanner, GiftNamePrefersTwitchLoginOverLocalizedName)
+{
+    MockApplication app;
+    QWidget host;
+    const auto bannerName = [&](QString login, QString displayName) {
+        CornerBanner banner({.kind = CornerBannerData::Kind::GiftSubs,
+                             .login = std::move(login),
+                             .displayName = std::move(displayName),
+                             .amount = 5}, &host);
+        return banner.accessibleName();
+    };
+    EXPECT_TRUE(bannerName("digitalzvonko", QStringLiteral("寝に眠たい"))
+                    .contains("digitalzvonko"));
+    EXPECT_TRUE(bannerName("nickcase", "NickCase").contains("NickCase"));
+    EXPECT_TRUE(bannerName("nickcase", {}).contains("nickcase"));
+    EXPECT_FALSE(bannerName("ananonymousgifter", "Anonymous")
+                     .contains("ananonymousgifter"));
+}
+
+TEST(MessageLayout, LiveEmoteNoticeFitsInOneTextLine)
+{
+    MockApplication app;
+    app.settings.emoteScale = 2.F;
+    MessageColors colors;
+    for (const auto dimensions : {QSize(120, 240), QSize(240, 120), QSize(240, 30)})
+    {
+        QPixmap pixmap(dimensions);
+        pixmap.fill(Qt::green);
+        const auto emote = std::make_shared<Emote>(Emote{
+            .name = EmoteName{"fixture"},
+            .images = ImageSet{Image::fromResourcePixmap(pixmap)}});
+        const std::vector<LiveUpdateEmote> emotes{LiveUpdateEmote{emote}};
+        for (const auto scale : {.75F, 1.F, 1.25F, 1.5F, 2.F, 3.F})
+        {
+            const auto time = QDateTime::currentDateTime();
+            const auto height = app.fonts.getFontMetrics(FontStyle::ChatMedium, scale).height();
+            for (const auto message : {
+                     MessageBuilder(liveUpdatesAddEmoteMessage, "7TV", "mod", emotes, time).release(),
+                     MessageBuilder(liveUpdatesRemoveEmoteMessage, "7TV", "mod", emotes, time).release()})
+            {
+                MessageLayout layout(message);
+                layout.layout({.messageColors = colors,
+                               .flags = {MessageElementFlag::Timestamp, MessageElementFlag::Username,
+                                         MessageElementFlag::Text, MessageElementFlag::EmoteImage},
+                               .width = int(900 * scale),
+                               .scale = scale,
+                               .imageScale = scale,
+                               .emoteScale = scale,
+                               .message = *message}, false);
+                ASSERT_EQ(layout.getLineCount(), 1U);
+                EXPECT_LE(layout.getHeight(), std::ceil(height + 8 * scale));
+                const ImageLayoutElement *image = nullptr;
+                for (int y = 0; y < layout.getHeight() && !image; ++y)
+                {
+                    for (int x = 0; x < int(900 * scale) && !image; ++x)
+                    {
+                        image = dynamic_cast<const ImageLayoutElement *>(
+                            layout.getElementAt(QPointF(x, y)));
+                    }
+                }
+                ASSERT_NE(image, nullptr);
+                const auto rect = image->getRect();
+                EXPECT_LE(rect.height(), height + .001);
+                EXPECT_LE(rect.width(), 3 * height + .001);
+                EXPECT_GE(rect.top(), int(4 * scale) - .001);
+                EXPECT_LE(rect.bottom(), layout.getHeight() - int(4 * scale) + 1.);
+                EXPECT_NEAR(rect.width() / rect.height(),
+                            double(dimensions.width()) / dimensions.height(), .001);
+            }
+        }
+    }
+}
+
 TEST(TextElement, BasicCase)
 {
     auto test = MessageLayoutTest("abc");
@@ -157,7 +233,7 @@ TEST(PaintedNames, GrayscaleMaskAddsEdgeContrastWithoutNewBackgroundPixels)
     }
 }
 
-TEST(TextElement, ReplyPreviewHasItsOwnReadableFontAndBoundedDisplay)
+TEST(TextElement, ReplyPreviewFitsAvailableWidthAtEveryScale)
 {
     MockApplication app;
     app.settings.chatFontSize = 10;
@@ -166,7 +242,7 @@ TEST(TextElement, ReplyPreviewHasItsOwnReadableFontAndBoundedDisplay)
     const auto normal = app.getFonts()->getFont(FontStyle::ChatMedium, 1.F);
     EXPECT_GT(reply.pointSizeF(), small.pointSizeF());
     EXPECT_LT(reply.pointSizeF(), normal.pointSizeF());
-    QString body = QString(63, u'a') + QString::fromUtf8("👩‍💻") + QString(100, u'b');
+    const QString body = QStringLiteral("БЕН РАДУЕТСЬЯ ЧТО ЕГО 1050ti начала тянуть игру после настроек графики — теперь всё работает.");
     SingleLineTextElement preview(body, {MessageElementFlag::RepliedMessage, MessageElementFlag::Text},
                                   MessageColor::Text, FontStyle::ChatReply);
     EXPECT_EQ(preview.getTooltip(), body);
@@ -175,15 +251,31 @@ TEST(TextElement, ReplyPreviewHasItsOwnReadableFontAndBoundedDisplay)
     MessageColors colors;
     for(float scale : {1.F, 1.5F})
     {
-        MessageLayoutContainer container;
-        container.beginLayout(3000, scale, 1, 1, 1, false, {});
-        preview.addToContainer(container, {.messageColors=colors,
-            .flags={MessageElementFlag::RepliedMessage, MessageElementFlag::Text},
-            .width=3000, .scale=scale, .message=message});
-        container.endLayout();
-        const auto *first = container.getElementAt(QPointF(12 * scale, container.getHeight()/2));
-        ASSERT_NE(first, nullptr);
-        EXPECT_EQ(first->getText(), QString(63, u'a') + u'…');
+        for (const auto width : {3000, 360})
+        {
+            MessageLayoutContainer container;
+            container.beginLayout(width, scale, 1, 1, 1, false, {});
+            preview.addToContainer(container, {.messageColors=colors,
+                .flags={MessageElementFlag::RepliedMessage, MessageElementFlag::Text},
+                .width=width, .scale=scale, .message=message});
+            container.endLayout();
+            const auto *first = container.getElementAt(
+                QPointF(12 * scale, container.getHeight()/2));
+            ASSERT_NE(first, nullptr);
+            if (width == 3000)
+            {
+                EXPECT_EQ(first->getText(), body);
+                EXPECT_FALSE(first->isElidedText());
+            }
+            else
+            {
+                EXPECT_TRUE(first->getText().endsWith(u'…'));
+                EXPECT_LT(first->getText().size(), body.size());
+                EXPECT_TRUE(first->isElidedText());
+                EXPECT_LE(first->getRect().right(), width);
+            }
+            EXPECT_EQ(container.getLineCount(), 1);
+        }
     }
 }
 
@@ -449,6 +541,38 @@ protected:
         return bounds;
     }
 };
+
+TEST_F(PunishmentIndicatorTest, SevenTVNoticeRendersProviderLogo)
+{
+    LiveUpdateEmote emote;
+    emote.name = "fixture";
+    const auto now = QDateTime::currentDateTime();
+    const auto cyanPixels = [](const QImage &image) {
+        int count = 0;
+        for (int y = 0; y < image.height(); ++y)
+        {
+            for (int x = 0; x < image.width(); ++x)
+            {
+                const auto color = image.pixelColor(x, y);
+                count += color.red() < 95 && color.green() > 125 &&
+                         color.blue() > color.green() + 15;
+            }
+        }
+        return count;
+    };
+    for (const auto scale : {1.F, 1.5F, 2.F})
+    {
+        const auto add = MessageBuilder(liveUpdatesAddEmoteMessage, "7TV", {},
+                                        {emote}, now).release();
+        const auto remove = MessageBuilder(liveUpdatesRemoveEmoteMessage, "7TV", {},
+                                           {emote}, now).release();
+        const auto bttv = MessageBuilder(liveUpdatesAddEmoteMessage, "BTTV", {},
+                                         {emote}, now).release();
+        EXPECT_GT(cyanPixels(this->paint(add, scale, 1.5).image), 10);
+        EXPECT_GT(cyanPixels(this->paint(remove, scale, 1.5).image), 10);
+        EXPECT_EQ(cyanPixels(this->paint(bttv, scale, 1.5).image), 0);
+    }
+}
 
 TEST_F(PunishmentIndicatorTest, UsesTypedFlagsRatherThanSystemOrMessageText)
 {

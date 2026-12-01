@@ -263,8 +263,10 @@ void MessageLayoutContainer::breakLine()
             // letters and lowercase letters with descenders.
             yExtra = -this->descent_ / 2.0;
         }
-        else if (this->centerBadges_ && element->getCreator().getFlags().has(
-                                            MessageElementFlag::EmoteImage))
+        else if ((this->centerBadges_ ||
+                  this->flags_.hasAny(MessageFlag::LiveUpdatesAdd,
+                                      MessageFlag::LiveUpdatesRemove)) &&
+                 element->getCreator().getFlags().has(MessageElementFlag::EmoteImage))
         {
             yExtra = -(this->lineHeight_ - element->getRect().height()) / 2.0;
         }

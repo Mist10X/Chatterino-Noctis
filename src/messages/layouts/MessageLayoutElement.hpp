@@ -57,6 +57,16 @@ public:
 
     MessageLayoutElement *setText(const QString &text_);
 
+    void setElidedText(bool value)
+    {
+        this->elidedText_ = value;
+    }
+
+    bool isElidedText() const
+    {
+        return this->elidedText_;
+    }
+
     virtual void addCopyTextToString(QString &str, uint32_t from = 0,
                                      uint32_t to = UINT32_MAX) const = 0;
     virtual size_t getSelectionIndexCount() const = 0;
@@ -86,6 +96,7 @@ private:
     size_t line_{};
 
     int wordId_ = -1;
+    bool elidedText_ = false;
 };
 
 class ImageLayoutElement : public MessageLayoutElement
@@ -273,6 +284,10 @@ public:
         WatchStreak,
         AutoModHeld,
         ModeratorAnniversary,
+        EmoteAdded,
+        EmoteRemoved,
+        SevenTVEmoteAdded,
+        SevenTVEmoteRemoved,
     };
 
     NoticeIconLayoutElement(MessageElement &creator, Icon icon, QColor color,

@@ -216,7 +216,8 @@ public:
     static MessagePtr makeHostingSystemMessage(const QString &channelName,
                                                bool hostOn);
     static MessagePtr makeDeletionMessageFromIRC(
-        const MessagePtr &originalMessage);
+        const MessagePtr &originalMessage,
+        const QDateTime &time = QDateTime::currentDateTime());
     static MessagePtr makeListOfUsersMessage(QString prefix, QStringList users,
                                              Channel *channel,
                                              MessageFlags extraFlags = {});

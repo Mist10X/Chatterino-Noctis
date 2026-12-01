@@ -155,6 +155,8 @@ struct Page {
     QPointer<QObject> caller;
     bool hasCaller = false;
     PageCallback callback;
+    int fetchLimit = PAGE_SIZE + 2;
+    bool sampleCount = false;
     qint64 deadline = 0;
 
     size_t pending = 0;
@@ -211,7 +213,7 @@ void deliver(const PagePtr &page, QJsonObject result)
 void finish(const PagePtr &page)
 {
     auto result = emptyResult(*page);
-    if (page->refused)
+    if (page->refused || isRefused(page->userId, page->channel))
     {
         result.insert("status", "refused");
         result.insert("error", "refused");
@@ -266,6 +268,29 @@ void finish(const PagePtr &page)
         result.insert("error", "cursor_stalled");
     }
     result.insert("more", more);
+    // Keep an ID summary even for ordinary history pages: the next page can
+    // contain messages missing from the original sample, including overlap.
+    QJsonArray countIds;
+    for (auto it = page->rows.cbegin();
+         it != page->rows.cend() && countIds.size() < COUNT_LIMIT;
+         ++it)
+    {
+        countIds.append(it.key());
+    }
+    result.insert("known_count", int(countIds.size()));
+    result.insert("count_ids", countIds);
+    result.insert("count_partial", page->failures > 0 ||
+        (countIds.size() < COUNT_LIMIT && page->horizon.has_value()));
+    // Some sources return fewer rows than requested or contain repeated IDs.
+    // Verify a near-boundary sample with one older page; do not round 998 up.
+    if (page->sampleCount && countIds.size() < COUNT_LIMIT &&
+        page->horizon.has_value() && !rows.empty())
+    {
+        const auto &last = rows.back();
+        result.insert("count_probe_cursor",
+            QJsonObject{{"time_utc", last.value("time_utc")},
+                        {"id", last.value("id")}});
+    }
     if (page->failures > 0)
     {
         // Another mirror may hold rows in this range: not the end of history.
@@ -285,7 +310,8 @@ void read(Page &page, const QByteArray &body)
         {
             continue;
         }
-        ++lines;
+        if (++lines > page.fetchLimit)
+            break;
         auto row = parseLine(trimmed, page.userId, page.channel);
         if (!row)
         {
@@ -301,7 +327,11 @@ void read(Page &page, const QByteArray &body)
         }
         page.rows.insert(id, *row);
     }
-    if (lines >= PAGE_SIZE && oldest)
+    // Leave room for the inclusive cursor and upstream off-by-one caps.
+    // Even a mirror that stops at 998 rows might still have older data.
+    const int horizonThreshold = page.sampleCount ? COUNT_LIMIT - 1
+                                                   : PAGE_SIZE;
+    if (lines >= horizonThreshold && oldest)
     {
         page.horizon = page.horizon ? std::max(*page.horizon, *oldest) : *oldest;
     }
@@ -314,7 +344,7 @@ QString requestUrl(size_t index, const Page &page)
            u"/userid/" + page.userId + u"?raw&reverse=true&from=" +
            QString::fromUtf8(QUrl::toPercentEncoding(utcText(0))) + u"&to=" +
            QString::fromUtf8(QUrl::toPercentEncoding(utcText(page.untilMs))) +
-           u"&limit=" + QString::number(PAGE_SIZE);
+           u"&limit=" + QString::number(page.fetchLimit);
 }
 
 void answered(const PagePtr &page, size_t index)
@@ -469,6 +499,90 @@ QString refusalKind(const QByteArray &body)
                                            : QStringLiteral("channel");
 }
 
+QString countDisplay(int count)
+{
+    if (count < 0)
+        return QStringLiteral("—");
+    if (count >= COUNT_LIMIT)
+        return QStringLiteral("999+");
+    return QString::number(count);
+}
+
+MessageCount::Observed &MessageCount::bucket(Source source)
+{
+    return source == Source::Public ? this->public_ : this->other_;
+}
+
+void MessageCount::markAvailable(Source source)
+{
+    this->bucket(source).available = true;
+}
+
+void MessageCount::observeMessage(const QString &id, Source source)
+{
+    if (id.isEmpty())
+        return;
+    auto &observed = this->bucket(source);
+    observed.available = true;
+    if (observed.ids.size() < COUNT_LIMIT)
+        observed.ids.insert(id);
+}
+
+void MessageCount::observePage(const QJsonObject &page, const QString &userId,
+                               const QString &channel, Source source)
+{
+    if (userId.isEmpty() || channel.isEmpty() ||
+        page.value("identity").toObject().value("user_id").toString() != userId ||
+        page.value("channel").toString().compare(channel, Qt::CaseInsensitive) != 0)
+        return;
+    const auto status = page.value("status").toString();
+    if (status == u"refused" && source == Source::Public)
+    {
+        this->public_ = {};
+        return;
+    }
+    if (status != u"found" && status != u"empty" && status != u"end")
+        return;
+    this->markAvailable(source);
+    // These IDs were already validated by the direct public-log reader.
+    if (source == Source::Public && page.value("source").toString() == u"public_logs")
+    {
+        for (const auto &value : page.value("count_ids").toArray())
+            this->observeMessage(value.toString(), source);
+    }
+    // Local/older pages may not include a count summary.
+    for (const auto &value : page.value("rows").toArray())
+    {
+        const auto row = value.toObject();
+        if (row.value("user_id").toString() == userId &&
+            row.value("channel").toString().compare(channel, Qt::CaseInsensitive) == 0 &&
+            !row.value("user").toString().isEmpty() &&
+            QDateTime::fromString(row.value("time_utc").toString(), Qt::ISODateWithMs).isValid())
+            this->observeMessage(row.value("id").toString(), source);
+    }
+}
+
+int MessageCount::total() const
+{
+    if (!this->public_.available && !this->other_.available)
+        return -1;
+    int count = int(this->other_.ids.size());
+    for (const auto &id : this->public_.ids)
+    {
+        if (!this->other_.ids.contains(id) && ++count >= COUNT_LIMIT)
+            return COUNT_LIMIT;
+    }
+    return std::min(count, COUNT_LIMIT);
+}
+
+QJsonArray MessageCount::publicIds() const
+{
+    QJsonArray ids;
+    for (const auto &id : this->public_.ids)
+        ids.append(id);
+    return ids;
+}
+
 std::optional<QJsonObject> parseLine(const QByteArray &line,
                                      const QString &userId,
                                      const QString &channel)
@@ -550,6 +664,43 @@ std::shared_ptr<Prefetched> livePrefetch(const QString &key)
     return entry;
 }
 
+void clearRefusedData(QJsonObject &page)
+{
+    page.insert("status", "refused");
+    page.insert("error", "refused");
+    page.insert("rows", QJsonArray{});
+    page.insert("more", false);
+    page.insert("next_cursor", QJsonValue::Null);
+    page.remove("known_count");
+    page.remove("count_ids");
+    page.remove("count_partial");
+    page.remove("count_probe_cursor");
+}
+
+void completePrefetch(const QString &key,
+                      const std::shared_ptr<Prefetched> &entry,
+                      QJsonObject page)
+{
+    page.remove("count_probe_cursor");
+    if (isRefused(page.value("identity").toObject().value("user_id").toString(),
+                  page.value("channel").toString().toLower()))
+        clearRefusedData(page);
+    entry->done = true;
+    entry->at = nowMs();
+    entry->result = page;
+    const auto status = page.value("status").toString();
+    if (status != u"found" && status != u"empty" &&
+        prefetched().value(key) == entry)
+    {
+        prefetched().remove(key);
+    }
+    for (auto &[caller, callback] : std::exchange(entry->waiting, {}))
+    {
+        if (caller)
+            callback(page);
+    }
+}
+
 }  // namespace
 
 void prefetch(const QString &userId, const QString &login,
@@ -568,34 +719,42 @@ void prefetch(const QString &userId, const QString &login,
     entry->at = nowMs();
     prefetched().insert(key, entry);
     requestPage(userId, login, channel, {}, nullptr,
-                [key, entry](const QJsonObject &page) {
-                    entry->done = true;
-                    entry->at = nowMs();
-                    entry->result = page;
-                    const auto status = page.value("status").toString();
-                    if (status != u"found" && status != u"empty" &&
-                        prefetched().value(key) == entry)
+                [key, entry, userId, login, channel](const QJsonObject &page) {
+                    const auto probe = page.value("count_probe_cursor").toObject();
+                    if (probe.isEmpty())
                     {
-                        // a failure is not kept: the button asks again
-                        prefetched().remove(key);
+                        completePrefetch(key, entry, page);
+                        return;
                     }
-                    for (auto &[caller, callback] :
-                         std::exchange(entry->waiting, {}))
-                    {
-                        if (caller)
-                        {
-                            callback(page);
-                        }
-                    }
-                });
+                    // This is a count-only continuation at the sample's
+                    // oldest bound; keep the history page and its cursor
+                    // unchanged, and share the result with all callers.
+                    requestPage(userId, login, channel, probe, nullptr,
+                        [key, entry, userId, channel, page](const QJsonObject &older) {
+                            if (older.value("status").toString() == u"refused")
+                            {
+                                completePrefetch(key, entry, older);
+                                return;
+                            }
+                            MessageCount count;
+                            count.observePage(page, userId, channel, MessageCount::Source::Public);
+                            count.observePage(older, userId, channel, MessageCount::Source::Public);
+                            auto combined = page;
+                            combined.insert("known_count", count.total());
+                            combined.insert("count_ids", count.publicIds());
+                            completePrefetch(key, entry, combined);
+                        });
+                }, true);
 }
 
 void requestPage(const QString &userId, const QString &login,
                  const QString &channel, const QJsonObject &before,
-                 const QObject *caller, PageCallback callback)
+                 const QObject *caller, PageCallback callback, bool sampleCount,
+                 bool fresh)
 {
     // The newest page may be on its way already (asked when the card opened).
-    if (before.isEmpty() && caller != nullptr)
+    if (!fresh && before.isEmpty() && caller != nullptr &&
+        !isRefused(userId, channel.toLower()))
     {
         if (auto entry = livePrefetch(prefetchKey(userId, channel)))
         {
@@ -608,7 +767,15 @@ void requestPage(const QString &userId, const QString &login,
             // as a request would: answered later, not inside this call
             QTimer::singleShot(0, guard.data(),
                                [result = entry->result,
+                                userId, channel,
                                 callback = std::move(callback)] {
+                                   if (isRefused(userId, channel.toLower()))
+                                   {
+                                       auto refused = result;
+                                       clearRefusedData(refused);
+                                       callback(refused);
+                                       return;
+                                   }
                                    callback(result);
                                });
             return;
@@ -622,6 +789,8 @@ void requestPage(const QString &userId, const QString &login,
     page->caller = const_cast<QObject *>(caller);
     page->hasCaller = caller != nullptr;
     page->callback = std::move(callback);
+    page->sampleCount = sampleCount && before.isEmpty();
+    page->fetchLimit = page->sampleCount ? COUNT_FETCH_LIMIT : PAGE_SIZE + 2;
     page->deadline = nowMs() + PAGE_DEADLINE_MS;
     page->untilMs = QDateTime::currentMSecsSinceEpoch();
 

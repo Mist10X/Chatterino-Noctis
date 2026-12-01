@@ -39,7 +39,6 @@
 #include <QUrl>
 #include <QTimer>
 #include <QTextDocumentFragment>
-#include <QTextBoundaryFinder>
 #include <QRegularExpression>
 #include <QJsonValue>
 #include <QLocale>
@@ -462,6 +461,20 @@ void EmoteElement::addToContainer(MessageLayoutContainer &container,
                 isBadge ? container.getBadgeScale() : container.getEmoteScale();
             auto emoteScale = getSettings()->emoteScale.getValue();
             auto size = image->size() * scale * emoteScale;
+            if (ctx.message.flags.hasAny(MessageFlag::LiveUpdatesAdd,
+                                         MessageFlag::LiveUpdatesRemove))
+            {
+                // Event notices are a compact line of text with inline
+                // thumbnails. Fit the image into that line without cropping
+                // tall emotes or letting wide ones fill the notice.
+                const auto height = getApp()->getFonts()->getFontMetrics(
+                    FontStyle::ChatMedium, container.getScale()).height();
+                const QSizeF limit(3 * height, height);
+                if (size.width() > limit.width() || size.height() > limit.height())
+                {
+                    size.scale(limit, Qt::KeepAspectRatio);
+                }
+            }
 
             container.addElement(this->makeImageLayoutElement(image, size));
             return;
@@ -1549,18 +1562,9 @@ std::unique_ptr<MessageElement> TextElement::clone() const
 }
 
 namespace {
-constexpr qsizetype replyPreviewLimit = 64;
-
-QString compactReplyPreview(const QString &text)
-{
-    if (text.size() <= replyPreviewLimit)
-        return text;
-    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
-    finder.setPosition(replyPreviewLimit);
-    if (!finder.isAtBoundary())
-        finder.toPreviousBoundary();
-    return text.left(qMax<qsizetype>(0, finder.position())).trimmed() + u'…';
-}
+// Preserve the existing serialized tooltip metadata for long replies.
+// On-screen clipping and tooltip visibility are determined by the layout.
+constexpr qsizetype legacyReplyTooltipThreshold = 64;
 }  // namespace
 
 SingleLineTextElement::SingleLineTextElement(const QString &text,
@@ -1572,7 +1576,8 @@ SingleLineTextElement::SingleLineTextElement(const QString &text,
     , style_(style)
     , words_(text.split(' '))
 {
-    if (flags.has(MessageElementFlag::RepliedMessage) && text.size() > replyPreviewLimit)
+    if (flags.has(MessageElementFlag::RepliedMessage) &&
+        text.size() > legacyReplyTooltipThreshold)
         this->setTooltip(text);
 }
 
@@ -1607,10 +1612,9 @@ void SingleLineTextElement::addToContainer(MessageLayoutContainer &container,
         QString currentText;
 
         bool firstIteration = true;
-        const auto words = this->getFlags().has(MessageElementFlag::RepliedMessage)
-            ? compactReplyPreview(this->words_.join(' ')).split(' ')
-            : this->words_;
-        for (const auto &word : words)
+        bool clipped = false;
+        const bool reply = this->getFlags().has(MessageElementFlag::RepliedMessage);
+        for (const auto &word : this->words_)
         {
             if (firstIteration)
             {
@@ -1635,6 +1639,7 @@ void SingleLineTextElement::addToContainer(MessageLayoutContainer &container,
                                            container.remainingWidth());
                     if (currentText != prev)
                     {
+                        clipped = true;
                         done = true;
                         break;
                     }
@@ -1657,6 +1662,11 @@ void SingleLineTextElement::addToContainer(MessageLayoutContainer &container,
                                                   emoteSize.width()))
                         {
                             currentText += ellipsis;
+                            if (reply)
+                                currentText = metrics.elidedText(
+                                    currentText, Qt::ElideRight,
+                                    container.remainingWidth());
+                            clipped = true;
                             done = true;
                             break;
                         }
@@ -1684,8 +1694,9 @@ void SingleLineTextElement::addToContainer(MessageLayoutContainer &container,
         if (!currentText.isEmpty())
         {
             auto width = metrics.horizontalAdvance(currentText);
-            container.addElementNoLineBreak(
-                getTextLayoutElement(currentText, width, false));
+            auto *last = getTextLayoutElement(currentText, width, false);
+            last->setElidedText(reply && clipped);
+            container.addElementNoLineBreak(last);
         }
 
         container.breakLine();

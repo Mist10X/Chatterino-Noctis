@@ -399,7 +399,7 @@ private:
 class UsercardFactRow final : public QWidget
 {
 public:
-    enum class Icon { Created, Followers };
+    enum class Icon { Created, Followers, Messages };
 
     UsercardFactRow(Label *label, Icon icon, QWidget *parent)
         : QWidget(parent)
@@ -442,10 +442,18 @@ protected:
             painter.drawLine(QPointF(4.5, 1), QPointF(4.5, 4.5));
             painter.drawLine(QPointF(10.5, 1), QPointF(10.5, 4.5));
         }
-        else
+        else if (this->icon_ == Icon::Followers)
         {
             painter.drawEllipse(QRectF(5, 1, 5, 5));
             painter.drawArc(QRectF(2, 6, 11, 13), 0, 180 * 16);
+        }
+        else
+        {
+            painter.drawRoundedRect(QRectF(1.5, 2, 12, 9), 2, 2);
+            painter.drawLine(QPointF(4, 11), QPointF(4, 14));
+            painter.drawLine(QPointF(4, 14), QPointF(7, 11));
+            painter.drawLine(QPointF(4, 5), QPointF(11, 5));
+            painter.drawLine(QPointF(4, 8), QPointF(9, 8));
         }
     }
 
@@ -2837,6 +2845,9 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
             }
             metadata.emplace<Label>(uiText(TEXT_FOLLOWERS).arg(""))
                 .assign(&this->ui_.followerCountLabel);
+            metadata.emplace<Label>(uiText("Messages found in channel: %1").arg(u"…"))
+                .assign(&this->ui_.logMessageCountLabel);
+            this->ui_.logMessageCountLabel->hide();
             metadata.emplace<Label>(uiText(TEXT_CREATED).arg(""))
                 .assign(&this->ui_.createdDateLabel);
             metadata.emplace<Label>("").assign(&this->ui_.lastLiveLabel);
@@ -2974,6 +2985,14 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     }
     factsLayout->addWidget(new UsercardFactRow(
         this->ui_.followerCountLabel, UsercardFactRow::Icon::Followers, facts));
+    factsLayout->addWidget(new UsercardFactRow(
+        this->ui_.logMessageCountLabel, UsercardFactRow::Icon::Messages, facts));
+    for (auto *label : {this->ui_.createdDateLabel, this->ui_.followageLabel,
+                        this->ui_.subageLabel, this->ui_.subGiftLabel,
+                        this->ui_.followerCountLabel, this->ui_.logMessageCountLabel})
+    {
+        label->setFontStyle(FontStyle::UiTabs);
+    }
     // The facts sit in a rounded panel instead of between two lines.
     auto *factsHost = new QWidget(this->ui_.profile);
     auto *factsHostLayout = new QVBoxLayout(factsHost);
@@ -3418,6 +3437,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     for (auto *label : {this->ui_.nameLabel, this->ui_.localizedNameLabel,
                         this->ui_.userIDLabel, this->ui_.pronounsLabel,
                         this->ui_.followerCountLabel,
+                        this->ui_.logMessageCountLabel,
                         this->ui_.createdDateLabel, this->ui_.lastLiveLabel,
                         this->ui_.userColorLabel, this->ui_.statusLabel,
                         this->ui_.chatterCountLabel, this->ui_.followageLabel,
@@ -3512,6 +3532,7 @@ void UserInfoPopup::themeChangedEvent()
         // explicit foreground palette so the card does not depend on the
         // operating system's (possibly light) default palette.
         for (auto *label : {this->ui_.createdDateLabel, this->ui_.followerCountLabel,
+                            this->ui_.logMessageCountLabel,
                             this->ui_.followageLabel, this->ui_.subageLabel,
                             this->ui_.subGiftLabel})
         {
@@ -5924,6 +5945,14 @@ bool UserInfoPopup::canUsePublicHistory() const
 
 void UserInfoPopup::resetPublicHistory()
 {
+    this->logMessageCount_ = {};
+    this->ui_.logMessageCountLabel->setText(
+        uiText("Messages found in channel: %1").arg(u"…"));
+    this->ui_.logMessageCountLabel->hide();
+    this->historyRechecking_ = false;
+    this->historyRecheckAdded_ = false;
+    this->historyRecheckFailed_ = false;
+    this->historyRecheckPublicPending_ = false;
     this->publicHistoryCursor_ = {};
     this->publicHistoryMessages_.clear();
     this->publicHistoryIncomplete_.clear();
@@ -5940,6 +5969,38 @@ void UserInfoPopup::resetPublicHistory()
     this->historyViewportFillQueued_ = false;
     this->publicHistoryWindowLimited_ = false;
     this->updatePublicHistoryButton();
+}
+
+void UserInfoPopup::finishHistoryRecheck(bool added, bool failed)
+{
+    this->historyRecheckAdded_ |= added;
+    this->historyRecheckFailed_ |= failed;
+    if (std::exchange(this->historyRecheckPublicPending_, false) &&
+        this->canUsePublicHistory())
+    {
+        this->requestPublicHistory(HistoryRequest::Recheck);
+        return;
+    }
+    this->historyRechecking_ = false;
+    this->publicHistoryStatus_ = this->historyRecheckAdded_
+        ? tr("Найдены дополнительные сообщения")
+        : this->historyRecheckFailed_ ? tr("Историю удалось проверить не полностью")
+                                     : tr("Новых сообщений не найдено");
+    this->updatePublicHistoryButton();
+    this->updateUsercardMessagesVisibility();
+}
+
+void UserInfoPopup::refreshLogMessageCount()
+{
+    const bool visible = getSettings()->usercardPublicLogs &&
+        dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()) != nullptr &&
+        !this->isKick_ && !this->isYouTube_;
+    this->ui_.logMessageCountLabel->setVisible(visible);
+    if (visible)
+    {
+        this->ui_.logMessageCountLabel->setText(
+            uiText("Messages found in channel: %1").arg(this->logMessageCount_.display()));
+    }
 }
 
 bool UserInfoPopup::hasCachedOlderHistory() const
@@ -6003,21 +6064,24 @@ void UserInfoPopup::scheduleHistoryViewportFill()
 
 void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
 {
-    const bool userInitiated = reason == HistoryRequest::Manual;
+    const bool recheck = reason == HistoryRequest::Recheck;
+    const bool userInitiated = reason != HistoryRequest::FillViewport;
     const auto login = this->userName_.isEmpty() ? this->loginHint_ : this->userName_;
     if (!this->canUsePublicHistory() || this->publicHistoryLoading_ ||
         login.isEmpty() || (!userInitiated && !this->publicHistoryStarted_ &&
                             !this->offlineHistoryAutoFill_))
     {
+        if (recheck)
+            this->finishHistoryRecheck(false, true);
         return;
     }
-    if (userInitiated && this->hasCachedOlderHistory())
+    if (!recheck && userInitiated && this->hasCachedOlderHistory())
     {
         this->rebuildPublicHistoryView(true);
         this->updateUsercardMessagesVisibility();
         return;
     }
-    if (this->publicHistoryComplete_)
+    if (this->publicHistoryComplete_ && !recheck)
     {
         return;
     }
@@ -6029,7 +6093,7 @@ void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
     }
     this->publicHistoryLoading_ = true;
     this->publicHistoryPreserveAnchor_ = userInitiated;
-    this->publicHistoryStatus_ = tr("Поиск в публичных логах…");
+    this->publicHistoryStatus_ = recheck ? tr("Проверка…") : tr("Поиск в публичных логах…");
     this->updatePublicHistoryButton();
     this->updateUsercardMessagesVisibility();
 
@@ -6043,7 +6107,7 @@ void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
             {
                 this->applyPublicHistory(page);
             }
-        });
+        }, false, recheck);
 }
 
 void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
@@ -6057,6 +6121,11 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
         return;
     }
     this->publicHistoryLoading_ = false;
+    this->logMessageCount_.observePage(
+        data, this->userId_, this->underlyingChannel_->getName(),
+        publiclogs::MessageCount::Source::Public);
+    this->refreshLogMessageCount();
+    bool recheckAdded = false;
     const auto status = data.value("status").toString();
     const bool successful =
         status == u"found" || status == u"empty" || status == u"end";
@@ -6142,7 +6211,11 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
         else
         {
             if (!partial || data.value("more").toBool())
-                cursor = data.value("next_cursor").toObject();
+            {
+                const auto next = data.value("next_cursor").toObject();
+                if (!next.isEmpty())
+                    cursor = next;
+            }
             this->publicHistoryPartialRetried_ = false;
         }
         // A duplicate-only page still advances its own cursor. It is never
@@ -6168,6 +6241,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             : tr("Публичные логи: получено %1 сообщений").arg(rows);
         if (added)
         {
+            recheckAdded = true;
             this->rebuildPublicHistoryView(
                 this->publicHistoryPreserveAnchor_);
         }
@@ -6181,6 +6255,12 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
                 : tr("История недоступна; повторите запрос кнопкой «История»");
         // Unknown coverage and a failed source do not prove a global end.
         this->historyViewportFillBlocked_ = true;
+    }
+    if (this->historyRechecking_)
+    {
+        this->finishHistoryRecheck(recheckAdded,
+             !successful || data.value("error").toString() == u"partial_source");
+        return;
     }
     this->updatePublicHistoryButton();
     this->updateUsercardMessagesVisibility();
@@ -6321,9 +6401,13 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
     }
     std::sort(messages.begin(), messages.end(),
               [](const auto &a, const auto &b) {
-                  return a->serverReceivedTime == b->serverReceivedTime
-                             ? a->id < b->id
-                             : a->serverReceivedTime < b->serverReceivedTime;
+                  if (a->serverReceivedTime != b->serverReceivedTime)
+                      return a->serverReceivedTime < b->serverReceivedTime;
+                  const bool aDeletion = a->flags.has(MessageFlag::Deletion);
+                  const bool bDeletion = b->flags.has(MessageFlag::Deletion);
+                  if (aDeletion != bDeletion)
+                      return !aDeletion;
+                  return a->id < b->id;
               });
     const auto capacity = size_t(std::max(
         2, std::min(getSettings()->scrollbackSplitLimit.getValue(),
@@ -6453,12 +6537,13 @@ void UserInfoPopup::updatePublicHistoryButton()
         return;
     }
     const bool modLogs = !this->offlinePreview_ &&
-        this->canLoadMoreUsercardMessages() && this->usercardMessagesHasNextPage_;
+        this->canLoadMoreUsercardMessages();
     const bool available = this->canUsePublicHistory();
     const bool loading = this->publicHistoryLoading_ || this->usercardMessagesLoading_;
     this->ui_.historyButton->setEnabled(
         !loading && (modLogs || available));
     this->ui_.historyButton->setText(
+        this->historyRechecking_ ? tr("Проверка…") :
         loading ? tr("Загрузка…") : tr("История"));
     this->ui_.historyButton->setToolTip(
         (!this->usercardMessagesError_.isEmpty() && modLogs
@@ -6518,11 +6603,32 @@ void UserInfoPopup::maybeStartUsercardMessageAutoLoad()
 
 void UserInfoPopup::requestMoreUsercardMessages(bool manual)
 {
-    if (this->usercardMessagesLoading_ || this->publicHistoryLoading_)
+    if (this->usercardMessagesLoading_ || this->publicHistoryLoading_ ||
+        this->historyRechecking_)
     {
         return;
     }
-    if (this->offlinePreview_ || !this->canLoadMoreUsercardMessages() ||
+    const bool modLogs = !this->offlinePreview_ && this->canLoadMoreUsercardMessages();
+    const bool publicLogs = this->canUsePublicHistory();
+    if (manual && (!modLogs || !this->usercardMessagesHasNextPage_) &&
+        (!publicLogs || this->publicHistoryComplete_) &&
+        !this->hasCachedOlderHistory() && (modLogs || publicLogs))
+    {
+        this->historyRechecking_ = true;
+        this->historyRecheckAdded_ = false;
+        this->historyRecheckFailed_ = false;
+        this->historyRecheckPublicPending_ = publicLogs;
+        if (modLogs)
+        {
+            this->usercardMessagesLoading_ = true;
+            this->updatePublicHistoryButton();
+            this->fetchMoreUsercardMessages(0);
+        }
+        else
+            this->finishHistoryRecheck(false, false);
+        return;
+    }
+    if (!modLogs ||
         !this->usercardMessagesHasNextPage_ ||
         (!manual && !this->usercardMessagesError_.isEmpty()))
     {
@@ -6562,6 +6668,11 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
     if (twitchChannel == nullptr)
     {
         this->usercardMessagesLoading_ = false;
+        if (this->historyRechecking_)
+        {
+            this->finishHistoryRecheck(false, true);
+            return;
+        }
         this->updateUsercardMessagesVisibility();
         return;
     }
@@ -6576,6 +6687,11 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
                 ? uiText(QStringLiteral("No saved Chatterino Noctis moderator login found."))
                 : authError;
         this->usercardMessagesLoading_ = false;
+        if (this->historyRechecking_)
+        {
+            this->finishHistoryRecheck(false, true);
+            return;
+        }
         this->updateUsercardMessagesVisibility();
         return;
     }
@@ -6585,14 +6701,12 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
     const auto channelName = twitchChannel->getName();
     const auto targetUserId = this->userId_;
     const auto cursor = this->usercardMessagesCursor_;
-    const auto oldestLoadedMessage =
-        oldestUsercardMessageTime(this->usercardMessagesChannel_);
     const QPointer<UserInfoPopup> self(this);
 
     TwitchGql::getUsercardMessagesBySender(
         channelId, targetUserId, cursor, auth.token,
         [self, generation, targetUserId, channelName, emptyPageSkipsLeft,
-         oldestLoadedMessage](GqlUsercardMessagePage page) mutable {
+         cursor](GqlUsercardMessagePage page) mutable {
             if (!self ||
                 generation != self->usercardMessagesRequestGeneration_ ||
                 self->userId_ != targetUserId)
@@ -6600,9 +6714,10 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
                 return;
             }
 
-            self->usercardMessagesCursor_ = page.nextCursor;
+            if (!page.nextCursor.isEmpty())
+                self->usercardMessagesCursor_ = page.nextCursor;
             self->usercardMessagesHasNextPage_ =
-                page.hasNextPage && !page.nextCursor.isEmpty();
+                page.hasNextPage && !page.nextCursor.isEmpty() && page.nextCursor != cursor;
 
             if (!self->usercardMessagesChannel_)
             {
@@ -6618,26 +6733,45 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
             messages.reserve(static_cast<size_t>(page.messages.size()));
             auto *renderChannel =
                 dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
+            using CountSource = publiclogs::MessageCount::Source;
+            self->logMessageCount_.markAvailable(CountSource::Other);
+            QSet<QString> known;
+            for (const auto &stored : self->publicHistoryMessages_)
+                known.insert(stored->id);
             for (auto it = page.messages.crbegin(); it != page.messages.crend();
                  ++it)
             {
                 const auto sentAt = parseIvrTimestamp(it->sentAt);
-                if (oldestLoadedMessage.isValid() && sentAt.isValid() &&
-                    sentAt >= oldestLoadedMessage)
+                if (it->id.isEmpty() || !sentAt.isValid() ||
+                    (!it->senderId.isEmpty() && it->senderId != targetUserId))
                 {
                     continue;
                 }
-
-                if (self->usercardMessagesChannel_->findMessageByID(it->id))
+                self->logMessageCount_.observeMessage(it->id, CountSource::Other);
+                if (known.contains(it->id) || self->usercardMessagesChannel_->findMessageByID(it->id))
                 {
                     continue;
                 }
+                known.insert(it->id);
 
                 messages.push_back(makeUsercardModLogMessage(
                     *it, renderChannel, channelName, targetUserId,
                     self->historyProfileDisplayName_));
             }
 
+            self->refreshLogMessageCount();
+            if (self->historyRechecking_)
+            {
+                if (!messages.empty())
+                {
+                    self->publicHistoryMessages_.insert(
+                        self->publicHistoryMessages_.end(), messages.begin(), messages.end());
+                    self->rebuildPublicHistoryView(true);
+                }
+                self->usercardMessagesLoading_ = false;
+                self->finishHistoryRecheck(!messages.empty(), false);
+                return;
+            }
             if (!messages.empty())
             {
                 self->publicHistoryMessages_.insert(
@@ -6676,6 +6810,11 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
                 << "Failed to load usercard messages:" << error;
             self->usercardMessagesError_ = error;
             self->usercardMessagesLoading_ = false;
+            if (self->historyRechecking_)
+            {
+                self->finishHistoryRecheck(false, true);
+                return;
+            }
             self->updateUsercardMessagesVisibility();
             self->requestMoreUsercardMessages(false);
         });
@@ -6809,8 +6948,25 @@ void UserInfoPopup::updateUserData()
             dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()) !=
                 nullptr)
         {
-            publiclogs::prefetch(this->userId_, this->userName_,
-                                 this->underlyingChannel_->getName());
+            const auto uid = this->userId_;
+            const auto room = this->underlyingChannel_->getName();
+            this->refreshLogMessageCount();
+            publiclogs::prefetch(uid, this->userName_, room);
+            publiclogs::requestPage(uid, this->userName_, room, {}, this,
+                [this, isCurrentRequest, uid, room](const QJsonObject &page) {
+                    if (!isCurrentRequest() || this->userId_ != uid ||
+                        !this->underlyingChannel_ ||
+                        this->underlyingChannel_->getName() != room)
+                        return;
+                    if (!getSettings()->usercardPublicLogs)
+                    {
+                        this->refreshLogMessageCount();
+                        return;
+                    }
+                    this->logMessageCount_.observePage(
+                        page, uid, room, publiclogs::MessageCount::Source::Public);
+                    this->refreshLogMessageCount();
+                }, true);
         }
 
         this->resetNameHistory();

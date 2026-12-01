@@ -1585,6 +1585,15 @@ int main(int argc, char **argv)
                         tip->grab().save(parser.value(QStringLiteral("screenshot")) + ".tip.png");
                     checks.append(QJsonObject{{"name", "chart hover reveals additional details in styled popup"},
                                               {"ok", preview::visibleTextTooltip() != nullptr}});
+                    const auto global = chart->mapToGlobal(point);
+                    preview::requestTooltip(chart, point);
+                    preview::requestTooltip(widget, widget->mapFromGlobal(global));
+                    checks.append(QJsonObject{{"name", "chart hover survives delayed help events"},
+                                              {"ok", preview::visibleTextTooltip() != nullptr}});
+                    QEvent leave(QEvent::Leave);
+                    QApplication::sendEvent(chart, &leave);
+                    checks.append(QJsonObject{{"name", "chart hover closes on leaving"},
+                                              {"ok", preview::visibleTextTooltip() == nullptr}});
                     noctistooltip::hideText();
                 }
                 else

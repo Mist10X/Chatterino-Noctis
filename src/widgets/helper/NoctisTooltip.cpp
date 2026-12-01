@@ -294,7 +294,7 @@ public:
     }
 
     void showTip(const QPoint &position, const QString &text, QWidget *owner,
-                 const QRect &region, int durationMs = -1)
+                 const QRect &region, int durationMs = -1, bool custom = false)
     {
         if (text.isEmpty() || !owner || !owner->isVisible() ||
             !tryGetApp() || isAppAboutToQuit())
@@ -305,10 +305,9 @@ public:
         const auto bounds = region.isEmpty() ? owner->rect() : region;
         if (tooltip_ && tooltip_->isVisible() && owner_ == owner &&
             text_ == text && region_ == bounds && durationMs <= 0 &&
-            !transient_)
+            !transient_ && custom_ == custom)
         {
-            // Repeated mouse-move handlers must not resize/move an unchanged
-            // popup. Keep it at the original cursor anchor.
+            this->placeTip(position);
             return;
         }
         if (!tooltip_)
@@ -322,14 +321,36 @@ public:
                                   [this] { this->hideTip(); });
         text_ = text;
         region_ = bounds;
+        custom_ = custom;
+        wholeOwner_ = region.isEmpty() || region == owner->rect();
         transient_ = durationMs > 0;
+        this->placeTip(position, true);
+        tooltip_->show();
+        tooltip_->raise();
+        if (transient_)
+        {
+            timer_.start(durationMs);
+        }
+        else
+        {
+            timer_.stop();
+        }
+    }
+
+    void placeTip(const QPoint &position, bool configure = false)
+    {
+        lastPosition_ = position;
         auto *screen = QGuiApplication::screenAt(position);
         if (!screen)
         {
-            screen = owner->screen();
+            screen = owner_->screen();
         }
         const auto available = screen->availableGeometry();
-        tooltip_->configure(text, owner, available);
+        if (configure || available != available_)
+        {
+            available_ = available;
+            tooltip_->configure(text_, owner_, available);
+        }
         auto place = position + QPoint(12, 19);
         if (place.y() + tooltip_->height() > available.bottom())
         {
@@ -339,11 +360,10 @@ public:
                           std::max(available.left(), available.right() - tooltip_->width() + 1)));
         place.setY(qBound(available.top(), place.y(),
                           std::max(available.top(), available.bottom() - tooltip_->height() + 1)));
-        tooltip_->move(place);
-        tooltip_->show();
-        tooltip_->raise();
-        const int hoverDuration = 3000 + int(std::min(qsizetype(400), text.size())) * 45;
-        timer_.start(transient_ ? durationMs : std::clamp(hoverDuration, 7000, 18000));
+        if (tooltip_->pos() != place)
+        {
+            tooltip_->move(place);
+        }
     }
 
     void hideTip()
@@ -354,6 +374,7 @@ public:
         region_ = {};
         text_.clear();
         transient_ = false;
+        custom_ = false;
         if (tooltip_)
         {
             tooltip_->hide();
@@ -377,6 +398,17 @@ protected:
             !isAppAboutToQuit())
         {
             auto *help = static_cast<QHelpEvent *>(event);
+            // Qt sends a delayed help event even for custom hover surfaces.
+            // It can bubble to a parent with no tooltip. Keep the more precise
+            // custom tip while the pointer is still over its source.
+            if (owner_ && !transient_ && custom_ &&
+                (owner_ == widget || widget->isAncestorOf(owner_)) &&
+                region_.contains(owner_->mapFromGlobal(help->globalPos())))
+            {
+                this->placeTip(help->globalPos());
+                event->accept();
+                return true;
+            }
             const auto tip = tooltipAt(widget, help->pos());
             if (!tip.text.isEmpty())
             {
@@ -412,9 +444,14 @@ protected:
         {
             case QEvent::MouseButtonPress:
             case QEvent::Wheel:
-            case QEvent::KeyPress:
             case QEvent::ApplicationDeactivate:
                 this->hideTip();
+                break;
+            case QEvent::KeyPress:
+                if (transient_)
+                {
+                    this->hideTip();
+                }
                 break;
             case QEvent::MouseMove: {
                 const auto position = static_cast<QMouseEvent *>(event)->globalPosition().toPoint();
@@ -424,6 +461,10 @@ protected:
                       !owner_->isAncestorOf(widget) && !widget->isAncestorOf(owner_))))
                 {
                     this->hideTip();
+                }
+                else if (!transient_)
+                {
+                    this->placeTip(position);
                 }
                 break;
             }
@@ -435,18 +476,40 @@ protected:
                 break;
             case QEvent::Hide:
             case QEvent::Close:
-            case QEvent::Move:
-            case QEvent::Resize:
             case QEvent::WindowDeactivate:
                 if (widget && (widget == owner_ || widget->isAncestorOf(owner_)))
                 {
                     this->hideTip();
                 }
                 break;
-            case QEvent::ToolTipChange:
-                if (widget == owner_)
+            case QEvent::Move:
+            case QEvent::Resize:
+                if (!transient_ && widget &&
+                    (widget == owner_ || widget->isAncestorOf(owner_)))
                 {
-                    this->hideTip();
+                    if (wholeOwner_)
+                    {
+                        region_ = owner_->rect();
+                    }
+                    const auto point = owner_->mapFromGlobal(lastPosition_);
+                    if (!owner_->rect().contains(point) || !region_.contains(point))
+                    {
+                        this->hideTip();
+                    }
+                }
+                break;
+            case QEvent::ToolTipChange:
+                if (widget == owner_ && !transient_ && !custom_)
+                {
+                    const auto tip = tooltipAt(widget, widget->mapFromGlobal(lastPosition_));
+                    if (tip.text.isEmpty() || tip.redundant)
+                    {
+                        this->hideTip();
+                    }
+                    else
+                    {
+                        this->showTip(lastPosition_, tip.text, widget, tip.region);
+                    }
                 }
                 break;
             default:
@@ -460,9 +523,13 @@ private:
     QPointer<QWidget> owner_;
     QMetaObject::Connection ownerDestroyed_;
     QRect region_;
+    QRect available_;
+    QPoint lastPosition_;
     QString text_;
     QTimer timer_;
     bool transient_ = false;
+    bool custom_ = false;
+    bool wholeOwner_ = false;
     bool updating_ = false;
 };
 
@@ -484,7 +551,7 @@ void showText(const QPoint &globalPosition, const QString &text, QWidget *owner,
     install();
     if (controller)
     {
-        controller->showTip(globalPosition, text, owner, region, durationMs);
+        controller->showTip(globalPosition, text, owner, region, durationMs, true);
     }
 }
 

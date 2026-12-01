@@ -57,6 +57,8 @@ class FakeMirrors final : public QTcpServer
 {
 public:
     std::vector<std::vector<Line>> lines{3};
+    // Some upstreams impose a hard cap below the requested query limit.
+    std::vector<int> maxRows{0, 0, 0};
     // Per mirror: a status answered instead of lines (0 = lines).
     std::vector<int> status{0, 0, 0};
     std::vector<QByteArray> statusBody{3};
@@ -121,7 +123,9 @@ private:
             const auto to = QDateTime::fromString(query.queryItemValue("to", QUrl::FullyDecoded),
                                                   Qt::ISODateWithMs)
                                 .toMSecsSinceEpoch();
-            const auto limit = query.queryItemValue("limit").toInt();
+            const auto requested = query.queryItemValue("limit").toInt();
+            const auto cap = this->maxRows[size_t(mirror)];
+            const auto limit = cap > 0 ? std::min(requested, cap) : requested;
             auto rows = this->lines[size_t(mirror)];
             std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
                 return a.at > b.at;
@@ -175,7 +179,7 @@ inline std::optional<QJsonObject> page(const QString &userId,
 }
 
 /// Returns the number of failed checks; appends {name, ok} rows to `checks`.
-inline int runPublicLogChecks(QJsonArray &checks)
+inline int runPublicLogChecks(QJsonArray &checks, bool initializeNetwork = true)
 {
     using namespace chatterino;
     int failed = 0;
@@ -222,7 +226,8 @@ inline int runPublicLogChecks(QJsonArray &checks)
         check("fake mirrors listen on 127.0.0.1", false);
         return failed;
     }
-    NetworkManager::init();
+    if (initializeNetwork)
+        NetworkManager::init();
     publiclogs::setMirrorsForTesting(server.bases(), 300);
 
     // m0: 150 messages one second apart; m1: 30 others in between; m2: none.

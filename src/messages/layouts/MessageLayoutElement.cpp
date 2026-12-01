@@ -1575,6 +1575,32 @@ void NoticeIconLayoutElement::paintIcon(QPainter &painter, Icon icon,
             painter.drawLine(QPointF(8, 8), QPointF(8, 4.4));
             painter.drawLine(QPointF(8, 8), QPointF(10.6, 9.4));
             break;
+        case Icon::EmoteAdded:
+        case Icon::EmoteRemoved:
+            painter.drawEllipse(QPointF(8, 8), 6.2, 6.2);
+            painter.drawLine(QPointF(5, 8), QPointF(11, 8));
+            if (icon == Icon::EmoteAdded)
+            {
+                painter.drawLine(QPointF(8, 5), QPointF(8, 11));
+            }
+            break;
+        case Icon::SevenTVEmoteAdded:
+        case Icon::SevenTVEmoteRemoved: {
+            // Filled, antialiased geometry scaled from the provider's mark.
+            // The common cyan mark identifies the provider; the surrounding
+            // green/red notice identifies the action.
+            const QColor cyan(52, 181, 232);
+            painter.setBrush(cyan);
+            painter.setPen(QPen(cyan, 0.3, Qt::SolidLine, Qt::RoundCap,
+                                Qt::RoundJoin));
+            painter.drawPolygon(QPolygonF{{1, 3}, {7.8, 3}, {9.3, 5.8},
+                {4.7, 13}, {2.1, 13}, {1.8, 12.2}, {5.4, 6}, {0.6, 6}});
+            painter.drawPolygon(QPolygonF{{9.1, 3}, {12.5, 3}, {13.4, 4.5},
+                {12.3, 6.2}, {10.8, 6.2}});
+            painter.drawPolygon(QPolygonF{{9.1, 6.9}, {10.9, 9.8}, {12.8, 6.9},
+                {14.7, 6.9}, {15.2, 8}, {12.3, 13}, {9.6, 13}, {7.4, 9.6}});
+            break;
+        }
         case Icon::Deletion: {
             painter.drawLine(QPointF(2.8, 4.4), QPointF(13.2, 4.4));
             painter.drawPolyline(

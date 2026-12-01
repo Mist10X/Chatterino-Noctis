@@ -5,6 +5,7 @@
 #pragma once
 
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/TwitchNameHistory.hpp"
 #include "singletons/Paths.hpp"
 #include "widgets/BaseWindow.hpp"
@@ -206,8 +207,10 @@ private:
     void showProfileDetails(QMenu *menu);
     bool canUsePublicHistory() const;
     void resetPublicHistory();
-    enum class HistoryRequest { Manual, FillViewport };
+    enum class HistoryRequest { Manual, FillViewport, Recheck };
     void requestPublicHistory(HistoryRequest reason);
+    void refreshLogMessageCount();
+    void finishHistoryRecheck(bool added, bool failed);
     void scheduleHistoryViewportFill();
     void applyPublicHistory(const QJsonObject &data);
     void rebuildPublicHistoryView(bool preserveAnchor);
@@ -310,7 +313,12 @@ private:
     uint64_t usercardMessagesRequestGeneration_ = 0;
     bool usercardMessagesLoading_ = false;
     bool usercardMessagesHasNextPage_ = true;
+    bool historyRechecking_ = false;
+    bool historyRecheckAdded_ = false;
+    bool historyRecheckFailed_ = false;
+    bool historyRecheckPublicPending_ = false;
     QJsonObject publicHistoryCursor_;
+    publiclogs::MessageCount logMessageCount_;
     std::vector<MessagePtr> publicHistoryMessages_;
     // History rows can omit display name or color. Retain their source by ID
     // and the colour they were given (Chatterino would pick one by user ID).
@@ -428,6 +436,7 @@ private:
         Label *localizedNameLabel = nullptr;
         Label *pronounsLabel = nullptr;
         Label *followerCountLabel = nullptr;
+        Label *logMessageCountLabel = nullptr;
         Label *createdDateLabel = nullptr;
         Label *lastLiveLabel = nullptr;
         Label *userIDLabel = nullptr;

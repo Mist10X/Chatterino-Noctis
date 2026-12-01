@@ -21,4 +21,9 @@ QString formatDurationExact(std::chrono::seconds seconds);
 
 QString formatLongFriendlyDuration(const QDateTime &from, const QDateTime &to);
 
+/// Elapsed time in the confirmed stream, without wrapping at midnight.
+/// Empty if the message predates the stream or its timestamp is unknown.
+QString formatStreamTimestamp(const QDateTime &startedAt,
+                              const QDateTime &messageTime);
+
 }  // namespace chatterino

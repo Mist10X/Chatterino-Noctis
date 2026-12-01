@@ -1285,11 +1285,25 @@ TEST(IrcMessageHandler, SevenTVLiveAdditionUpdatesChatAndCatalogueOnce)
     const EmoteAddDispatch added(dispatch,emote);
     ASSERT_TRUE(added.validate());
     channel->addSeventvEmote(added);
-    ASSERT_TRUE(channel->seventvEmote(EmoteName{"hero"}));
+    const auto original = channel->seventvEmote(EmoteName{"hero"});
+    ASSERT_TRUE(original);
     auto messages = channel->getMessageSnapshot();
     ASSERT_EQ(messages.size(),1u);
     EXPECT_TRUE(messages.back()->flags.has(MessageFlag::LiveUpdatesAdd));
     EXPECT_TRUE(messages.back()->messageText.contains("hero"));
+    const auto displayedEmote = [](const MessagePtr &message) -> EmotePtr {
+        for (const auto &element : message->elements)
+        {
+            const auto *image = dynamic_cast<const EmoteElement *>(element.get());
+            if (image)
+            {
+                return image->getEmote();
+            }
+        }
+        return {};
+    };
+    EXPECT_EQ(displayedEmote(messages.back()), *original);
+    EXPECT_EQ(messages.back()->channelNotice, chatterino::Message::ChannelNotice::SevenTVEmoteAdded);
     channel->addSeventvEmote(added);
     EXPECT_EQ(channel->getMessageSnapshot().size(),1u);
     channel->removeSeventvEmote(EmoteRemoveDispatch(dispatch,emote));
@@ -1297,6 +1311,52 @@ TEST(IrcMessageHandler, SevenTVLiveAdditionUpdatesChatAndCatalogueOnce)
     messages = channel->getMessageSnapshot();
     ASSERT_EQ(messages.size(),2u);
     EXPECT_TRUE(messages.back()->flags.has(MessageFlag::LiveUpdatesRemove));
+    const auto deletion = messages.back();
+    EXPECT_EQ(displayedEmote(deletion), *original);
+    EXPECT_EQ(deletion->channelNotice, chatterino::Message::ChannelNotice::SevenTVEmoteRemoved);
+    EXPECT_TRUE(messages.back()->messageText.contains("hero"));
+    // Reusing the same name for a new emote must not change the picture
+    // referenced by the previous removal notice.
+    auto replacement = emote;
+    replacement["id"] = "hero-new-id";
+    auto data = replacement["data"].toObject();
+    auto host = data["host"].toObject();
+    host["url"] = "//127.0.0.1:9051/replacement";
+    data["host"] = host;
+    replacement["data"] = data;
+    channel->addSeventvEmote(EmoteAddDispatch(dispatch, replacement));
+    const auto current = channel->seventvEmote(EmoteName{"hero"});
+    ASSERT_TRUE(current);
+    EXPECT_NE(*original, *current);
+    const auto retained = displayedEmote(deletion);
+    ASSERT_EQ(retained, *original);
+    EXPECT_NE(retained->images.getImage1()->url().string,
+              (*current)->images.getImage1()->url().string);
+}
+
+TEST(IrcMessageHandler, HistoricalDeletionRetainsEventDate)
+{
+    MockApplication app(u"{}"_s);
+    auto channel = std::make_shared<TwitchChannel>("delete-fixture");
+    VectorMessageSink sink;
+    const auto parse = [&](const QByteArray &line) {
+        auto *message = Communi::IrcMessage::fromData(line, nullptr);
+        ASSERT_NE(message, nullptr);
+        IrcMessageHandler::parseMessageInto(message, sink, channel.get());
+        delete message;
+    };
+    parse("@historical=1;tmi-sent-ts=1790452460376;id=deleted-fixture;"
+          "user-id=42;display-name=Fixture;room-id=11148817;emotes= "
+          ":fixture!fixture@fixture.tmi.twitch.tv PRIVMSG #delete-fixture :test");
+    parse("@historical=1;tmi-sent-ts=1790452470376;target-msg-id=deleted-fixture "
+          ":tmi.twitch.tv CLEARMSG #delete-fixture :test");
+    ASSERT_EQ(sink.messages().size(), 2U);
+    const auto &original = sink.messages().front();
+    const auto &deletion = sink.messages().back();
+    EXPECT_TRUE(deletion->flags.has(MessageFlag::Deletion));
+    EXPECT_EQ(deletion->serverReceivedTime.toMSecsSinceEpoch(), 1790452470376LL);
+    EXPECT_GT(deletion->serverReceivedTime, original->serverReceivedTime);
+    EXPECT_EQ(deletion->timeoutUserID, original->userID);
 }
 
 TEST(IrcMessageHandler, SevenTVOwnPersonalSetRefreshesEveryMinuteWithoutChatOrRestart)

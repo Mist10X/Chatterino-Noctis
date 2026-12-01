@@ -11,6 +11,17 @@
 using namespace chatterino;
 using namespace std::chrono_literals;
 
+TEST(FormatTime, StreamTimestamp)
+{
+    const auto start = QDateTime::fromString("2026-12-01T22:30:00Z", Qt::ISODate);
+    EXPECT_EQ(formatStreamTimestamp(start, start), "00:00:00");
+    EXPECT_EQ(formatStreamTimestamp(start, start.addSecs(3723)), "01:02:03");
+    EXPECT_EQ(formatStreamTimestamp(start, start.addSecs(90061)), "25:01:01");
+    EXPECT_EQ(formatStreamTimestamp(start, start.addMSecs(-1)), "");
+    EXPECT_EQ(formatStreamTimestamp({}, start), "");
+    EXPECT_EQ(formatStreamTimestamp(start, {}), "");
+}
+
 TEST(FormatTime, Int)
 {
     struct TestCase {

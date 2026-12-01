@@ -210,6 +210,19 @@ QString formatTime(std::chrono::seconds totalSeconds, int components)
         components);
 }
 
+QString formatStreamTimestamp(const QDateTime &startedAt,
+                              const QDateTime &messageTime)
+{
+    if (!startedAt.isValid() || !messageTime.isValid() ||
+        messageTime < startedAt)
+        return {};
+    const auto seconds = startedAt.msecsTo(messageTime) / 1000;
+    return QStringLiteral("%1:%2:%3")
+        .arg(seconds / 3600, 2, 10, QChar('0'))
+        .arg(seconds / 60 % 60, 2, 10, QChar('0'))
+        .arg(seconds % 60, 2, 10, QChar('0'));
+}
+
 QString formatDurationExact(std::chrono::seconds seconds)
 {
     if (seconds.count() == 0)

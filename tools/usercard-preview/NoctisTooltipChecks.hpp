@@ -10,6 +10,7 @@
 #include "widgets/TooltipWidget.hpp"
 
 #include <QApplication>
+#include <QEventLoop>
 #include <QFile>
 #include <QFontInfo>
 #include <QHelpEvent>
@@ -18,9 +19,11 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QScreen>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -55,12 +58,12 @@ inline int checkNoctisTooltips(const QString &report, const QString &screenshot)
 
     QWidget host;
     QVBoxLayout layout(&host);
-    auto *button = new QPushButton(uiText("Save"), &host);
+    auto *button = new QPushButton(uiText("Save rules"), &host);
     const auto duplicate = button->text();
     button->setToolTip(duplicate);
     layout.addWidget(button);
     auto *hint = new QPushButton(uiText("Options"), &host);
-    const auto help = QStringLiteral("Additional information about the selected option.");
+    const auto help = uiText("Use {timer} in a reply. It is sent only while this channel's timer is running.");
     hint->setToolTip(help);
     layout.addWidget(hint);
     auto *list = new QListWidget(&host);
@@ -69,9 +72,9 @@ inline int checkNoctisTooltips(const QString &report, const QString &screenshot)
     auto *duplicateItem = new QListWidgetItem(QStringLiteral("Duplicate"), list);
     duplicateItem->setToolTip(duplicateItem->text());
     layout.addWidget(list);
-    auto *setting = SettingWidget::checkbox(uiText("Show timestamps"),
-                                             getSettings()->showTimestamps)
-                        ->setTooltip(uiText("Show timestamps"));
+    auto *setting = SettingWidget::checkbox(uiText("Enable auto-replies"),
+                                             getSettings()->showEmptyInput)
+                        ->setTooltip(uiText("Enable auto-replies"));
     layout.addWidget(setting);
     host.resize(480, 320);
     host.show();
@@ -100,14 +103,52 @@ inline int checkNoctisTooltips(const QString &report, const QString &screenshot)
               image.pixelColor(image.width()/2, image.height()/2).alpha() > 150);
         if (!screenshot.isEmpty())
             popup->grab().save(screenshot);
-        const auto original = popup->geometry();
-        requestTooltip(hint, hint->rect().center() + QPoint(4, 1));
-        check("unchanged hint does not jump when cursor moves",
-              popup->geometry() == original);
+        const auto point = hint->rect().center();
+        const auto original = popup->pos();
+        const auto moved = point + QPoint(0, 3);
+        QMouseEvent move(QEvent::MouseMove, moved, hint->mapToGlobal(moved),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(hint, &move);
+        check("common hover follows mouse without a second help event",
+              popup->pos() == original + QPoint(0, 3));
+        requestTooltip(hint, point);
+        check("repeated hover returns to cursor anchor", popup->pos() == original);
+        noctistooltip::showText(hint->mapToGlobal(point), "01:23:45", hint);
+        // Qt sends delayed help events to the custom hover widget and then
+        // its parents. Neither should replace or dismiss the active content.
+        requestTooltip(hint, point);
+        requestTooltip(&host, host.mapFromGlobal(hint->mapToGlobal(point)));
+        check("delayed Qt help preserves the custom timestamp",
+              visibleTextTooltip() == popup &&
+              popup->findChild<QLabel *>("NoctisTooltipText")->text() == "01:23:45");
+        QEvent geometryUpdate(QEvent::Resize);
+        QApplication::sendEvent(&host, &geometryUpdate);
+        check("ancestor relayout keeps a hover inside its region",
+              visibleTextTooltip() == popup);
+        QEventLoop dwell;
+        QTimer::singleShot(8000, &dwell, &QEventLoop::quit);
+        dwell.exec();
+        check("stationary timestamp hover survives previous seven second limit",
+              visibleTextTooltip() == popup);
     }
     QEvent leave(QEvent::Leave);
     QApplication::sendEvent(hint, &leave);
     check("tooltip hides when owner is left", !visibleTextTooltip());
+
+    requestTooltip(hint, hint->rect().center());
+    hint->setToolTip(QStringLiteral("Updated statistics"));
+    popup = visibleTextTooltip();
+    check("updated widget tooltip stays visible and refreshes text",
+          popup && popup->findChild<QLabel *>("NoctisTooltipText")->text() ==
+                       "Updated statistics");
+    noctistooltip::hideText();
+
+    noctistooltip::showText(hint->mapToGlobal(hint->rect().center()), "Saved",
+                            hint, {}, 30);
+    QEventLoop confirmation;
+    QTimer::singleShot(150, &confirmation, &QEventLoop::quit);
+    confirmation.exec();
+    check("click confirmation still expires", !visibleTextTooltip());
 
     requestTooltip(list->viewport(), list->visualItemRect(item).center());
     check("item-model tooltip also uses common popup", visibleTextTooltip() != nullptr);

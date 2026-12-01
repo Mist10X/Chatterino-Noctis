@@ -50,6 +50,7 @@
 #include "singletons/WindowManager.hpp"
 #include "util/Clipboard.hpp"
 #include "util/DistanceBetweenPoints.hpp"
+#include "util/FormatTime.hpp"
 #include "util/Helpers.hpp"
 #include "util/IncognitoBrowser.hpp"
 #include "util/MultiChannel.hpp"
@@ -3476,9 +3477,71 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
     }
     auto *element = &hoverLayoutElement->getCreator();
     bool isLinkValid = hoverLayoutElement->getLink().isValid();
+    if (element->getFlags().has(MessageElementFlag::Timestamp))
+    {
+        this->forgetHoveredLink();
+        this->tooltipWidget_->hide();
+        this->setCursor(isLinkValid ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        auto tooltip = element->getTooltip();
+        const auto &message = *layout->getMessage();
+        if (message.platform == MessagePlatform::AnyOrTwitch &&
+            !message.flags.has(MessageFlag::Whisper) &&
+            !message.channelName.isEmpty())
+        {
+            auto channel = this->inferChannel(message);
+            if (!channel || channel->getName().compare(message.channelName,
+                                                       Qt::CaseInsensitive) != 0)
+                channel = getApp()->getTwitch()->getChannelOrEmpty(message.channelName);
+            if (const auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+            {
+                const auto status = twitch->accessStreamStatus();
+                if (status->live)
+                {
+                    const auto timing = formatStreamTimestamp(
+                        status->startedAt, message.serverReceivedTime);
+                    if (!timing.isEmpty())
+                    {
+                        if (!tooltip.isEmpty())
+                            tooltip += u'\n';
+                        tooltip += tr("Тайминг стрима: %1").arg(timing);
+                    }
+                }
+            }
+        }
+        if (!tooltip.isEmpty())
+        {
+            const auto region = hoverLayoutElement->getRect().translated(
+                event->position() - relativePos);
+            noctistooltip::showText(event->globalPosition().toPoint(), tooltip,
+                                   this, region.toAlignedRect());
+        }
+        else
+            noctistooltip::hideText();
+        return;
+    }
     if (dynamic_cast<const LinkElement *>(element) == nullptr)
     {
         this->forgetHoveredLink();
+    }
+    if (const auto *quote = dynamic_cast<const SingleLineTextElement *>(element);
+        quote && quote->getFlags().has(MessageElementFlag::RepliedMessage))
+    {
+        this->tooltipWidget_->hide();
+        this->setCursor(isLinkValid ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        if (hoverLayoutElement->isElidedText() &&
+            (!isLinkValid || getSettings()->linkInfoTooltip))
+        {
+            const auto region = hoverLayoutElement->getRect().translated(
+                event->position() - relativePos);
+            noctistooltip::showText(event->globalPosition().toPoint(),
+                                   quote->words().join(' '), this,
+                                   region.toAlignedRect());
+        }
+        else
+        {
+            noctistooltip::hideText();
+        }
+        return;
     }
     if (const auto *picture = dynamic_cast<const ImagePreviewLayoutElement *>(hoverLayoutElement))
     {

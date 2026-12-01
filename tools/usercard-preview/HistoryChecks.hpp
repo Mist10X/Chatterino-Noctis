@@ -100,6 +100,15 @@ inline void runHistoryChecks(
     check("another user sharing a login cannot enter the card history",
           !find("public-second"));
 
+    addRow("public-late", start - 500, first, "A later discovered historical message");
+    const auto requestsBeforeRecheck = server.requests();
+    load();
+    check("exhausted history can be checked again",
+          waitUntil([&] { return bool(find("public-late")); }, 6000) &&
+              server.requests() > requestsBeforeRecheck);
+    check("recheck retains original rich message and existing rows",
+          find(original->id) == original && find("public-first") == imported);
+
     second.allowPublicHistory = true;
     second.autoFillHistory = false;
     popup.setOfflinePreviewData(second);

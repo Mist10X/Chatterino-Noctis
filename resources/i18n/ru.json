@@ -3378,6 +3378,7 @@
   "Collapse badges (%1)": "Свернуть значки (%1)",
   "Channel activity": "Активность на канале",
   "Messages in loaded history": "Сообщений в загруженной истории",
+  "Messages found in channel: %1": "Найдено сообщений на канале: %1",
   "Last message": "Последнее сообщение",
   "Activity is based only on the loaded messages in this channel.": "Учитываются только загруженные сообщения пользователя на этом канале.",
   "Finish the existing whisper draft before changing conversations.": "Сначала закончи текущий черновик ЛС, чтобы сменить собеседника.",

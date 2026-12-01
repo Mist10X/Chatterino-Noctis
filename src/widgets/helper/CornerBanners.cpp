@@ -73,9 +73,15 @@ QString nameFor(const CornerBannerData &data)
     if (data.kind == CornerBannerData::Kind::GiftSubs &&
         (data.login.compare(QStringLiteral("ananonymousgifter"),
                             Qt::CaseInsensitive) == 0 ||
-         data.displayName.isEmpty()))
+         (data.login.isEmpty() && data.displayName.isEmpty())))
     {
         return uiText(QStringLiteral("Аноним"));
+    }
+    if (data.kind == CornerBannerData::Kind::GiftSubs &&
+        !data.login.isEmpty() &&
+        data.displayName.compare(data.login, Qt::CaseInsensitive) != 0)
+    {
+        return data.login;
     }
     return data.displayName.isEmpty() ? data.login : data.displayName;
 }

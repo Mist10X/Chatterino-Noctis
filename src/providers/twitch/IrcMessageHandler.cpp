@@ -609,7 +609,8 @@ void IrcMessageHandler::parseMessageInto(Communi::IrcMessage *message,
         msg->flags.set(MessageFlag::InvalidReplyTarget);
         if (!getSettings()->hideDeletionActions)
         {
-            sink.addMessage(MessageBuilder::makeDeletionMessageFromIRC(msg),
+            sink.addMessage(MessageBuilder::makeDeletionMessageFromIRC(
+                                msg, calculateMessageTime(message)),
                             MessageContext::Original);
         }
     }
@@ -860,7 +861,8 @@ void IrcMessageHandler::handleClearMessageMessage(Communi::IrcMessage *message)
     if (!getSettings()->hideDeletionActions &&
         !hasDeleteActionForMessage(chan.get(), targetID))
     {
-        chan->addMessage(MessageBuilder::makeDeletionMessageFromIRC(msg),
+        chan->addMessage(MessageBuilder::makeDeletionMessageFromIRC(
+                             msg, calculateMessageTime(message)),
                          MessageContext::Original);
     }
 

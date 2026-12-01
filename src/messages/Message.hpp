@@ -141,6 +141,8 @@ struct Message {
         ModerationBan,
         ModerationTimeout,
         ModeratorAnniversary,
+        SevenTVEmoteAdded,
+        SevenTVEmoteRemoved,
     };
     ChannelNotice channelNotice = ChannelNotice::None;
     /// A quiet event notice, not a highlighted subscription header.

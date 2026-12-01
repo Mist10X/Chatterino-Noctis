@@ -72,6 +72,10 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
             return NoticeIcon::WatchStreak;
         case ChannelNotice::ModeratorAnniversary:
             return NoticeIcon::ModeratorAnniversary;
+        case ChannelNotice::SevenTVEmoteAdded:
+            return NoticeIcon::SevenTVEmoteAdded;
+        case ChannelNotice::SevenTVEmoteRemoved:
+            return NoticeIcon::SevenTVEmoteRemoved;
         case ChannelNotice::AutoModHeld:
             return NoticeIcon::AutoModHeld;
         case ChannelNotice::ModerationBan:
@@ -97,6 +101,14 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
             break;
     }
     const auto &flags = message.flags;
+    if (flags.has(MessageFlag::LiveUpdatesAdd))
+    {
+        return NoticeIcon::EmoteAdded;
+    }
+    if (flags.has(MessageFlag::LiveUpdatesRemove))
+    {
+        return NoticeIcon::EmoteRemoved;
+    }
     if (flags.has(MessageFlag::Subscription))
     {
         return NoticeIcon::Subscription;
@@ -155,6 +167,12 @@ QColor noticeColor(NoticeIcon kind)
             return {234, 179, 8};
         case NoticeIcon::Deletion:
             return {150, 150, 160};
+        case NoticeIcon::EmoteAdded:
+        case NoticeIcon::SevenTVEmoteAdded:
+            return {139, 195, 176};
+        case NoticeIcon::EmoteRemoved:
+        case NoticeIcon::SevenTVEmoteRemoved:
+            return {210, 149, 161};
         case NoticeIcon::Subscribers:
         case NoticeIcon::Slow:
         case NoticeIcon::Followers:
@@ -366,6 +384,13 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
 #endif
 
     auto messageFlags = this->message_->flags;
+    if (messageFlags.hasAny(MessageFlag::LiveUpdatesAdd,
+                            MessageFlag::LiveUpdatesRemove))
+    {
+        // The colored notice has its own bounds. The compact-chat emote
+        // overlap must not extend past the notice's outline.
+        messageFlags.set(MessageFlag::DisableCompactEmotes);
+    }
 
     if (this->flags.has(MessageLayoutFlag::Expanded) ||
         (ctx.flags.has(MessageElementFlag::ModeratorTools) &&
@@ -862,14 +887,17 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
                 (this->message_->channelNotice != Message::ChannelNotice::None &&
                  this->message_->channelNotice != Message::ChannelNotice::ModerationBan &&
                  this->message_->channelNotice != Message::ChannelNotice::ModerationTimeout) ||
-                kind == NoticeIcon::Raid;
+                kind == NoticeIcon::Raid || kind == NoticeIcon::EmoteAdded ||
+                kind == NoticeIcon::EmoteRemoved;
             const bool connection = kind == NoticeIcon::ConnectionReady ||
                                     kind == NoticeIcon::ConnectionInterrupted;
             const bool held = kind == NoticeIcon::AutoModHeld;
+            const bool emoteEvent = this->message_->flags.hasAny(
+                MessageFlag::LiveUpdatesAdd, MessageFlag::LiveUpdatesRemove);
             fill.setAlpha(held ? 48 : kind == NoticeIcon::Gift ? 10
-                                                       : (connection ? 30 : (channelEvent ? 18 : 26)));
+                                : emoteEvent ? 35 : (connection ? 30 : (channelEvent ? 18 : 26)));
             edge.setAlpha(held ? 175 : kind == NoticeIcon::Gift ? 35
-                                                       : (connection ? 108 : (channelEvent ? 65 : 90)));
+                                : emoteEvent ? 115 : (connection ? 108 : (channelEvent ? 65 : 90)));
             const qreal radius = ((connection || held) ? 5.0 : 4.0) * this->scale_;
             painter.save();
             painter.setRenderHint(QPainter::Antialiasing);
