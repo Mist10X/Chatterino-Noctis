@@ -180,6 +180,29 @@ QCache<QUrl, CacheEntry<Result>> &cache()
 }
 
 template <typename Result>
+void evictForUser(const QUrl &url)
+{
+    // Every route is bound to the exact Twitch ID. If the service says that
+    // identity is no longer public, don't reuse earlier cached pages.
+    const auto parts = url.path().split(u'/', Qt::SkipEmptyParts);
+    if (parts.size() < 4) return;
+    const auto prefix = QStringLiteral("/v1/users/by-id/") + parts[3];
+    auto &entries = cache<Result>();
+    for (const auto &key : entries.keys())
+    {
+        if (key.scheme() == url.scheme() && key.host() == url.host() && key.port() == url.port() &&
+            (key.path() == prefix || key.path().startsWith(prefix + u'/')))
+            entries.remove(key);
+    }
+}
+
+void evictUnavailable(const QUrl &url)
+{
+    evictForUser<CurrentRoles>(url);
+    evictForUser<RolePage>(url);
+}
+
+template <typename Result>
 void deliverLater(QObject *lifetime,
                   std::function<void(ResultStatus, Result)> done,
                   ResultStatus status, Result result = {})
@@ -193,11 +216,11 @@ void deliverLater(QObject *lifetime,
 
 template <typename Result, typename Parser>
 void request(const QUrl &url, QObject *lifetime, Parser parse,
-             std::function<void(ResultStatus, Result)> done)
+             std::function<void(ResultStatus, Result)> done, bool refresh = false)
 {
     if (auto *entry = cache<Result>().object(url))
     {
-        if (!entry->fetchedAt.hasExpired(CACHE_TTL_MS))
+        if (!refresh && !entry->fetchedAt.hasExpired(CACHE_TTL_MS))
         {
             deliverLater(lifetime, std::move(done), ResultStatus::Ok,
                          entry->data);
@@ -220,6 +243,7 @@ void request(const QUrl &url, QObject *lifetime, Parser parse,
             }
             if (response.status() == 404)
             {
+                evictUnavailable(url);
                 deliverLater(guard.data(), std::move(done),
                              ResultStatus::Unavailable, Result{});
                 return;
@@ -244,9 +268,10 @@ void request(const QUrl &url, QObject *lifetime, Parser parse,
             deliverLater(guard.data(), std::move(done), ResultStatus::Ok,
                          std::move(*data));
         })
-        .onError([guard, done](const NetworkResult &response) mutable {
+        .onError([guard, url, done](const NetworkResult &response) mutable {
             if (guard)
             {
+                if (response.status() == 404) evictUnavailable(url);
                 const auto status = response.status() == 404
                                         ? ResultStatus::Unavailable
                                         : ResultStatus::Error;
@@ -265,7 +290,7 @@ RoleProvider::RoleProvider(QUrl baseUrl)
 
 void RoleProvider::requestCurrent(
     const QString &uid, QObject *lifetime,
-    std::function<void(ResultStatus, CurrentRoles)> done)
+    std::function<void(ResultStatus, CurrentRoles)> done, bool refresh)
 {
     if (!lifetime)
     {
@@ -283,7 +308,7 @@ void RoleProvider::requestCurrent(
         [uid](const QJsonObject &json) {
             return parseCurrent(json, uid);
         },
-        std::move(done));
+        std::move(done), refresh);
 }
 
 void RoleProvider::requestPage(const QString &uid, RoleKind kind, bool past,

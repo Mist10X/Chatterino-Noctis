@@ -147,13 +147,13 @@ void Helix::getChannelFollowers(
     this->makeGet("channels/followers", urlQuery)
         .onSuccess([successCallback, failureCallback, userID](auto result) {
             auto root = result.parseJson();
-            if (root.empty())
+            const auto parsed = HelixGetChannelFollowersResponse::parse(root, userID);
+            if (!parsed)
             {
                 failureCallback("Bad JSON response");
                 return;
             }
-            successCallback(
-                HelixGetChannelFollowersResponse(root, !userID.isEmpty()));
+            successCallback(*parsed);
         })
         .onError([failureCallback](auto result) {
             auto root = result.parseJson();

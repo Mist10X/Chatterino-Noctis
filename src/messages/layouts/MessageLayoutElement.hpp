@@ -260,6 +260,8 @@ public:
     enum class Icon : uint8_t {
         Ban,
         Timeout,
+        Unban,
+        Untimeout,
         Deletion,
         Subscribers,
         Slow,

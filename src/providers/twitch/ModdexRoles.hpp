@@ -46,7 +46,8 @@ public:
 
     /// Both current-role first pages in one request.
     void requestCurrent(const QString &uid, QObject *lifetime,
-                        std::function<void(ResultStatus, CurrentRoles)> done);
+                        std::function<void(ResultStatus, CurrentRoles)> done,
+                        bool refresh = false);
 
     /// Subsequent active pages or any page of ended roles.
     void requestPage(const QString &uid, RoleKind kind, bool past,

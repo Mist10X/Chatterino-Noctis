@@ -222,6 +222,11 @@ bool importProfile(QWidget *parent, const QString &from, bool ask = true,
     // with the embedded Noctis style and the currently required IRC default.
     setAtPath(theirs, {QStringLiteral("appearance"), QStringLiteral("theme")},
               QJsonObject{{"name","Noctis-Dark"},{"darkSystem","Noctis-Dark"},{"lightSystem","Light"}});
+    setAtPath(theirs, {QStringLiteral("appearance"), QStringLiteral("currentFontFamily")},
+              QStringLiteral(DEFAULT_FONT_FAMILY));
+    setAtPath(theirs, {QStringLiteral("appearance"), QStringLiteral("currentFontWeight")},
+              int(DEFAULT_FONT_WEIGHT));
+    setAtPath(theirs, {QStringLiteral("misc"), QStringLiteral("noctisFontDefaultsApplied")}, true);
     setAtPath(theirs, {QStringLiteral("misc"), QStringLiteral("chatSendProtocol")},
               QStringLiteral("IRC"));
     setAtPath(theirs, {QStringLiteral("misc"), QStringLiteral("noctisThemeIrcDefaultsApplied")}, true);

@@ -2213,6 +2213,88 @@ void TwitchGql::unfollowUser(
         std::move(failureCallback));
 }
 
+std::optional<GqlUsercardMessagePage> TwitchGql::parseUsercardMessagePage(
+    const QJsonValue &response, const QString &senderId, const QString &cursor)
+{
+    if (senderId.isEmpty() || !extractFirstGqlErrorMessage(response).isEmpty())
+        return std::nullopt;
+    const auto messages = payloadDataObject(response).value("viewerCardModLogs")
+                              .toObject().value("messages").toObject();
+    const auto type = messages.value("__typename").toString();
+    const auto edges = messages.value("edges");
+    const auto more = messages.value("pageInfo").toObject().value("hasNextPage");
+    if ((!type.isEmpty() && type != u"ViewerCardModLogsMessagesConnection") ||
+        !edges.isArray() || !more.isBool())
+        return std::nullopt;
+
+    GqlUsercardMessagePage page;
+    page.hasNextPage = more.toBool();
+    for (const auto &edgeValue : edges.toArray())
+    {
+        const auto edge = edgeValue.toObject();
+        const auto edgeCursor = edge.value("cursor").toString();
+        if (!edgeCursor.isEmpty())
+            page.nextCursor = edgeCursor;
+        const auto node = edge.value("node").toObject();
+        const auto nodeType = node.value("__typename").toString();
+        // Held AutoMod content and actions are not sent chat messages. They
+        // must never appear as ordinary history or be selected for pinning.
+        if (nodeType == u"ViewerCardModLogsCaughtMessage" ||
+            nodeType == u"ViewerCardModLogsModActionsMessage" ||
+            (nodeType.isEmpty() && (node.contains("resolver") ||
+                                    node.contains("category") || node.contains("status") ||
+                                    node.contains("timestamp") ||
+                                    node.value("content").toObject().contains("fallbackString"))))
+            continue;
+        if (!nodeType.isEmpty() && nodeType != u"ViewerCardModLogsChatMessage")
+            return std::nullopt;
+
+        GqlUsercardMessage message;
+        const auto sender = node.value("sender").toObject();
+        message.id = node.value("id").toString();
+        message.sentAt = node.value("sentAt").toString();
+        message.text = node.value("content").toObject().value("text").toString();
+        message.cursor = edgeCursor;
+        message.isDeleted = node.value("isDeleted").toBool(false);
+        message.deletedBy = node.value("lastUpdatedBy").toObject()
+                                .value("displayName").toString();
+        message.senderId = sender.value("id").toString();
+        message.senderLogin = sender.value("login").toString();
+        message.senderDisplayName = sender.value("displayName").toString();
+        message.senderColor = sender.value("chatColor").toString();
+        if ((!message.senderId.isEmpty() && message.senderId != senderId) ||
+            message.id.isEmpty() ||
+            message.senderLogin.isEmpty() ||
+            !parseGqlDateTime(node.value("sentAt")).isValid())
+            return std::nullopt; // do not silently advance beyond an invalid page
+        // The persisted operation is scoped to the requested sender ID.
+        // An omitted ID is permissible; an explicit mismatch never is.
+        if (message.senderId.isEmpty())
+            message.senderId = senderId;
+        if (message.text.isEmpty())
+        {
+            if (message.isDeleted)
+                continue; // Twitch may omit deleted content
+            return std::nullopt;
+        }
+        QStringList badges;
+        const auto displayBadges = sender.value("displayBadges").toArray();
+        for (const auto &badgeValue : displayBadges)
+        {
+            const auto badge = badgeValue.toObject();
+            const auto setId = badge.value("setID").toString();
+            const auto version = badge.value("version").toString();
+            if (!setId.isEmpty() && !version.isEmpty())
+                badges.push_back(QStringLiteral("%1/%2").arg(setId, version));
+        }
+        message.senderBadges = badges.join(u',');
+        page.messages.push_back(std::move(message));
+    }
+    if (page.hasNextPage && (page.nextCursor.isEmpty() || page.nextCursor == cursor))
+        return std::nullopt;
+    return page;
+}
+
 void TwitchGql::getLatestModLogMessageBySender(
     const QString &channelId, const QString &senderId,
     const QString &oauthToken,
@@ -2227,7 +2309,7 @@ void TwitchGql::getLatestModLogMessageBySender(
         "ViewerCardModLogsMessagesBySender",
         "eb4e9869e1bb0b3ed553e1ed657fa09f8553781093569c3a5813ad09ee9c0776",
         variables, oauthToken)
-        .onSuccess([successCallback,
+        .onSuccess([successCallback, senderId,
                     failureCallback](const NetworkResult &result) {
             const auto root = result.parseJsonValue();
             if (root.isUndefined() || root.isNull())
@@ -2243,28 +2325,21 @@ void TwitchGql::getLatestModLogMessageBySender(
                 return;
             }
 
-            const auto data = payloadDataObject(root);
-            const auto messages = data.value("viewerCardModLogs")
-                                      .toObject()
-                                      .value("messages")
-                                      .toObject();
-            const auto edges = messages.value("edges").toArray();
-            for (const auto &edgeValue : edges)
+            const auto page = parseUsercardMessagePage(root, senderId, {});
+            if (!page)
             {
-                const auto node = edgeValue.toObject().value("node").toObject();
-                if (node.value("isDeleted").toBool(false))
+                failureCallback("Twitch moderation history is unavailable");
+                return;
+            }
+            for (const auto &row : page->messages)
+            {
+                if (!row.isDeleted)
                 {
-                    continue;
-                }
-
-                GqlModLogMessage message;
-                message.id = node.value("id").toString();
-                message.sentAt = node.value("sentAt").toString();
-                message.text =
-                    node.value("content").toObject().value("text").toString();
-                if (!message.id.isEmpty())
-                {
-                    successCallback(std::move(message));
+                    GqlModLogMessage message;
+                    message.id = row.id;
+                    message.sentAt = row.sentAt;
+                    message.text = row.text;
+                    successCallback(message);
                     return;
                 }
             }
@@ -2279,7 +2354,7 @@ void TwitchGql::getLatestModLogMessageBySender(
 
 void TwitchGql::getUsercardMessagesBySender(
     const QString &channelId, const QString &senderId, const QString &cursor,
-    const QString &oauthToken,
+    const QString &oauthToken, const QObject *caller,
     std::function<void(GqlUsercardMessagePage)> successCallback,
     std::function<void(const QString &)> failureCallback)
 {
@@ -2295,8 +2370,9 @@ void TwitchGql::getUsercardMessagesBySender(
         "ViewerCardModLogsMessagesBySender",
         "eb4e9869e1bb0b3ed553e1ed657fa09f8553781093569c3a5813ad09ee9c0776",
         variables, oauthToken)
+        .caller(caller)
         .onSuccess(
-            [successCallback, failureCallback](const NetworkResult &result) {
+            [successCallback, failureCallback, senderId, cursor](const NetworkResult &result) {
                 const auto root = result.parseJsonValue();
                 if (root.isUndefined() || root.isNull())
                 {
@@ -2311,83 +2387,128 @@ void TwitchGql::getUsercardMessagesBySender(
                     return;
                 }
 
-                const auto data = payloadDataObject(root);
-                const auto messages = data.value("viewerCardModLogs")
-                                          .toObject()
-                                          .value("messages")
-                                          .toObject();
-                const auto edges = messages.value("edges").toArray();
-
-                GqlUsercardMessagePage page;
-                page.hasNextPage = messages.value("pageInfo")
-                                       .toObject()
-                                       .value("hasNextPage")
-                                       .toBool(false);
-                page.messages.reserve(edges.size());
-
-                for (const auto &edgeValue : edges)
+                auto page = parseUsercardMessagePage(root, senderId, cursor);
+                if (!page)
                 {
-                    const auto edge = edgeValue.toObject();
-                    const auto node = edge.value("node").toObject();
-                    const auto content = node.value("content").toObject();
-                    const auto sender = node.value("sender").toObject();
-
-                    GqlUsercardMessage message;
-                    message.id = node.value("id").toString();
-                    message.sentAt = node.value("sentAt").toString();
-                    message.text = content.value("text").toString();
-                    message.cursor = edge.value("cursor").toString();
-                    message.isDeleted = node.value("isDeleted").toBool(false);
-                    message.deletedBy = node.value("lastUpdatedBy")
-                                            .toObject()
-                                            .value("displayName")
-                                            .toString();
-                    message.senderId = sender.value("id").toString();
-                    message.senderLogin = sender.value("login").toString();
-                    message.senderDisplayName =
-                        sender.value("displayName").toString();
-                    message.senderColor = sender.value("chatColor").toString();
-                    QStringList badges;
-                    const auto displayBadges =
-                        sender.value("displayBadges").toArray();
-                    badges.reserve(displayBadges.size());
-                    for (const auto &badgeValue : displayBadges)
-                    {
-                        const auto badge = badgeValue.toObject();
-                        const auto setId = badge.value("setID").toString();
-                        const auto version = badge.value("version").toString();
-                        if (!setId.isEmpty() && !version.isEmpty())
-                        {
-                            badges.push_back(
-                                QStringLiteral("%1/%2").arg(setId, version));
-                        }
-                    }
-                    message.senderBadges = badges.join(u',');
-
-                    if (!message.cursor.isEmpty())
-                    {
-                        page.nextCursor = message.cursor;
-                    }
-                    if (!message.id.isEmpty() && !message.text.isEmpty() &&
-                        !message.senderLogin.isEmpty())
-                    {
-                        page.messages.push_back(std::move(message));
-                    }
+                    failureCallback("Twitch moderation history is unavailable or incomplete");
+                    return;
                 }
-
-                successCallback(std::move(page));
+                successCallback(std::move(*page));
             })
         .onError([failureCallback](const NetworkResult &result) {
-            auto body = QString::fromUtf8(result.getData()).trimmed();
-            if (!body.isEmpty())
-            {
-                failureCallback(QString("Network Error: %1 | %2")
-                                    .arg(result.formatError(), body.left(200)));
-                return;
-            }
-
             failureCallback("Network Error: " + result.formatError());
         })
+        .execute();
+}
+
+std::optional<GqlUsercardMessageCount> TwitchGql::parseUsercardMessageCount(
+    const QJsonValue &response, const QString &targetId)
+{
+    if (targetId.isEmpty() || !extractFirstGqlErrorMessage(response).isEmpty())
+        return std::nullopt;
+    const auto messages = payloadDataObject(response).value("viewerCardModLogs")
+                              .toObject().value("messages").toObject();
+    if (messages.value("__typename").toString() != u"ViewerCardModLogsMessagesConnection")
+        return std::nullopt;
+    if (const auto count = messages.value("count").toInt(-1); count >= 0)
+    {
+        const auto more = messages.value("pageInfo").toObject().value("hasNextPage");
+        return GqlUsercardMessageCount{count, {}, count >= 999 || !more.toBool(false)};
+    }
+    // Older versions of the connection may only expose the actual message
+    // nodes. A moderation action or an unsent AutoMod entry is not chat.
+    const auto edges = messages.value("edges");
+    const auto more = messages.value("pageInfo").toObject().value("hasNextPage");
+    if (!edges.isArray() || !more.isBool())
+        return std::nullopt;
+    QSet<QString> ids;
+    for (const auto &edge : edges.toArray())
+    {
+        const auto node = edge.toObject().value("node").toObject();
+        if (node.value("__typename").toString() != u"ViewerCardModLogsChatMessage" ||
+            node.value("sender").toObject().value("id").toString() != targetId)
+            continue;
+        const auto id = node.value("id").toString();
+        if (!id.isEmpty())
+            ids.insert(id);
+    }
+    if (ids.isEmpty() && (more.toBool() || !edges.toArray().isEmpty()))
+        return std::nullopt;
+    return GqlUsercardMessageCount{ids.isEmpty() ? std::optional<int>(0)
+                                                : std::nullopt, ids.values(), !more.toBool()};
+}
+
+void TwitchGql::getUsercardMessageCount(
+    const QString &channelId, const QString &targetId, const QString &oauthToken,
+    const QObject *caller,
+    std::function<void(std::optional<GqlUsercardMessageCount>)> callback)
+{
+    if (channelId.isEmpty() || targetId.isEmpty() || oauthToken.isEmpty() || !caller)
+    {
+        callback(std::nullopt);
+        return;
+    }
+    // Ask the same role-gated viewer-card logs that provide the moderation
+    // history, not a public mirror. Only the aggregate (or message IDs) is
+    // needed; never download message text merely to populate this counter.
+    constexpr auto COUNT_QUERY = R"gql(
+        query NoctisUsercardMessageCount($channelID: ID!, $targetID: ID!) {
+          viewerCardModLogs(channelID: $channelID, targetID: $targetID) {
+            messages(first: 999) {
+              __typename
+              ... on ViewerCardModLogsMessagesConnection { count pageInfo { hasNextPage } }
+            }
+          }
+        }
+    )gql";
+    constexpr auto IDS_QUERY = R"gql(
+        query NoctisUsercardMessageIds($channelID: ID!, $targetID: ID!) {
+          viewerCardModLogs(channelID: $channelID, targetID: $targetID) {
+            messages(first: 999) {
+              __typename
+              ... on ViewerCardModLogsMessagesConnection {
+                edges { node { __typename ... on ViewerCardModLogsChatMessage {
+                  id sender { id }
+                } } }
+                pageInfo { hasNextPage }
+              }
+            }
+          }
+        }
+    )gql";
+    const QJsonObject variables{{"channelID", channelId}, {"targetID", targetId}};
+    makeGqlRequest(COUNT_QUERY, variables, oauthToken)
+        .caller(caller)
+        .onSuccess([variables, oauthToken, caller, targetId, callback,
+                    idsQuery = IDS_QUERY](const NetworkResult &result) {
+            const auto response = result.parseJsonValue();
+            if (const auto count = parseUsercardMessageCount(response, targetId))
+            {
+                callback(count);
+                return;
+            }
+            const auto error = extractFirstGqlErrorMessage(response);
+            const auto type = payloadDataObject(response).value("viewerCardModLogs")
+                                  .toObject().value("messages").toObject()
+                                  .value("__typename").toString();
+            // Schema compatibility only; do not retry an access denial or a
+            // network failure as another query.
+            if (!(type == u"ViewerCardModLogsMessagesConnection" ||
+                  (error.contains(u"count", Qt::CaseInsensitive) &&
+                   error.contains(u"field", Qt::CaseInsensitive))))
+            {
+                callback(std::nullopt);
+                return;
+            }
+            makeGqlRequest(idsQuery, variables, oauthToken)
+                .caller(caller)
+                .onSuccess([targetId, callback](const NetworkResult &ids) {
+                    callback(parseUsercardMessageCount(ids.parseJsonValue(), targetId));
+                })
+                .onError([callback](const NetworkResult &) { callback(std::nullopt); })
+                .execute();
+        })
+        .onError([callback](const NetworkResult &) { callback(std::nullopt); })
         .execute();
 }
 
@@ -2419,16 +2540,26 @@ std::optional<GqlUsercardModerationCounts> TwitchGql::parseUsercardModerationCou
         {
             return std::nullopt;
         }
-        return std::pair(count, count >= 99 && more.toBool());
+        return std::pair(count, more.toBool());
     };
     const auto bans = parse(logs.value("bans").toObject());
     const auto timeouts = parse(logs.value("timeouts").toObject());
-    if (!bans || !timeouts)
+    if (!bans && !timeouts)
     {
         return std::nullopt;
     }
-    return GqlUsercardModerationCounts{bans->first, timeouts->first,
-                                       bans->second, timeouts->second};
+    GqlUsercardModerationCounts counts;
+    if (bans)
+    {
+        counts.bans = bans->first;
+        counts.moreBans = bans->second;
+    }
+    if (timeouts)
+    {
+        counts.timeouts = timeouts->first;
+        counts.moreTimeouts = timeouts->second;
+    }
+    return counts;
 }
 
 void TwitchGql::getUsercardModerationCounts(
@@ -7975,26 +8106,39 @@ void TwitchGql::getViewerCounts(
         .execute();
 }
 
-std::optional<bool> TwitchGql::parseChatBanStatus(const QJsonValue &response)
+std::optional<GqlChatRestrictionStatus> TwitchGql::parseChatRestrictionStatus(
+    const QJsonValue &response, QDateTime now)
 {
     const auto data = payloadDataObject(response);
     if (!extractFirstGqlErrorMessage(response).isEmpty() || !data.contains("chatRoomBanStatus"))
         return std::nullopt;
     const auto value = data.value("chatRoomBanStatus");
     if (value.isNull())
-        return false;
+        return GqlChatRestrictionStatus{};
     if (!value.isObject())
         return std::nullopt;
     const auto status = value.toObject();
     const auto expiry = status.value("expiresAt");
-    if (status.value("createdAt").toString().isEmpty() || (!expiry.isNull() && !expiry.isString()))
+    const auto createdAt = parseGqlDateTime(status.value("createdAt"));
+    if (!createdAt.isValid() || (!expiry.isNull() && !expiry.isString()))
         return std::nullopt;
-    return expiry.isNull() || expiry.toString().isEmpty();
+    if (expiry.isNull() || expiry.toString().isEmpty())
+        return GqlChatRestrictionStatus{true, {}};
+    const auto expiresAt = parseGqlDateTime(expiry);
+    if (!expiresAt.isValid() || expiresAt <= createdAt || !now.isValid())
+        return std::nullopt;
+    return GqlChatRestrictionStatus{false, expiresAt > now ? expiresAt : QDateTime{}};
 }
 
-void TwitchGql::getChatBanStatus(
+std::optional<bool> TwitchGql::parseChatBanStatus(const QJsonValue &response)
+{
+    const auto status = parseChatRestrictionStatus(response);
+    return status ? std::optional<bool>(status->permanentlyBanned) : std::nullopt;
+}
+
+void TwitchGql::getChatRestrictionStatus(
     const QString &channelId, const QString &userId, const QString &oauthToken,
-    std::function<void(bool banned)> successCallback,
+    std::function<void(GqlChatRestrictionStatus)> successCallback,
     std::function<void(const QString &)> failureCallback)
 {
     static const char *query =
@@ -8006,7 +8150,7 @@ void TwitchGql::getChatBanStatus(
     makeInlineGqlRequest(query, variables, oauthToken)
         .onSuccess([successCallback,
                     failureCallback](const NetworkResult &result) {
-            const auto status = parseChatBanStatus(result.parseJsonValue());
+            const auto status = parseChatRestrictionStatus(result.parseJsonValue());
             if (!status)
             {
                 failureCallback(QStringLiteral("Invalid ban status"));
@@ -8018,6 +8162,17 @@ void TwitchGql::getChatBanStatus(
             failureCallback("Network Error: " + result.formatError());
         })
         .execute();
+}
+
+void TwitchGql::getChatBanStatus(
+    const QString &channelId, const QString &userId, const QString &oauthToken,
+    std::function<void(bool banned)> successCallback,
+    std::function<void(const QString &)> failureCallback)
+{
+    getChatRestrictionStatus(channelId, userId, oauthToken,
+        [successCallback](GqlChatRestrictionStatus status) {
+            successCallback(status.permanentlyBanned);
+        }, std::move(failureCallback));
 }
 
 void TwitchGql::getChatRoomBanStatuses(

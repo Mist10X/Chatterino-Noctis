@@ -174,6 +174,10 @@ TEST(BasicPubSub, RelayRouteSelection)
             *generation};
     });
     const auto now = LiveUpdateRelayRouting::Clock::now();
+    const auto initial = routing.choose(direct, now);
+    EXPECT_EQ(initial.route, -1);
+    EXPECT_TRUE(initial.options.headers.empty());
+    routing.failed(-1, initial.generation, now);
     const auto primary = routing.choose(direct, now);
     EXPECT_EQ(primary.route, 0);
     EXPECT_TRUE(primary.options.requireHostnameVerification);
@@ -184,7 +188,7 @@ TEST(BasicPubSub, RelayRouteSelection)
     EXPECT_EQ(ordinary.route, -1);
     EXPECT_EQ(ordinary.options.url, direct);
     EXPECT_TRUE(ordinary.options.headers.empty());
-    EXPECT_EQ(routing.choose(direct, now + 31s).route, 0);
+    EXPECT_EQ(routing.choose(direct, now + 31s).route, -1);
     generation = 12;
     EXPECT_EQ(routing.choose(direct, now).route, 0);
     routing.failed(0, 11, now);  // a stale socket from a previous account
@@ -196,7 +200,7 @@ TEST(BasicPubSub, RelayRouteSelection)
     EXPECT_TRUE(loggedOut.options.headers.empty());
 }
 
-TEST(BasicPubSub, RelayRoutesMigrateAndKeepSubscription)
+TEST(BasicPubSub, RelayAccessKeepsHealthyDirectSubscriptions)
 {
     mock::BaseApplication app;
     // The sub/unsub fixture has a fixed one-second lifetime. The echo
@@ -239,10 +243,12 @@ TEST(BasicPubSub, RelayRoutesMigrateAndKeepSubscription)
     verify(2, false);
     generation = 11;
     QTest::qWait(2800);
-    verify(4, true);
+    EXPECT_EQ(manager.diag.connectionsOpened, 2);
+    EXPECT_EQ(manager.diag.connectionsClosed, 0);
     generation.reset();
     QTest::qWait(2800);
-    verify(6, false);
+    EXPECT_EQ(manager.diag.connectionsOpened, 2);
+    EXPECT_EQ(manager.diag.connectionsClosed, 0);
     manager.stop();
     QCoreApplication::processEvents(QEventLoop::AllEvents);
 }

@@ -11,6 +11,7 @@
 #include "providers/twitch/AutomationDialog.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include <QComboBox>
+#include <QLineEdit>
 #include <QSpinBox>
 #include <QTableWidget>
 #include "providers/twitch/AutoModerationRules.hpp"
@@ -809,8 +810,13 @@ TEST(IrcMessageHandler, NoctisModifierGeometryAndEveryPairRenders)
     {
         EXPECT_EQ(layoutGeometry(size, BTTV_WIDE, true).size, QSizeF(expectedWidth, size.height()));
         EXPECT_EQ(layoutGeometry(size, BTTV_WIDE | WIDE, true).size, QSizeF(expectedWidth, size.height()));
-        EXPECT_EQ(layoutGeometry(size, BTTV_WIDE | ROTATE_LEFT, true).size, QSizeF(size.height(), expectedWidth));
-        EXPECT_EQ(layoutGeometry(size, WIDE, true).size, QSizeF(size.width()*2, size.height()));
+        const auto rotated = layoutGeometry(size, BTTV_WIDE | ROTATE_LEFT, true);
+        const auto oriented = QSizeF(size.height(), size.width());
+        const auto fit = std::min(1.0, size.height() * 1.5 / size.width());
+        EXPECT_NEAR(rotated.size.width(), oriented.width() * widthScale(BTTV_WIDE, oriented) * fit, 1e-8);
+        EXPECT_NEAR(rotated.size.height(), oriented.height() * fit, 1e-8);
+        EXPECT_LE(rotated.size.height(), size.height() * 1.5 + 1e-8);
+        EXPECT_EQ(layoutGeometry(size, WIDE, true).size, QSizeF(expectedWidth, size.height()));
         EXPECT_EQ(layoutGeometry(size, ROTATE_LEFT | ROTATE_RIGHT, true).size, size);
         EXPECT_EQ(layoutGeometry(size, SPIN | SHAKE, false).size, size);
     }
@@ -835,6 +841,15 @@ TEST(IrcMessageHandler, NoctisModifierGeometryAndEveryPairRenders)
     EXPECT_GT(qAlpha(wide.pixel(110, 14)), 0);
     EXPECT_EQ(frame({84, 28}, BTTV_WIDE).size(), QSize(112, 28));
     EXPECT_EQ(frame({112, 28}, BTTV_WIDE).size(), QSize(112, 28));
+    // The rotated square must be wide on screen, not twice as tall.
+    const auto rotatedWide = frame({28,28}, BTTV_WIDE | ROTATE_RIGHT);
+    EXPECT_EQ(rotatedWide.size(), QSize(56,28));
+    EXPECT_GT(qAlpha(rotatedWide.pixel(1,14)), 0);
+    EXPECT_GT(qAlpha(rotatedWide.pixel(54,14)), 0);
+    const auto veryWideRotated = frame({112,28}, BTTV_WIDE | ROTATE_LEFT);
+    EXPECT_LE(veryWideRotated.height(), 42);
+    EXPECT_GT(qAlpha(veryWideRotated.pixel(veryWideRotated.width()/2, 1)), 0);
+    EXPECT_GT(qAlpha(veryWideRotated.pixel(veryWideRotated.width()/2, veryWideRotated.height()-2)), 0);
     const auto original = frame({28,28}, 0);
     const auto flippedX = frame({28,28}, FLIP_X);
     const auto flippedY = frame({28,28}, FLIP_Y);
@@ -850,12 +865,23 @@ TEST(IrcMessageHandler, NoctisModifierGeometryAndEveryPairRenders)
         for (size_t j = i; j < EFFECT_SPECS.size(); ++j)
         {
             const auto flags = EFFECT_SPECS[i].flags | EFFECT_SPECS[j].flags;
+            for (const auto dimensions : {QSizeF(28,28), QSizeF(112,28), QSizeF(14,28), QSizeF(42,14)})
+            {
+                for (const bool animate : {false,true})
+                {
+                    const auto geometry = layoutGeometry(dimensions, flags, animate);
+                    EXPECT_GT(geometry.size.width(), 0);
+                    EXPECT_LE(geometry.size.height(), dimensions.height()*1.5+1e-8);
+                    EXPECT_GT(geometry.fit, 0);
+                }
+            }
             const QSizeF size(84, 28);
             LayeredImageLayoutElement element(base, {image}, {size}, size, flags, true);
             element.setPosition({8,8});
             const auto rect = element.getRect();
             ASSERT_GT(rect.width(), 0);
             ASSERT_GT(rect.height(), 0);
+            EXPECT_LE(rect.height(), 42.0 + 1e-8);
             bool visibleDuringCycle = false;
             for (const unsigned long time : {0UL, 700UL, 1230UL})
             {
@@ -1674,6 +1700,23 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateAddsModesAndActionsToLiveEditor)
         ASSERT_TRUE(mode && action);
         EXPECT_EQ(mode->currentData(Qt::UserRole+1).toString(),"exact-case");
         EXPECT_EQ(action->currentData(Qt::UserRole+1).toString(),"held-only-ban");
+        QCoreApplication::processEvents();
+        EXPECT_GE(table->columnWidth(2), action->sizeHint().width());
+        EXPECT_GE(table->columnWidth(6), mode->sizeHint().width());
+        EXPECT_GE(table->columnWidth(3), table->cellWidget(0,3)->sizeHint().width());
+        EXPECT_GE(table->columnWidth(5), table->cellWidget(0,5)->sizeHint().width());
+        auto *reason=table->item(0,4);
+        const auto initialReason=reason->text();
+        table->scrollToItem(reason);
+        table->openPersistentEditor(reason);
+        QCoreApplication::processEvents();
+        const auto editors=table->viewport()->findChildren<QLineEdit *>(QString{},Qt::FindDirectChildrenOnly);
+        ASSERT_EQ(editors.size(),1);
+        editors.first()->setText(QString(150,u'W'));
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(table->visualItemRect(reason).contains(editors.first()->geometry()));
+        editors.first()->setText(initialReason);
+        table->closePersistentEditor(reason);
         EXPECT_EQ(mode->findData("any-word",Qt::UserRole+1),-1);
         EXPECT_EQ(moderatorextension::store().offer(next),moderatorextension::Store::Result::Deferred);
         EXPECT_EQ(moderatorextension::active().revision,5);

@@ -791,7 +791,7 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
     };
     constexpr qreal PI = 3.14159265358979323846;
 
-    qreal scaleX = widthScale(this->modifierFlags_, this->contentSize_);
+    qreal scaleX = 1.0;
     qreal scaleY = 1.0;
     if ((this->modifierFlags_ & FLIP_X) != 0)
     {
@@ -922,6 +922,10 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
     scaleX *= animatedScaleX;
     scaleY *= animatedScaleY;
 
+    const auto oriented = rotatedBounds(
+        {this->contentSize_.width() * std::abs(scaleX),
+         this->contentSize_.height() * std::abs(scaleY)}, rotation);
+    const auto stretch = widthScale(this->modifierFlags_, oriented);
     QTransform transform;
     auto origin = contentRect.center();
     // A reflected/rotated bounce must pivot around its actual center. Using
@@ -933,8 +937,14 @@ QRegion LayeredImageLayoutElement::paintModified(QPainter &painter,
     {
         origin.setY(contentRect.bottom());
     }
-    transform.translate(origin.x() + translation.x(),
-                        origin.y() + translation.y());
+    const auto center = contentRect.center();
+    transform.translate(center.x(), center.y());
+    transform.scale(geometry.fit, geometry.fit);
+    transform.translate(origin.x() - center.x() + translation.x(),
+                        origin.y() - center.y() + translation.y());
+    // QTransform maps from right to left: flip/squash, rotate, then
+    // stretch horizontally in chat coordinates, then fit the envelope.
+    transform.scale(stretch, 1.0);
     transform.rotate(rotation);
     transform.scale(scaleX, scaleY);
     transform.translate(-origin.x(), -origin.y());
@@ -1574,6 +1584,16 @@ void NoticeIconLayoutElement::paintIcon(QPainter &painter, Icon icon,
             painter.drawEllipse(QPointF(8, 8), 6.2, 6.2);
             painter.drawLine(QPointF(8, 8), QPointF(8, 4.4));
             painter.drawLine(QPointF(8, 8), QPointF(10.6, 9.4));
+            break;
+        case Icon::Unban:
+            painter.drawRoundedRect(QRectF(3, 7, 9, 7), 1.5, 1.5);
+            painter.drawArc(QRectF(5.5, 2, 7, 7), 0, 180 * 16);
+            painter.drawLine(QPointF(5.5, 5.5), QPointF(5.5, 7));
+            painter.drawPoint(QPointF(7.5, 10.5));
+            break;
+        case Icon::Untimeout:
+            painter.drawEllipse(QPointF(8, 8), 6.2, 6.2);
+            painter.drawPolyline(QPolygonF{{5, 8}, {7.2, 10.1}, {11.3, 5.9}});
             break;
         case Icon::EmoteAdded:
         case Icon::EmoteRemoved:

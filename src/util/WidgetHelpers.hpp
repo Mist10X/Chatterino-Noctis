@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <QSize>
+
+class QApplication;
 class QWidget;
 class QPoint;
 class QScreen;
@@ -19,6 +22,14 @@ enum class BoundsChecking {
 
     DesiredPosition,
 };
+
+// Measure an already configured layout in logical pixels and keep its opening
+// size inside the target work area wherever the widget's minimum permits it.
+void fitWindowToContent(QWidget *window, const QScreen *screen = nullptr,
+                        QSize preferred = {});
+
+// Apply content measurement on the first opening of ordinary Qt dialogs.
+void installInitialDialogSizing(QApplication &application);
 
 QRect checkInitialBounds(QRect initialBounds,
                          BoundsChecking mode = BoundsChecking::DesiredPosition);

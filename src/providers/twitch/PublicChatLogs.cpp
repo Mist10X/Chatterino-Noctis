@@ -6,6 +6,7 @@
 
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
+#include "messages/Message.hpp"
 
 #include <IrcMessage>
 #include <QDateTime>
@@ -510,6 +511,8 @@ QString countDisplay(int count)
 
 MessageCount::Observed &MessageCount::bucket(Source source)
 {
+    if (source == Source::Twitch)
+        return this->twitch_;
     return source == Source::Public ? this->public_ : this->other_;
 }
 
@@ -526,6 +529,26 @@ void MessageCount::observeMessage(const QString &id, Source source)
     observed.available = true;
     if (observed.ids.size() < COUNT_LIMIT)
         observed.ids.insert(id);
+}
+
+bool MessageCount::observeChatMessage(const Message &message,
+                                      const QString &userId,
+                                      const QString &channel)
+{
+    if (userId.isEmpty() || channel.isEmpty() || message.userID != userId ||
+        message.id.isEmpty() || message.loginName.isEmpty() ||
+        message.platform != MessagePlatform::AnyOrTwitch ||
+        message.flags.hasAny(MessageFlag::System, MessageFlag::Whisper,
+                             MessageFlag::Timeout, MessageFlag::Untimeout,
+                             MessageFlag::Deletion, MessageFlag::ModerationAction,
+                             MessageFlag::AutoMod, MessageFlag::AutoModOffendingMessage,
+                             MessageFlag::AutoModOffendingMessageHeader) ||
+        (!message.channelName.isEmpty() &&
+         message.channelName.compare(channel, Qt::CaseInsensitive) != 0) ||
+        (message.channelName.isEmpty() && message.flags.has(MessageFlag::SharedMessage)))
+        return false;
+    this->observeMessage(message.id, Source::Other);
+    return true;
 }
 
 void MessageCount::observePage(const QJsonObject &page, const QString &userId,
@@ -564,15 +587,38 @@ void MessageCount::observePage(const QJsonObject &page, const QString &userId,
 
 int MessageCount::total() const
 {
-    if (!this->public_.available && !this->other_.available)
+    if (!this->public_.available && !this->other_.available &&
+        !this->twitch_.available && !this->twitchCount_)
         return -1;
+    if (this->twitchCount_.value_or(0) >= COUNT_LIMIT)
+        return COUNT_LIMIT;
     int count = int(this->other_.ids.size());
     for (const auto &id : this->public_.ids)
     {
         if (!this->other_.ids.contains(id) && ++count >= COUNT_LIMIT)
             return COUNT_LIMIT;
     }
-    return std::min(count, COUNT_LIMIT);
+    for (const auto &id : this->twitch_.ids)
+    {
+        if (!this->other_.ids.contains(id) && !this->public_.ids.contains(id) &&
+            ++count >= COUNT_LIMIT)
+            return COUNT_LIMIT;
+    }
+    // Twitch's aggregate may cover the very same messages as the mirrors;
+    // the two totals cannot be added. Older externally found messages can
+    // exceed the moderated-history retention window.
+    return std::min(std::max(count, this->twitchCount_.value_or(0)), COUNT_LIMIT);
+}
+
+void MessageCount::setTwitchCount(std::optional<int> count)
+{
+    this->twitchCount_ = count && *count >= 0 ? count : std::nullopt;
+}
+
+void MessageCount::clearTwitch()
+{
+    this->twitch_ = {};
+    this->twitchCount_.reset();
 }
 
 QJsonArray MessageCount::publicIds() const

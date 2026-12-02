@@ -410,8 +410,6 @@ void appendLiveUpdateAddRemoveElements(
             el->setTrailingSpace(false);
         }
     }
-
-    builder.emplaceSystemTextAndUpdate(".", messageText);
 }
 
 /**

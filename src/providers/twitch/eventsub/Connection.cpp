@@ -435,6 +435,14 @@ void Connection::onChannelModerate(
                             {"actor", event.moderatorUserLogin.qt()}, {"actorName", event.moderatorUserName.qt()},
                             {"targetId", action.userID.qt()}, {"target", action.userLogin.qt()},
                             {"targetName", action.userName.qt()}};
+                        if constexpr (std::is_base_of_v<channel_moderate::Timeout, Action>)
+                        {
+                            const std::chrono::system_clock::time_point stamp{
+                                std::chrono::milliseconds{now.toMSecsSinceEpoch()}};
+                            const auto duration = std::chrono::round<std::chrono::seconds>(action.expiresAt - stamp).count();
+                            if (duration > 0 && duration <= 14 * 24 * 60 * 60)
+                                record.insert("duration", int(duration));
+                        }
                         if (event.isFromSharedChat())
                             record.insert("source", event.sourceBroadcasterUserLogin->qt());
                         runInGuiThread([channelPtr, accountId, room, record] {

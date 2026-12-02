@@ -14,8 +14,10 @@
 #include "singletons/Fonts.hpp"
 #include "singletons/Theme.hpp"
 #include "util/MultiChannel.hpp"
+#include "util/WidgetHelpers.hpp"
 #include "widgets/BasePopup.hpp"
 #include "widgets/dialogs/MoltorinoDialogTheme.hpp"
+#include "widgets/helper/ContentSizedScrollArea.hpp"
 #include "widgets/helper/MicroNotebook.hpp"
 
 #include <QDialogButtonBox>
@@ -27,7 +29,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QTableView>
 #include <QVBoxLayout>
 
@@ -190,6 +191,7 @@ SelectChannelDialog::SelectChannelDialog(QWidget *parent)
     layout->addWidget(ui.channel);
 
     ui.channelLabel = new QLabel(uiText("Join a Twitch channel by its channel name"));
+    ui.channelLabel->setWordWrap(true);
     ui.channelLabel->setVisible(false);
     layout->addWidget(ui.channelLabel);
 
@@ -359,11 +361,10 @@ SelectChannelDialog::SelectChannelDialog(QWidget *parent)
     }
     // Multi
     {
-        auto *scroll = new QScrollArea;
+        auto *scroll = new ContentSizedScrollArea;
         auto *content = new QWidget;
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         scroll->setWidget(content);
         ui.multiPage = scroll;
         ui.multiView = new QListWidget;
@@ -471,7 +472,8 @@ SelectChannelDialog::SelectChannelDialog(QWidget *parent)
 
     this->themeChangedEvent();
     this->scaleChangedEvent(this->scale());
-    this->resize(390, 335);
+    widgets::fitWindowToContent(this, parent ? parent->screen() : this->screen(),
+                                QSize(390, 335));
 }
 
 void SelectChannelDialog::ok()

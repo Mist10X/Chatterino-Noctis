@@ -224,7 +224,7 @@ private:
         bool wasOpen = it->second->isOpen();
         if (auto state = this->socketRoutes_.find(id); state != this->socketRoutes_.end())
         {
-            if (!state->second.intentional)
+            if (!state->second.intentional && (!wasOpen || state->second.route >= 0))
             {
                 this->relayRouting_.failed(state->second.route,
                                            state->second.generation);
@@ -319,17 +319,15 @@ private:
             }
             const bool generationChanged = state.route >= 0 &&
                                            state.generation != desired.generation;
-            const bool preferRelay = state.route < 0 && desired.route >= 0;
-            if (generationChanged || preferRelay)
+            if (generationChanged)
             {
                 state.intentional = true;
                 state.closing = true;
                 client->close();
                 continue;
             }
-            // The ordinary WebSocket handshake has a much longer timeout.
-            // A slow relay must not hold the next transport attempt.
-            if (state.route >= 0 && !client->isOpen() &&
+            // Bound handshakes when a fallback is available.
+            if ((state.route >= 0 || desired.generation) && !client->isOpen() &&
                 LiveUpdateRelayRouting::Clock::now() - state.startedAt >
                     std::chrono::seconds(12))
             {

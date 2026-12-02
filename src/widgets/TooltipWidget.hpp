@@ -11,9 +11,12 @@
 #include <QGridLayout>
 #include <QLabel>
 #include <QLayout>
+#include <QPointer>
 #include <QString>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <optional>
 
 namespace chatterino {
 
@@ -28,6 +31,7 @@ struct TooltipEntry {
     // Positive for emote/badge previews, which use compact sizing. Explicit
     // link and screenshot dimensions remain independent of this setting.
     float previewScale = 0.F;
+    bool linkPreview = false;
 
     static TooltipEntry scaled(ImagePtr image, QString text, float scale);
 };
@@ -49,6 +53,7 @@ public:
 
     void setWordWrap(bool wrap);
     void clearEntries();
+    void showNearCursor(const QPoint &cursor);
 
 protected:
     void showEvent(QShowEvent *) override;
@@ -58,9 +63,13 @@ protected:
     void themeChangedEvent() override;
     void scaleChangedEvent(float) override;
     void paintEvent(QPaintEvent *) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private:
     void updateFont();
+    void placeNearCursor();
+    QRect linkPreviewArea(const QPoint &cursor) const;
+    QSize linkPreviewLimit(const QPoint &cursor) const;
 
     QLayout *currentLayout() const;
     int currentLayoutCount() const;
@@ -79,6 +88,9 @@ private:
     TooltipStyle currentStyle_;
     QVBoxLayout *vLayout_;
     QGridLayout *gLayout_;
+    std::optional<QPoint> cursorPosition_;
+    QPointer<BaseWidget> source_;
+    bool hasLinkPreview_ = false;
 
     pajlada::Signals::SignalHolder connections_;
 };

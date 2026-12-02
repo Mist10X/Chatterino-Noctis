@@ -1,16 +1,40 @@
 #pragma once
 
 #include <QEvent>
+#include <QComboBox>
 #include <QFontMetrics>
+#include <QHash>
 #include <QHeaderView>
+#include <QLineEdit>
+#include <QStyledItemDelegate>
+#include <QStringList>
 #include <QTableWidget>
 #include <QTimer>
 
 #include <algorithm>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace chatterino {
+
+// Unlike the default expanding Qt editor, keep a long phrase/reason inside
+// its own column. QLineEdit scrolls horizontally as the user types.
+class AutoModerationTextDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &,
+                          const QModelIndex &) const override
+    {
+        return new QLineEdit(parent);
+    }
+    void updateEditorGeometry(QWidget *editor, const QStyleOptionViewItem &option,
+                              const QModelIndex &) const override
+    {
+        editor->setGeometry(option.rect.adjusted(1, 0, -1, 0));
+    }
+};
 
 // Keep localized captions readable without letting arbitrarily long cell
 // contents dictate the width of the entire moderation editor.
@@ -26,6 +50,21 @@ public:
         this->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         this->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         this->viewport()->installEventFilter(this);
+        if (columns == 6 || columns == 7)
+        {
+            this->setItemDelegateForColumn(1, new AutoModerationTextDelegate(this));
+            this->setItemDelegateForColumn(4, new AutoModerationTextDelegate(this));
+            connect(this->model(), &QAbstractItemModel::rowsInserted,
+                    this, [this] { this->scheduleFit(); });
+            connect(this->model(), &QAbstractItemModel::rowsRemoved,
+                    this, [this] { this->scheduleFit(); });
+        }
+    }
+
+    void setComboCaptions(int column, QStringList captions)
+    {
+        this->comboCaptions_.insert(column, std::move(captions));
+        this->scheduleFit();
     }
 
     void fitHistoryContents()
@@ -73,6 +112,7 @@ private:
     }
 
     bool fitScheduled_ = false;
+    QHash<int, QStringList> comboCaptions_;
 
     std::vector<int> baseColumnWidths() const
     {
@@ -97,6 +137,32 @@ private:
                             cellMetrics.horizontalAdvance(item->text()) + 20);
             widths[3] = std::max(widths[3], cellMetrics.horizontalAdvance(QStringLiteral("MMMMMMMMMMMMMM")) + 20);
         }
+        else if (widths.size() == 6 || widths.size() == 7)
+        {
+            // Keep space for controls even before the first rule is added.
+            widths[1] = std::max(widths[1], metrics.horizontalAdvance(QStringLiteral("MMMMMMMM")) + 20);
+            widths[4] = std::max(widths[4], metrics.horizontalAdvance(QStringLiteral("MMMMMMMM")) + 20);
+            for (int column : {2, 6})
+            {
+                if (column >= this->columnCount())
+                    continue;
+                for (const auto &caption : this->comboCaptions_.value(column))
+                    widths[column] = std::max(widths[column],
+                        std::min(360, metrics.horizontalAdvance(caption) + 52));
+            }
+            // Index widgets have more chrome than their header captions.
+            // Reward names can be arbitrarily long, unlike the action labels.
+            for (int row = 0; row < this->rowCount(); ++row)
+                for (int column : {2, 3, 5, 6})
+                {
+                    if (column >= this->columnCount() || this->isColumnHidden(column))
+                        continue;
+                    if (auto *widget = this->cellWidget(row, column))
+                        widths[column] = std::max(widths[column],
+                            std::min(360, std::max(widget->sizeHint().width(),
+                                widget->minimumSizeHint().width()) + 6));
+                }
+        }
         return widths;
     }
 
@@ -107,7 +173,7 @@ private:
             return;
         const int extra = std::max(0, this->viewport()->width() - 2 -
                                         std::accumulate(widths.begin(), widths.end(), 0));
-        if (widths.size() == 6)
+        if (widths.size() == 6 || widths.size() == 7)
         {
             // Phrase/reward and reason get the spare room; status, action,
             // duration and parameters keep their readable natural minima.
@@ -120,7 +186,7 @@ private:
             widths.back() += extra;
         }
         for (int column = 0; column < this->columnCount(); ++column)
-            if (this->columnWidth(column) != widths[column])
+            if (!this->isColumnHidden(column) && this->columnWidth(column) != widths[column])
                 this->setColumnWidth(column, widths[column]);
         if (widths.size() == 4)
             this->resizeRowsToContents();

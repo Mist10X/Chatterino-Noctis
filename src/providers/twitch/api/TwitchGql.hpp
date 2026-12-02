@@ -21,10 +21,21 @@ namespace chatterino {
 
 class TwitchAccount;
 struct GqlUsercardModerationCounts {
-    int bans = 0;
-    int timeouts = 0;
+    std::optional<int> bans;
+    std::optional<int> timeouts;
     bool moreBans = false;
     bool moreTimeouts = false;
+};
+
+struct GqlChatRestrictionStatus {
+    bool permanentlyBanned = false;
+    QDateTime timeoutExpiresAt;
+};
+
+struct GqlUsercardMessageCount {
+    std::optional<int> count;
+    QStringList ids;
+    bool complete = false;
 };
 
 struct CustomAuthValidationResult {
@@ -333,6 +344,12 @@ void getChatRoomBanStatuses(
 /// Whether `userId` is permanently banned in `channelId`. The account must
 /// be authorized to view this status. A timeout is not a permanent ban.
 std::optional<bool> parseChatBanStatus(const QJsonValue &response);
+std::optional<GqlChatRestrictionStatus> parseChatRestrictionStatus(
+    const QJsonValue &response, QDateTime now = QDateTime::currentDateTimeUtc());
+void getChatRestrictionStatus(const QString &channelId, const QString &userId,
+                               const QString &oauthToken,
+                               std::function<void(GqlChatRestrictionStatus)> successCallback,
+                               std::function<void(const QString &)> failureCallback);
 void getChatBanStatus(const QString &channelId, const QString &userId,
                    const QString &oauthToken,
                    std::function<void(bool banned)> successCallback,
@@ -352,9 +369,11 @@ void getLatestModLogMessageBySender(
     const QString &oauthToken,
     std::function<void(std::optional<GqlModLogMessage>)> successCallback,
     std::function<void(const QString &)> failureCallback);
+std::optional<GqlUsercardMessagePage> parseUsercardMessagePage(
+    const QJsonValue &response, const QString &senderId, const QString &cursor);
 void getUsercardMessagesBySender(
     const QString &channelId, const QString &senderId, const QString &cursor,
-    const QString &oauthToken,
+    const QString &oauthToken, const QObject *caller,
     std::function<void(GqlUsercardMessagePage)> successCallback,
     std::function<void(const QString &)> failureCallback);
 void getModerationActionLogs(
@@ -363,6 +382,12 @@ void getModerationActionLogs(
     std::function<void(const QString &)> failureCallback);
 std::optional<GqlUsercardModerationCounts> parseUsercardModerationCounts(
     const QJsonValue &response);
+std::optional<GqlUsercardMessageCount> parseUsercardMessageCount(
+    const QJsonValue &response, const QString &targetId);
+void getUsercardMessageCount(
+    const QString &channelId, const QString &targetId, const QString &oauthToken,
+    const QObject *caller,
+    std::function<void(std::optional<GqlUsercardMessageCount>)> callback);
 void getUsercardModerationCounts(
     const QString &channelId, const QString &targetId, const QString &oauthToken,
     std::function<void(std::optional<GqlUsercardModerationCounts>)> callback);

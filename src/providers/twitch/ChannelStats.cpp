@@ -15,15 +15,18 @@
 #include "providers/bttv/BttvEmotes.hpp"
 #include "providers/ffz/FfzEmotes.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
+#include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/TwitchEmotes.hpp"
 #include "singletons/Paths.hpp"
 #include "util/PostToThread.hpp"
+#include "util/Twitch.hpp"
 
 #include <pajlada/signals/scoped-connection.hpp>
 #include <QSet>
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -36,8 +39,12 @@
 #include <QTimer>
 #include <QTimeZone>
 
+#include <algorithm>
+#include <deque>
+#include <functional>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace chatterino {
@@ -55,6 +62,9 @@ constexpr qint64 MIN_GAP_MS = 60 * 1000;
 /// The logs are read in pieces of this length (a busy chat writes ~10 MB/h).
 constexpr qint64 WINDOW_MS = 5 * 60 * 1000;
 constexpr int LOG_TIMEOUT_MS = 60000;
+constexpr int BACKGROUND_READS = 2;
+constexpr int BACKGROUND_READ_INTERVAL_MS = 300;
+constexpr int RETAIN_STREAM_SECS = 48 * 60 * 60;
 
 
 /// rustlog mirrors, fastest first (the same ones the usercard reads)
@@ -92,7 +102,6 @@ struct Tracked {
     std::unique_ptr<pajlada::Signals::ScopedConnection> appended;
     std::unique_ptr<pajlada::Signals::ScopedConnection> prepended;
     std::unique_ptr<pajlada::Signals::ScopedConnection> filled;
-    std::unique_ptr<pajlada::Signals::ScopedConnection> status;
     /// the stream the numbers are for (empty while offline)
     QString streamId;
     /// ids of the messages already counted: the logs repeat the chat
@@ -106,6 +115,8 @@ struct Tracked {
     QString cachePath;
     QByteArray cachePending;
     bool cacheLoading = false;
+    bool checkedSavedStream = false;
+    QDateTime lastSeenLive;
     ChannelStatsData data;
 };
 
@@ -121,6 +132,119 @@ std::unordered_map<QString, Tracked> &tracked()
 QString statsKey(const QString &login, bool anonymous)
 {
     return anonymous ? login.toLower() + u":anonymous" : login.toLower();
+}
+
+QString streamFile(const QString &name, const QString &suffix)
+{
+    static const QRegularExpression safeKey(QStringLiteral("^[a-z0-9_]+(?::anonymous)?$"));
+    if (!safeKey.match(name).hasMatch())
+    {
+        return {};
+    }
+    const QDir dir(getApp()->getPaths().settingsDirectory + "/stream-stats");
+    auto stem = name;
+    return dir.filePath(stem.replace(u':', u'-') + suffix);
+}
+
+struct SavedStream {
+    QString id;
+    QDateTime start;
+    QDateTime lastLive;
+    QDateTime end;
+    bool endWasObserved = false;
+    bool dismissed = false;
+    QList<ChannelStatsData::Category> categories;
+};
+
+SavedStream decodeStream(const QByteArray &bytes)
+{
+    const auto json = QJsonDocument::fromJson(bytes).object();
+    SavedStream stream{json.value("stream").toString(),
+            QDateTime::fromString(json.value("start").toString(), Qt::ISODateWithMs),
+            QDateTime::fromString(json.value("lastLive").toString(), Qt::ISODateWithMs),
+            QDateTime::fromString(json.value("end").toString(), Qt::ISODateWithMs),
+            json.value("endWasObserved").toBool(), json.value("dismissed").toBool()};
+    for (const auto value : json.value("categories").toArray())
+    {
+        const auto row = value.toObject();
+        const auto id = row.value("id").toString();
+        if (!id.isEmpty())
+        {
+            stream.categories.push_back({id, row.value("name").toString(),
+                                         std::max<qint64>(0, row.value("seconds").toInteger())});
+        }
+    }
+    return stream;
+}
+
+QByteArray encodeStream(const SavedStream &stream)
+{
+    QJsonArray categories;
+    for (const auto &row : stream.categories)
+    {
+        categories.append(QJsonObject{{"id", row.id}, {"name", row.name}, {"seconds", row.seconds}});
+    }
+    return QJsonDocument(QJsonObject{
+        {"stream", stream.id}, {"start", stream.start.toUTC().toString(Qt::ISODateWithMs)},
+        {"lastLive", stream.lastLive.toUTC().toString(Qt::ISODateWithMs)},
+        {"end", stream.end.toUTC().toString(Qt::ISODateWithMs)},
+        {"endWasObserved", stream.endWasObserved}, {"dismissed", stream.dismissed},
+        {"categories", categories},
+    }).toJson(QJsonDocument::Compact);
+}
+
+SavedStream readSavedStream(const QString &name)
+{
+    QFile file(streamFile(name, QStringLiteral(".stream.json")));
+    return file.open(QIODevice::ReadOnly) && file.size() <= 1024 * 1024
+        ? decodeStream(file.readAll()) : SavedStream{};
+}
+
+void saveStream(const QString &name, const Tracked &entry)
+{
+    if (getApp()->isTest())
+    {
+        return;
+    }
+    const auto path = streamFile(name, QStringLiteral(".stream.json"));
+    if (path.isEmpty() || !QDir().mkpath(QFileInfo(path).absolutePath()))
+    {
+        return;
+    }
+    QSaveFile file(path);
+    const auto bytes = encodeStream({entry.streamId, entry.data.streamStarted,
+        entry.lastSeenLive, entry.data.streamEnded, entry.data.endWasObserved,
+        entry.data.endNoticeDismissed, entry.data.categories});
+    if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size())
+    {
+        file.commit();
+    }
+}
+
+QList<ChannelStatsData::Category> categoryTotals(const categorytracker::State &state,
+                                               const QString &streamId,
+                                               const QDateTime &start,
+                                               const QDateTime &cutoff)
+{
+    const auto first = start.toSecsSinceEpoch();
+    const auto last = cutoff.toSecsSinceEpoch();
+    if (streamId.isEmpty() || state.stream != streamId || !start.isValid() ||
+        !cutoff.isValid() || state.category.isEmpty() || state.since < first ||
+        state.seen > last)
+    {
+        return {};
+    }
+    auto seconds = state.completed;
+    seconds[state.category] += state.seen - state.since;
+    QList<ChannelStatsData::Category> result;
+    for (auto it = seconds.cbegin(); it != seconds.cend(); ++it)
+    {
+        result.push_back({it.key(), state.names.value(it.key()), it.value()});
+    }
+    std::ranges::sort(result, [](const auto &left, const auto &right) {
+        return left.seconds == right.seconds ? left.id < right.id : left.seconds > right.seconds;
+    });
+    return result;
 }
 
 int nextGeneration()
@@ -189,6 +313,8 @@ void add(Tracked &entry, const Item &item, bool persist = true)
     auto &data = entry.data;
     if (data.sinceStreamStart && item.ms < data.since.toMSecsSinceEpoch())
         return;
+    if (data.streamEnded.isValid() && item.ms >= data.streamEnded.toMSecsSinceEpoch())
+        return;
     if (entry.seen.size() >= MAX_EVENTS || data.messages >= MAX_EVENTS)
     {
         data.countLimitReached = true;
@@ -227,7 +353,7 @@ void add(Tracked &entry, const Item &item, bool persist = true)
     auto &chatter = data.chatters[item.login];
     if (chatter.name.isEmpty() || !item.name.isEmpty())
     {
-        chatter.name = item.name.isEmpty() ? item.login : item.name;
+        chatter.name = twitchNameForList(item.login, item.name);
     }
     if (item.color.isValid())
     {
@@ -386,13 +512,10 @@ void restoreCachedItems(const QString &name, int generation,
 
 void startCache(const QString &name, Tracked &entry)
 {
-    // Twitch logins are safe path components; do not persist special channels.
-    if (name.isEmpty() || entry.streamId.isEmpty() || name.section(u':', 0, 0).contains(QRegularExpression("[^a-z0-9_]")))
+    const auto path = streamFile(name, QStringLiteral(".jsonl"));
+    if (path.isEmpty() || entry.streamId.isEmpty() ||
+        !QDir().mkpath(QFileInfo(path).absolutePath()))
         return;
-    const QDir dir(getApp()->getPaths().settingsDirectory + "/stream-stats");
-    if (!QDir().mkpath(dir.absolutePath()))
-        return;
-    const auto path = dir.filePath(QString(name).replace(u':', u'-') + ".jsonl");
     const auto header = QJsonDocument(QJsonArray{QStringLiteral("noctis-stats-v1"), entry.streamId})
                             .toJson(QJsonDocument::Compact) + '\n';
     bool existing = false;
@@ -699,6 +822,62 @@ void readWindow(const QString &name, int generation, qint64 fromMs,
                 qint64 untilMs, int mirror, int tried, bool failed,
                 std::shared_ptr<WindowEvidence> evidence = {});
 
+std::deque<std::function<void()>> pendingHistory;
+int activeHistoryReads = 0;
+QElapsedTimer lastHistoryRead;
+bool dispatchScheduled = false;
+
+void dispatchHistory()
+{
+    if (isAppAboutToQuit())
+    {
+        pendingHistory.clear();
+        return;
+    }
+    while (activeHistoryReads < BACKGROUND_READS && !pendingHistory.empty())
+    {
+        const auto delay = lastHistoryRead.isValid()
+            ? BACKGROUND_READ_INTERVAL_MS - lastHistoryRead.elapsed() : 0;
+        if (delay > 0)
+        {
+            if (!dispatchScheduled)
+            {
+                dispatchScheduled = true;
+                QTimer::singleShot(int(delay), QCoreApplication::instance(), [] {
+                    dispatchScheduled = false;
+                    dispatchHistory();
+                });
+            }
+            return;
+        }
+        auto task = std::move(pendingHistory.front());
+        pendingHistory.pop_front();
+        task();
+    }
+}
+
+void enqueueWindow(const QString &name, int generation, qint64 fromMs,
+                   qint64 untilMs, int mirror, int tried, bool failed,
+                   std::shared_ptr<WindowEvidence> evidence = {})
+{
+    pendingHistory.emplace_back([=] {
+        if (const auto *entry = find(name, generation);
+            entry && entry->data.history == ChannelStatsData::History::Loading)
+        {
+            ++activeHistoryReads;
+            lastHistoryRead.start();
+            readWindow(name, generation, fromMs, untilMs, mirror, tried, failed, evidence);
+        }
+    });
+    dispatchHistory();
+}
+
+void finishHistoryRequest()
+{
+    --activeHistoryReads;
+    dispatchHistory();
+}
+
 /// The next piece of the logs, or the end of reading.
 void nextWindow(const QString &name, int generation, qint64 fromMs,
                 qint64 untilMs, int mirror)
@@ -708,6 +887,7 @@ void nextWindow(const QString &name, int generation, qint64 fromMs,
     {
         return;
     }
+    untilMs = std::max(untilMs, entry->data.historyUntil.toMSecsSinceEpoch());
     entry->data.historyRead = QDateTime::fromMSecsSinceEpoch(fromMs);
     if (fromMs >= untilMs)
     {
@@ -721,7 +901,7 @@ void nextWindow(const QString &name, int generation, qint64 fromMs,
         }
         return;
     }
-    readWindow(name, generation, fromMs, untilMs, mirror, 0, false);
+    enqueueWindow(name, generation, fromMs, untilMs, mirror, 0, false);
 }
 
 void readWindow(const QString &name, int generation, qint64 fromMs,
@@ -748,7 +928,7 @@ void readWindow(const QString &name, int generation, qint64 fromMs,
         const auto count = int(LOG_MIRRORS.size());
         if (tried + 1 < count)
         {
-            readWindow(name, generation, fromMs, untilMs,
+            enqueueWindow(name, generation, fromMs, untilMs,
                        (mirror + 1) % count, tried + 1, failure, evidence);
             return;
         }
@@ -773,8 +953,9 @@ void readWindow(const QString &name, int generation, qint64 fromMs,
             auto items = parseLog(result.getData(), fromMs, toMs, maps);
             postToThread([name, generation, fromMs, toMs, untilMs, mirror, evidence, tryNext,
                           items = std::move(items)]() mutable {
+                finishHistoryRequest();
                 auto *entry = find(name, generation);
-                if (entry == nullptr)
+                if (entry == nullptr || isAppAboutToQuit())
                 {
                     return;
                 }
@@ -814,7 +995,8 @@ void readWindow(const QString &name, int generation, qint64 fromMs,
                      const NetworkResult &result) {
             const auto status = result.status();
             postToThread([name, generation, failed, tryNext, status] {
-                if (find(name, generation) == nullptr)
+                finishHistoryRequest();
+                if (find(name, generation) == nullptr || isAppAboutToQuit())
                 {
                     return;
                 }
@@ -841,7 +1023,7 @@ void readWindow(const QString &name, int generation, qint64 fromMs,
 /// Counts anew: the current stream (the chat's messages since it went live,
 /// the rest from the logs) or, while offline, what the chat shows.
 void restart(const QString &name, Tracked &entry,
-             const std::shared_ptr<Channel> &channel)
+             const std::shared_ptr<Channel> &channel, const SavedStream &stream = {})
 {
     entry.cacheLoading = false;
     flushCache(entry);
@@ -852,20 +1034,11 @@ void restart(const QString &name, Tracked &entry,
     entry.logsAnswered = false;
     entry.historyIncomplete = false;
     entry.data = {};
-    entry.streamId.clear();
+    entry.streamId = stream.id;
+    entry.lastSeenLive = stream.lastLive;
 
     const auto now = QDateTime::currentDateTime();
-    QDateTime streamStarted;
-    auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
-    if (twitch != nullptr && twitch->isLive())
-    {
-        const auto status = twitch->accessStreamStatus();
-        if (status->startedAt.isValid())
-        {
-            streamStarted = status->startedAt.toLocalTime();
-            entry.streamId = status->streamId;
-        }
-    }
+    auto streamStarted = stream.start;
     // stand only: "<from>/<to>" (ISO) — a past stream of this channel, read
     // from the logs as if it were the current one
     std::optional<qint64> testUntil;
@@ -878,12 +1051,18 @@ void restart(const QString &name, Tracked &entry,
                         .toMSecsSinceEpoch();
         entry.streamId = QStringLiteral("test");
     }
-    const auto windowEnd = testUntil ? QDateTime::fromMSecsSinceEpoch(*testUntil) : now;
+    const auto windowEnd = testUntil ? QDateTime::fromMSecsSinceEpoch(*testUntil) :
+        stream.end.isValid() ? stream.end : now;
     const auto start = streamStarted.isValid()
                            ? std::max(streamStarted, windowEnd.addSecs(-KEEP_MINUTES * 60))
                            : QDateTime{};
     entry.data.streamStarted = streamStarted;
-    entry.data.live = start.isValid();
+    entry.data.streamEnded = stream.end;
+    entry.data.streamId = entry.streamId;
+    entry.data.categories = stream.categories;
+    entry.data.endWasObserved = stream.endWasObserved;
+    entry.data.endNoticeDismissed = stream.dismissed;
+    entry.data.live = start.isValid() && !stream.end.isValid();
     entry.data.sinceStreamStart = start.isValid();
     entry.data.since = start;
     const auto startMs = start.isValid() ? start.toMSecsSinceEpoch() : 0;
@@ -899,7 +1078,8 @@ void restart(const QString &name, Tracked &entry,
             break;
         }
         auto item = itemFrom(*message);
-        if (!item || item->ms < startMs)
+        if (!item || item->ms < startMs ||
+            (stream.end.isValid() && item->ms >= stream.end.toMSecsSinceEpoch()))
         {
             continue;
         }
@@ -921,7 +1101,7 @@ void restart(const QString &name, Tracked &entry,
     entry.data.since = start;
     // The earliest buffered message is NOT evidence that the intervening
     // history is complete: a restored buffer can contain a hole after exit.
-    const auto untilMs = testUntil.value_or(now.toMSecsSinceEpoch());
+    const auto untilMs = windowEnd.toMSecsSinceEpoch();
     entry.moderationLogUntil = earliest.value_or(untilMs);
     if (untilMs - startMs > MIN_GAP_MS)
     {
@@ -931,37 +1111,11 @@ void restart(const QString &name, Tracked &entry,
     }
 }
 
-/// A stream that went live (or a new one) starts the numbers anew; one that
-/// ended keeps them.
-void onStatus(const QString &name)
+bool canRestore(const SavedStream &stream, const QDateTime &now)
 {
-    auto it = tracked().find(name);
-    if (it == tracked().end())
-    {
-        return;
-    }
-    auto &entry = it->second;
-    auto channel = entry.channel.lock();
-    auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
-    if (twitch == nullptr || entry.streamId == u"test")
-    {
-        return;
-    }
-    if (twitch->isLive())
-    {
-        const bool newStream = [&] {
-            const auto status = twitch->accessStreamStatus();
-            return status->startedAt.isValid() && status->streamId != entry.streamId;
-        }();
-        if (newStream)
-        {
-            restart(name, entry, channel);
-        }
-    }
-    else
-    {
-        entry.data.live = false;
-    }
+    const auto end = stream.end.isValid() ? stream.end : stream.lastLive;
+    return !stream.id.isEmpty() && stream.start.isValid() && end.isValid() &&
+           stream.start <= end && end <= now && end.secsTo(now) <= RETAIN_STREAM_SECS;
 }
 
 }  // namespace
@@ -983,7 +1137,7 @@ void ChannelStats::attach(const std::shared_ptr<Channel> &channel)
         return;  // already counted
     }
     entry.channel = channel;
-    entry.status.reset();
+    entry.checkedSavedStream = false;
     restart(name, entry, channel);
 
     std::weak_ptr<Channel> weak = channel;
@@ -1051,12 +1205,150 @@ void ChannelStats::attach(const std::shared_ptr<Channel> &channel)
                             data.since = QDateTime::fromMSecsSinceEpoch(item->ms);
                     }
         }));
-    if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+    if (twitchChannel != nullptr && twitchChannel->isLive())
     {
-        entry.status = std::make_unique<pajlada::Signals::ScopedConnection>(
-            twitch->streamStatusChanged.connect([name] {
-                onStatus(name);
-            }));
+        observeStreamStatus(*twitchChannel);
+    }
+}
+
+bool ChannelStats::observeStreamStatus(const TwitchChannel &twitch)
+{
+    const auto name = statsKey(twitch.getName(), twitch.isAnonymous());
+    auto it = tracked().find(name);
+    if (it == tracked().end() || it->second.streamId == u"test")
+    {
+        return false;
+    }
+    auto &entry = it->second;
+    auto channel = entry.channel.lock();
+    if (channel.get() != &twitch)
+    {
+        return false;
+    }
+    const auto now = QDateTime::currentDateTimeUtc();
+    const auto loadInBackground = [&twitch] {
+        if (!getApp()->isTest())
+        {
+            ChannelStats::requestHistory(twitch.getName(), twitch.isAnonymous());
+        }
+    };
+    if (twitch.isLive())
+    {
+        QString id;
+        QDateTime started;
+        {
+            const auto status = twitch.accessStreamStatus();
+            id = status->streamId;
+            started = status->startedAt;
+        }
+        if (id.isEmpty() || !started.isValid() || started > now)
+        {
+            return false;
+        }
+        const auto categories = categoryTotals(categorytracker::latest(twitch.roomId()), id, started, now);
+        if (id != entry.streamId || !entry.data.live)
+        {
+            restart(name, entry, channel, SavedStream{.id = id, .start = started,
+                .lastLive = now, .categories = categories});
+            saveStream(name, entry);
+            loadInBackground();
+            return true;
+        }
+        if (!categories.isEmpty())
+        {
+            entry.data.categories = categories;
+        }
+        if (entry.lastSeenLive.secsTo(now) >= 60)
+        {
+            entry.lastSeenLive = now;
+            saveStream(name, entry);
+        }
+        return false;
+    }
+
+    if (entry.data.live)
+    {
+        auto &data = entry.data;
+        const auto categories = categoryTotals(categorytracker::latest(twitch.roomId()),
+                                               data.streamId, data.streamStarted, now);
+        if (!categories.isEmpty())
+        {
+            data.categories = categories;
+        }
+        data.live = false;
+        data.streamEnded = now;
+        data.endWasObserved = true;
+        if (data.history != ChannelStatsData::History::Unavailable)
+        {
+            const auto from = data.historyRead.isValid() ? data.historyRead : data.since;
+            if (from.msecsTo(now) >= MIN_GAP_MS)
+            {
+                data.historyUntil = now;
+                if (data.history != ChannelStatsData::History::Loading)
+                {
+                    data.historyRead = from;
+                    data.history = ChannelStatsData::History::Available;
+                    loadInBackground();
+                }
+            }
+        }
+        saveStream(name, entry);
+        return true;
+    }
+
+    if (entry.streamId.isEmpty() && !std::exchange(entry.checkedSavedStream, true) &&
+        !getApp()->isTest())
+    {
+        auto saved = readSavedStream(name);
+        const auto state = categorytracker::latest(twitch.roomId());
+        if (!saved.end.isValid() && !saved.id.isEmpty() && saved.id == state.stream)
+        {
+            const auto checked = QDateTime::fromSecsSinceEpoch(state.seen, QTimeZone::UTC);
+            if (checked <= now && checked >= saved.start && checked > saved.lastLive)
+            {
+                saved.lastLive = checked;
+            }
+        }
+        if (canRestore(saved, now))
+        {
+            // A stream that ended during shutdown has no known end time.
+            // Restore its confirmed interval without counting offline chat.
+            if (!saved.end.isValid())
+            {
+                saved.end = saved.lastLive;
+            }
+            if (saved.categories.isEmpty() || !saved.endWasObserved)
+            {
+                const auto categories = categoryTotals(state, saved.id, saved.start, saved.end);
+                if (!categories.isEmpty())
+                {
+                    saved.categories = categories;
+                }
+            }
+            restart(name, entry, channel, saved);
+            saveStream(name, entry);
+            loadInBackground();
+            return true;
+        }
+    }
+    return false;
+}
+
+void ChannelStats::dismissEndNotice(const QString &channelName, bool anonymous)
+{
+    const auto name = statsKey(channelName, anonymous);
+    auto it = tracked().find(name);
+    if (it != tracked().end() && it->second.data.streamEnded.isValid())
+    {
+        it->second.data.endNoticeDismissed = true;
+        saveStream(name, it->second);
+        if (const auto channel = it->second.channel.lock())
+        {
+            if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+            {
+                twitch->streamStatusChanged.invoke();
+            }
+        }
     }
 }
 
@@ -1069,8 +1361,8 @@ void ChannelStats::requestHistory(const QString &channelName, bool anonymous)
         return;
     auto &entry = it->second;
     entry.data.history = ChannelStatsData::History::Loading;
-    readWindow(name, entry.generation, entry.data.since.toMSecsSinceEpoch(),
-               entry.data.historyUntil.toMSecsSinceEpoch(), 0, 0, false);
+    enqueueWindow(name, entry.generation, entry.data.historyRead.toMSecsSinceEpoch(),
+                  entry.data.historyUntil.toMSecsSinceEpoch(), 0, 0, false);
 }
 
 ChannelStatsData ChannelStats::get(const QString &channelName, bool anonymous)
@@ -1105,8 +1397,53 @@ QJsonArray ChannelStats::fixtureChecks()
         qputenv("MIST1X_STATS_TEST_STREAM", oldInterval);
     check("three-day stream retains real start and counts the newest day",
           longStream.data.streamStarted == streamStart && longStream.data.since == windowEnd.addDays(-1));
-    check("opening statistics leaves public history idle until requested",
+    check("fixture can stage its public history without a network request",
           longStream.data.history == ChannelStatsData::History::Available);
+    const auto now = QDateTime::currentDateTimeUtc();
+    SavedStream ended{.id = "stats-fixture-previous", .start = now.addSecs(-3600),
+        .lastLive = now.addSecs(-180), .end = now.addSecs(-120),
+        .endWasObserved = true, .dismissed = true};
+    categorytracker::State categories;
+    const auto first = ended.start.toSecsSinceEpoch();
+    categories.observe(ended.id, "1", "First game", first, first);
+    categories.observe(ended.id, "1", "First game", first, first + 60);
+    categories.observe(ended.id, "2", "Second game", first, first + 90);
+    categories.observe(ended.id, "2", "Second game", first, first + 120);
+    categories = categorytracker::State::decode(categories.encode());
+    // The resumed stream must leave the downtime unassigned.
+    categories.observe(ended.id, "1", "First game", first, first + 900);
+    categories.observe(ended.id, "1", "First game", first, first + 960);
+    ended.categories = categoryTotals(categories, ended.id, ended.start, ended.end);
+    check("category totals reopen with labels, merge repeated categories and exclude unobserved gaps",
+          ended.categories.size() == 2 && ended.categories.first().name == "First game" &&
+          ended.categories.first().seconds == 120 && ended.categories.last().name == "Second game" &&
+          ended.categories.last().seconds == 30);
+    check("old category state is ignored for a different Twitch stream",
+          categoryTotals(categories, "new-stream", ended.start, ended.end).isEmpty());
+    const auto saved = decodeStream(encodeStream(ended));
+    check("stream state preserves exact interval, provenance and dismissal on disk",
+          canRestore(saved, now) && saved.id == ended.id && saved.start == ended.start &&
+          saved.lastLive == ended.lastLive && saved.end == ended.end &&
+          saved.endWasObserved && saved.dismissed);
+    check("finished stream snapshot retains category totals independently of the tracker",
+          saved.categories.size() == 2 && saved.categories.first().name == "First game" &&
+          saved.categories.first().seconds == 120);
+    auto closedWhileLive = saved;
+    closedWhileLive.end = {};
+    closedWhileLive.endWasObserved = false;
+    check("offline startup can recover only the last confirmed live interval",
+          canRestore(closedWhileLive, now) && !closedWhileLive.end.isValid() &&
+          !canRestore(closedWhileLive, now.addDays(3)) && !canRestore(decodeStream("unreadable"), now));
+    Tracked previousStream;
+    restart(group->getName(), previousStream, group, saved);
+    const Item beforeEnd{.id = "before", .login = "test", .ms = ended.end.addSecs(-1).toMSecsSinceEpoch()};
+    const Item offlineChat{.id = "after", .login = "test", .ms = ended.end.addSecs(1).toMSecsSinceEpoch()};
+    add(previousStream, beforeEnd, false);
+    add(previousStream, offlineChat, false);
+    check("restored stream counts only chat before the end and can recover missing logs",
+          previousStream.data.messages == 1 && !previousStream.data.live &&
+          previousStream.data.streamEnded == ended.end && previousStream.data.historyUntil == ended.end &&
+          previousStream.data.history == ChannelStatsData::History::Available);
     for (const auto type : {Channel::Type::Kick, Channel::Type::YouTube})
         attach(std::make_shared<Channel>(group->getName(), type));
     check("other providers cannot replace the Twitch statistics entry", !tracked().contains(group->getName()));

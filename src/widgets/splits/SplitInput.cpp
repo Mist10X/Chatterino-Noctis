@@ -42,6 +42,7 @@
 #include "widgets/dialogs/EmotePopup.hpp"
 #include "widgets/dialogs/PollDialog.hpp"
 #include "widgets/dialogs/PredictionDialog.hpp"
+#include "widgets/splits/SplitHeader.hpp"
 #include "widgets/dialogs/TwitchBadgePickerDialog.hpp"
 #include "widgets/dialogs/UserInfoPopup.hpp"
 #if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
@@ -80,6 +81,7 @@
 #include <QPainter>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QWheelEvent>
@@ -1083,7 +1085,7 @@ void SplitInput::initLayout()
     connect(textEdit.getElement(), &ResizingTextEdit::textChanged, this,
             &SplitInput::editTextChanged);
     textEdit->setFrameStyle(QFrame::NoFrame);
-    // Leave a little vertical padding around the text.
+    // a little taller than the text, like Chatterino+'s input
     textEdit->setVerticalPadding(0.15);
     this->ui_.inputHbox->setStretch(0, 1);
 
@@ -1130,6 +1132,7 @@ void SplitInput::initLayout()
         this->ui_.sendWaitStatus->setHidden(true);
 
         this->ui_.channelPointsLabel = new ChannelPointsLabel();
+        this->ui_.channelPointsLabel->setObjectName("NoctisChannelPointsBalance");
         this->ui_.channelPointsLabel->setAlignment(Qt::AlignRight |
                                                    Qt::AlignBottom);
         makeInputActionLabelSticky(this->ui_.channelPointsLabel);
@@ -1138,7 +1141,14 @@ void SplitInput::initLayout()
         this->ui_.channelPointsLabel->installEventFilter(this);
         this->ui_.channelPointsLabel->hide();
 
+        this->ui_.chatModesButton = new InputActionButton(":/buttons/chatModes.svg");
+        this->ui_.chatModesButton->setObjectName("NoctisChatModesButton");
+        this->ui_.chatModesButton->setToolTip(uiText("Chat modes"));
+        this->ui_.chatModesButton->setAccessibleName(uiText("Chat modes"));
+        this->ui_.chatModesButton->hide();
+
         this->ui_.predictionButton = new InputActionButton(":/buttons/noctis-prediction.svg");
+        this->ui_.predictionButton->setObjectName("NoctisPredictionButton");
         this->ui_.predictionButton->setToolTip(uiText("Create prediction"));
         this->ui_.predictionButton->hide();
 
@@ -1172,6 +1182,7 @@ void SplitInput::initLayout()
         buttonsRow->addWidget(this->ui_.textEditLength, 0, Qt::AlignBottom);
         buttonsRow->addWidget(this->ui_.sendWaitStatus, 0, Qt::AlignBottom);
         buttonsRow->addWidget(this->ui_.channelPointsLabel, 0, Qt::AlignBottom);
+        buttonsRow->addWidget(this->ui_.chatModesButton, 0, Qt::AlignBottom);
         buttonsRow->addWidget(this->ui_.predictionButton, 0, Qt::AlignBottom);
         buttonsRow->addWidget(this->ui_.pollButton, 0, Qt::AlignBottom);
         buttonsRow->addWidget(this->ui_.badgeButton, 0, Qt::AlignBottom);
@@ -1204,6 +1215,10 @@ void SplitInput::initLayout()
                      [this] {
                          this->openOutgoingTranslationMenu();
                      });
+
+    QObject::connect(this->ui_.chatModesButton, &Button::leftClicked, this, [this] {
+        this->split_->header_->showChatModesDialog();
+    });
 
     // open prediction dialog (mod/broadcaster only)
     QObject::connect(this->ui_.predictionButton, &Button::leftClicked, [this] {
@@ -1349,7 +1364,7 @@ void SplitInput::themeChangedEvent()
 {
     auto iconColor = this->theme->splits.input.text;
     iconColor.setAlphaF(0.64F);
-    for (auto *button : {this->ui_.predictionButton, this->ui_.pollButton,
+    for (auto *button : {this->ui_.chatModesButton, this->ui_.predictionButton, this->ui_.pollButton,
                          this->ui_.badgeButton, this->ui_.emoteButton})
     {
         button->setColor(iconColor);
@@ -1515,6 +1530,10 @@ void SplitInput::updateEmoteButton()
             0, 0, int(std::round(2 * scale)), labelBottomInset);
     }
 
+    if (this->ui_.chatModesButton)
+    {
+        this->ui_.chatModesButton->setFixedSize(buttonSize, buttonSize);
+    }
     if (this->ui_.predictionButton)
     {
         this->ui_.predictionButton->setFixedSize(buttonSize, buttonSize);
@@ -1618,6 +1637,9 @@ void SplitInput::updateActionRowCompactness()
 
     const bool showChannelPoints = reserveEvenIfTight(
         this->ui_.channelPointsLabel, this->channelPointsLabelWanted_);
+    const bool showChatModes = tryFit(this->ui_.chatModesButton,
+        this->parentWidget() == this->split_ && this->split_ &&
+            this->split_->header_->canChangeChatModes());
     const bool showTextLength = tryFit(this->ui_.textEditLength,
         !this->ui_.textEditLength->text().isEmpty());
     const bool showPredictionButton =
@@ -1633,6 +1655,7 @@ void SplitInput::updateActionRowCompactness()
     changed |= setExplicitVisible(this->ui_.emoteButton, showEmoteButton);
     changed |= setExplicitVisible(this->ui_.outgoingTranslateButton,
                                   showTranslateButton);
+    changed |= setExplicitVisible(this->ui_.chatModesButton, showChatModes);
     changed |=
         setExplicitVisible(this->ui_.predictionButton, showPredictionButton);
     changed |= setExplicitVisible(this->ui_.pollButton, showPollButton);
@@ -2838,7 +2861,7 @@ void SplitInput::updateOwnRestriction()
     const bool blocked = kind == Kind::TimedOut || kind == Kind::Banned;
     if (blocked && !this->ownRestrictionBlocked_)
     {
-        // Keep the draft while the countdown replaces the input.
+        // Like Chatterino+: the countdown replaces the input; a draft waits.
         this->ownRestrictionDraft_ = this->ui_.textEdit->toPlainText();
         this->ui_.textEdit->clear();
     }
@@ -3857,6 +3880,15 @@ void SplitInput::showCompletionPopup(const QString &text, CompletionKind kind)
 
     auto pos = this->mapToGlobal(QPoint{0, 0}) - QPoint(0, popup->height()) +
                QPoint((this->width() - popup->width()) / 2, 0);
+
+    if (const auto *screen = this->screen())
+    {
+        const auto bounds = screen->availableGeometry();
+        pos.setX(std::clamp(pos.x(), bounds.left(),
+                            std::max(bounds.left(), bounds.right() - popup->width() + 1)));
+        pos.setY(std::clamp(pos.y(), bounds.top(),
+                            std::max(bounds.top(), bounds.bottom() - popup->height() + 1)));
+    }
 
     popup->move(pos);
     popup->show();

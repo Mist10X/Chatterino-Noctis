@@ -204,6 +204,7 @@ private:
     void refreshModerationMode();
 
     void updateBannerVisibility();
+    void updateStreamEndNotice();
     void updateMpsOverlayAnchor();
     void noteBannerStateChanged(TwitchChannel *channel, int bannerId);
 
@@ -244,6 +245,7 @@ private:
     SplitOverlay *const overlay_;
     /// Raid / mass-gift cards in the chat's top-right corner.
     CornerBannerStack *cornerBanners_ = nullptr;
+    QWidget *streamEndNotice_ = nullptr;
     SplitMpsOverlay *mpsOverlay_{};
 
     QPointer<OverlayWindow> overlayWindow_;
@@ -255,6 +257,7 @@ private:
     pajlada::Signals::Connection roomModeChangedConnection_;
     pajlada::Signals::ScopedConnection sendWaitConnection_;
     pajlada::Signals::ScopedConnection sharedChatConnection_;
+    pajlada::Signals::ScopedConnection streamEndNoticeConnection_;
 
     pajlada::Signals::Connection indirectChannelChangedConnection_;
 

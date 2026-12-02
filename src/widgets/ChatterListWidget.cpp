@@ -6,6 +6,7 @@
 #include "widgets/ChatterListWidget.hpp"
 
 #include "Application.hpp"
+#include "util/Twitch.hpp"
 #include "common/ChannelChatters.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
@@ -777,6 +778,9 @@ public:
         {
             return false;
         }
+        const auto label = platform == MessagePlatform::AnyOrTwitch
+            ? twitchNameForList(login, displayName)
+            : displayName.trimmed();
 
         auto it = this->chatters_.find(key);
         if (it == this->chatters_.end())
@@ -800,9 +804,7 @@ public:
             }
             ChatterRecord record;
             record.login = login.trimmed();
-            record.displayName = displayName.trimmed().isEmpty()
-                                     ? login.trimmed()
-                                     : displayName.trimmed();
+            record.displayName = label.isEmpty() ? login.trimmed() : label;
             if (record.displayName.isEmpty())
             {
                 record.displayName = key;
@@ -825,9 +827,9 @@ public:
             changed = true;
         }
         if (displayPriority > it->displayPriority &&
-            !displayName.trimmed().isEmpty())
+            !displayName.trimmed().isEmpty() && !label.isEmpty())
         {
-            it->displayName = displayName.trimmed();
+            it->displayName = label;
             it->displayPriority = displayPriority;
             changed = true;
         }

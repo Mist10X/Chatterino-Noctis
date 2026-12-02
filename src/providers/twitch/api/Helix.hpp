@@ -119,13 +119,30 @@ struct HelixGetChannelFollowersResponse {
     {
         if (followerSpecified)
         {
-            const auto first = jsonObject["data"].toArray().at(0);
-            if (first.isObject())
+            const auto data = jsonObject["data"].toArray();
+            if (!data.isEmpty() && data.first().isObject())
             {
                 this->specifiedFollower =
-                    HelixChannelFollower(first.toObject());
+                    HelixChannelFollower(data.first().toObject());
             }
         }
+    }
+
+    static std::optional<HelixGetChannelFollowersResponse> parse(
+        const QJsonObject &json, const QString &requestedUserId)
+    {
+        if (json.value("total").toInt(-1) < 0)
+            return std::nullopt;
+        if (!requestedUserId.isEmpty() && !json.value("data").isArray())
+            return std::nullopt; // aggregate-only access is not a user lookup
+        if (!requestedUserId.isEmpty() && json.value("data").toArray().size() > 1)
+            return std::nullopt;
+        HelixGetChannelFollowersResponse result(json, !requestedUserId.isEmpty());
+        if (!requestedUserId.isEmpty() && !json.value("data").toArray().isEmpty() &&
+            (!result.specifiedFollower || result.specifiedFollower->userId != requestedUserId ||
+             !result.specifiedFollower->followedAt.isValid()))
+            return std::nullopt;
+        return result;
     }
 };
 

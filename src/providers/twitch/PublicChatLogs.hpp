@@ -15,6 +15,7 @@
 #include <optional>
 
 class QObject;
+namespace chatterino { struct Message; }
 
 namespace chatterino::publiclogs {
 
@@ -61,11 +62,15 @@ QString countDisplay(int count);
 class MessageCount
 {
 public:
-    enum class Source { Public, Other };
+    enum class Source { Public, Other, Twitch };
     void observePage(const QJsonObject &page, const QString &userId,
                      const QString &channel, Source source);
     void observeMessage(const QString &id, Source source);
+    bool observeChatMessage(const Message &message, const QString &userId,
+                            const QString &channel);
     void markAvailable(Source source);
+    void setTwitchCount(std::optional<int> count);
+    void clearTwitch();
     int total() const;
     QString display() const { return countDisplay(this->total()); }
     QJsonArray publicIds() const;
@@ -78,6 +83,8 @@ private:
     Observed &bucket(Source source);
     Observed public_;
     Observed other_;
+    Observed twitch_;
+    std::optional<int> twitchCount_;
 };
 
 /// One raw IRC line of a mirror's answer as a history row, or nothing when it

@@ -15,9 +15,11 @@
 #include "singletons/Fonts.hpp"
 #include "singletons/Paths.hpp"
 #include "singletons/Settings.hpp"
+#include "util/WidgetHelpers.hpp"
+#include "widgets/helper/ContentSizedScrollArea.hpp"
 
-#include <QCoreApplication>
 #include <QCheckBox>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
@@ -25,13 +27,12 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QPushButton>
 #include <QPointer>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
-#include <QScrollArea>
-#include <QUrl>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QVersionNumber>
 
@@ -70,7 +71,7 @@ QList<Section> readNotes()
         return {};
     }
     static const QRegularExpression heading(
-        QStringLiteral(R"(^(?:#\s+)?Chatterino Noctis (\d+(?:\.\d+)+)\s*$)"));
+        QStringLiteral(R"(^(?:#{1,6}\s+)?Chatterino Noctis (\d+(?:\.\d+)+)\s*$)"));
     static const QRegularExpression subheading(
         QStringLiteral(R"(^#{2,6}\s+(.+)$)"));
     QList<Section> sections;
@@ -128,10 +129,9 @@ void showWhatsNewDialog(QWidget *parent, const QString &sinceVersion)
     }
 
     auto *dialog = new QDialog(parent);
+    dialog->setObjectName(QStringLiteral("NoctisWhatsNew"));
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(uiText("What's new"));
-    dialog->setMinimumWidth(560);
-    dialog->resize(600, 520);
     const auto scale = std::max(1.F, getSettings()->getClampedUiScale());
     auto *fonts = getApp()->getFonts();
     dialog->setFont(fonts->getFont(FontStyle::ChatMedium, scale));
@@ -203,7 +203,7 @@ QPushButton#done, QPushButton:focus { border-color: palette(link); }
         }
     }
     notesLayout->addStretch(1);
-    auto *scroll = new QScrollArea;
+    auto *scroll = new ContentSizedScrollArea;
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -226,6 +226,9 @@ QPushButton#done, QPushButton:focus { border-color: palette(link); }
     buttons->addWidget(done);
     layout->addLayout(buttons);
 
+    widgets::fitWindowToContent(dialog,
+                                parent ? parent->screen() : dialog->screen(),
+                                QSize(600, 0));
     dialog->show();
     dialog->raise();
     dialog->activateWindow();

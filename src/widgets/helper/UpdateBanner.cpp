@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "widgets/helper/UpdateBanner.hpp"
+#include "widgets/helper/TextFont.hpp"
 
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
@@ -11,6 +12,7 @@
 #include "singletons/Settings.hpp"
 #include "singletons/Theme.hpp"
 #include "singletons/Updates.hpp"
+#include "util/WidgetHelpers.hpp"
 #include "widgets/dialogs/MoltorinoDialogTheme.hpp"
 
 #include <QApplication>
@@ -28,10 +30,13 @@
 #include <QScreen>
 #include <QScrollBar>
 #include <QTextCursor>
+#include <QTextDocument>
 #include <QTextEdit>
+#include <QtMath>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <memory>
 
 namespace chatterino {
 
@@ -207,14 +212,14 @@ QDialog *createUpdatePrompt(QWidget *parent, const QString &versionText,
                                   1.F, 1.18F);
     const auto metric = [scale](int value) { return qRound(value * scale); };
     auto *fonts = getApp()->getFonts();
-    auto bodyFont = fonts->getFont(FontStyle::ChatMedium, scale);
-    bodyFont.setWeight(QFont::Medium);
+    auto bodyFont = withSemiBoldText(fonts->getFont(FontStyle::ChatMedium, scale));
+    bodyFont.setHintingPreference(QFont::PreferFullHinting);
     dialog->setFont(bodyFont);
     dialog->setStyleSheet(QStringLiteral(R"(
         QDialog#NoctisUpdatePrompt { background: palette(window); }
         QLabel { color: palette(window-text); background: transparent; }
         QLabel#UpdateHeading { color: palette(window-text); }
-        QLabel#SecondaryText { color: palette(placeholder-text); }
+        QLabel#SecondaryText { color: palette(window-text); }
         QTextEdit#UpdateNotes { color: palette(text); background: palette(base);
             border: 1px solid palette(mid); border-radius: 8px; padding: 9px; }
         QPushButton { color: palette(button-text); background: palette(button);
@@ -237,8 +242,8 @@ QDialog *createUpdatePrompt(QWidget *parent, const QString &versionText,
     heading->setObjectName("UpdateHeading");
     heading->setTextFormat(Qt::PlainText);
     heading->setWordWrap(true);
-    auto headingFont = fonts->getFont(FontStyle::ChatLarge, scale);
-    headingFont.setWeight(QFont::DemiBold);
+    auto headingFont = withSemiBoldText(fonts->getFont(FontStyle::ChatLarge, scale));
+    headingFont.setHintingPreference(QFont::PreferFullHinting);
     heading->setFont(headingFont);
     layout->addWidget(heading);
 
@@ -325,9 +330,6 @@ QDialog *createUpdatePrompt(QWidget *parent, const QString &versionText,
             if (header.hasMatch())
             {
                 line.remove(0, header.capturedLength());
-                auto font = bodyFont;
-                font.setWeight(QFont::DemiBold);
-                text.setFont(font);
                 text.setForeground(getTheme()->accent);
                 block.setTopMargin(first ? 0 : 6);
             }
@@ -348,9 +350,24 @@ QDialog *createUpdatePrompt(QWidget *parent, const QString &versionText,
         releaseNotes->moveCursor(QTextCursor::Start);
         releaseNotes->verticalScrollBar()->setValue(oldScroll);
     });
-    const auto available = (parent ? parent->screen() : dialog->screen())->availableGeometry();
-    dialog->resize(std::min(metric(500), available.width() - 24),
-                   std::min(metric(releaseNotes ? 410 : 170), available.height() - 32));
+    const auto *screen = parent ? parent->screen() : dialog->screen();
+    const int width = screen != nullptr
+        ? std::min(metric(500), std::max(1, screen->availableGeometry().width() - 24))
+        : metric(500);
+    dialog->ensurePolished();
+    int height = metric(170);
+    if (releaseNotes != nullptr)
+    {
+        std::unique_ptr<QTextDocument> measured(releaseNotes->document()->clone());
+        const auto margins = layout->contentsMargins();
+        const int notesInset = 2 * releaseNotes->frameWidth() + metric(24);
+        measured->setTextWidth(std::max(1, width - margins.left() -
+                                              margins.right() - notesInset));
+        const int notesHeight = qCeil(measured->size().height()) + notesInset;
+        height = layout->totalSizeHint().height() - releaseNotes->sizeHint().height() +
+            std::max(releaseNotes->minimumHeight(), notesHeight);
+    }
+    widgets::fitWindowToContent(dialog, screen, QSize(width, height));
     return dialog;
 }
 

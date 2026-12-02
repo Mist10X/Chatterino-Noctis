@@ -9,6 +9,8 @@
 #include "util/Backup.hpp"
 #include "util/FilesystemHelpers.hpp"
 #include "util/FormatTime.hpp"
+#include "util/WidgetHelpers.hpp"
+#include "widgets/helper/ContentSizedScrollArea.hpp"
 
 #include <QApplication>
 #include <QComboBox>
@@ -19,6 +21,7 @@
 #include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScreen>
 #include <QString>
 #include <QStringBuilder>
 #include <QVBoxLayout>
@@ -46,8 +49,6 @@ RestoreBackupsDialog::RestoreBackupsDialog(backup::FileData fileData,
               QFlags{
 
                   Qt::Dialog,
-                  Qt::MSWindowsFixedSizeDialogHint,
-
                   Qt::CustomizeWindowHint,
 
                   Qt::WindowTitleHint,
@@ -72,7 +73,12 @@ RestoreBackupsDialog::RestoreBackupsDialog(backup::FileData fileData,
                    this->fileData.fileDescription %
                    uiText(u"<p>There are backups of this file.<br>Do you want to "
                    u"restore the selected backup?"));
-    layout->addWidget(description);
+    description->setWordWrap(true);
+    auto *descriptionScroll = new ContentSizedScrollArea(this);
+    descriptionScroll->setFrameShape(QFrame::NoFrame);
+    descriptionScroll->setWidgetResizable(true);
+    descriptionScroll->setWidget(description);
+    layout->addWidget(descriptionScroll, 1);
 
     auto *hbox = new QHBoxLayout;
     hbox->addWidget(&this->backupCombo, 1);
@@ -80,6 +86,7 @@ RestoreBackupsDialog::RestoreBackupsDialog(backup::FileData fileData,
     layout->addLayout(hbox);
 
     this->corruptedBackupsWarning.hide();
+    this->corruptedBackupsWarning.setWordWrap(true);
     layout->addWidget(&this->corruptedBackupsWarning);
 
     layout->addSpacing(10);
@@ -152,12 +159,20 @@ RestoreBackupsDialog::RestoreBackupsDialog(backup::FileData fileData,
     });
 
     this->refreshBackups();
-
-#ifdef Q_OS_LINUX
-
-    this->layout()->activate();
-    this->setFixedSize(this->layout()->totalMinimumSize());
-#endif
+    const auto *screen = parent ? parent->screen() : this->screen();
+    if (screen)
+    {
+        this->ensurePolished();
+        const auto margins = layout->contentsMargins();
+        const auto frameWidth = this->frameSize().width() - this->width();
+        const auto availableWidth = screen->availableGeometry().width() -
+            margins.left() - margins.right() - frameWidth;
+        if (buttons->minimumSizeHint().width() > availableWidth)
+        {
+            buttons->setOrientation(Qt::Vertical);
+        }
+    }
+    widgets::fitWindowToContent(this, screen, QSize(460, 0));
 }
 
 void RestoreBackupsDialog::closeEvent(QCloseEvent *)

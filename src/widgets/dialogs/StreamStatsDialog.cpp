@@ -14,6 +14,7 @@
 #include "singletons/Settings.hpp"
 #include "singletons/Theme.hpp"
 #include "singletons/helper/GifTimer.hpp"
+#include "util/WidgetHelpers.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
 
 #include <QDialog>
@@ -27,6 +28,7 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTimer>
@@ -38,6 +40,35 @@
 namespace chatterino {
 
 namespace {
+
+class StatisticsScrollArea : public QScrollArea
+{
+public:
+    explicit StatisticsScrollArea(const QScreen *screen)
+        : openingSize_(640, 540)
+    {
+        if (screen)
+        {
+            const auto work = screen->availableGeometry().size();
+            this->openingSize_ = this->openingSize_.boundedTo({work.width(), work.height() * 2 / 3});
+        }
+    }
+
+    QSize sizeHint() const override
+    {
+        auto preferred = this->openingSize_;
+        if (const auto *content = this->widget())
+        {
+            const auto measured = content->heightForWidth(preferred.width());
+            const auto height = measured < 0 ? content->sizeHint().height() : measured;
+            preferred.setHeight(std::min(preferred.height(), height));
+        }
+        return preferred;
+    }
+
+private:
+    QSize openingSize_;
+};
 
 QColor blend(QColor base, QColor foreground, qreal weight)
 {
@@ -503,10 +534,14 @@ QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
                        .arg(timeText(data.streamStarted),
                             durationText(data.streamStarted.secsTo(now)));
         }
-        else if (data.sinceStreamStart)
+        else if (data.streamEnded.isValid())
         {
-            line = uiText("The stream that started at %1 has ended")
-                       .arg(timeText(data.streamStarted));
+            const auto duration = durationText(data.streamStarted.secsTo(data.streamEnded));
+            const auto start = timeText(data.streamStarted);
+            const auto end = timeText(data.streamEnded);
+            line = data.endWasObserved
+                ? uiText("Started at %1 · End detected at %2 · About %3").arg(start, end, duration)
+                : uiText("Started at %1 · Last seen live at %2 · At least %3").arg(start, end, duration);
         }
         else
         {
@@ -526,6 +561,45 @@ QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
             layout->addStretch(1);
             return content;
         }
+    }
+
+    if (data.streamStarted.isValid())
+    {
+        auto *box = card();
+        auto *rows = new QVBoxLayout(box);
+        rows->setContentsMargins(12, 8, 12, 8);
+        rows->setSpacing(5);
+        qint64 covered = 0;
+        const auto addCategory = [rows](const QString &name, const QString &time) {
+            auto *row = new QHBoxLayout;
+            auto *title = label(name, QStringLiteral("subtitle"));
+            title->setTextFormat(Qt::PlainText);
+            title->setWordWrap(true);
+            row->addWidget(title, 1);
+            row->addWidget(label(time, QStringLiteral("subtitle")), 0, Qt::AlignTop);
+            rows->addLayout(row);
+        };
+        for (const auto &category : data.categories)
+        {
+            const auto name = category.name.isEmpty()
+                ? uiText("Twitch category %1").arg(category.id)
+                : category.name;
+            covered += category.seconds;
+            addCategory(name, category.seconds < 60 ? uiText("< 1 min") : durationText(category.seconds));
+        }
+        const auto cutoff = data.live ? QDateTime::currentDateTime() : data.streamEnded;
+        const auto missed = cutoff.isValid() ? data.streamStarted.secsTo(cutoff) - covered : 0;
+        if (data.categories.isEmpty())
+        {
+            auto *note = label(uiText("Category history is unavailable."), QStringLiteral("note"));
+            note->setWordWrap(true);
+            rows->addWidget(note);
+        }
+        else if (missed >= 60)
+        {
+            addCategory(uiText("Category unknown"), durationText(missed));
+        }
+        layout->addWidget(section(uiText("Stream categories"), box));
     }
 
     // the beginning of the stream, read from the public logs
@@ -552,8 +626,7 @@ QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
                 1, data.since.secsTo(data.historyUntil));
             const auto done = data.since.secsTo(data.historyRead);
             const int percent = int(std::clamp<qint64>(done * 100 / total, 0, 99));
-            text = uiText("Loading the beginning of the stream (before %1) from "
-                          "the public chat logs… %2%")
+            text = uiText("Checking public chat logs through %1… %2%")
                        .arg(timeText(data.historyUntil))
                        .arg(percent);
             auto *progress = new QProgressBar;
@@ -756,22 +829,21 @@ void showStreamStatsDialog(QWidget *parent, const QString &channelName, bool ano
     }
 
     auto *dialog = new QDialog(parent);
+    dialog->setObjectName(QStringLiteral("NoctisStreamStats"));
     open.insert(key, dialog);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(uiText("Chat statistics") + QStringLiteral(" — ") +
                            channelName);
-    dialog->resize(640, 780);
-    dialog->setMinimumWidth(520);
     dialog->setFont(getApp()->getFonts()->getFont(FontStyle::ChatMedium,
         getSettings()->getClampedUiScale()));
     dialog->setStyleSheet(styleSheet());
 
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto *scroll = new QScrollArea;
+    const auto *screen = parent ? parent->screen() : dialog->screen();
+    auto *scroll = new StatisticsScrollArea(screen);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     layout->addWidget(scroll);
 
     auto *timer = new QTimer(dialog);
@@ -789,6 +861,7 @@ void showStreamStatsDialog(QWidget *parent, const QString &channelName, bool ano
     QObject::connect(timer, &QTimer::timeout, dialog, refresh);
     refresh();
 
+    widgets::fitWindowToContent(dialog, screen, scroll->sizeHint());
     dialog->show();
     dialog->raise();
 }

@@ -1,5 +1,6 @@
 #include "Test.hpp"
 #include "common/UiLanguage.hpp"
+#include "messages/Message.hpp"
 #include "../../tools/usercard-preview/PublicLogsChecks.hpp"
 
 using namespace chatterino;
@@ -191,4 +192,64 @@ TEST(PublicLogCount, ExistingHistoryCursorAndRateLimitRegression)
         EXPECT_TRUE(check.value("ok").toBool())
             << check.value("name").toString().toStdString();
     }
+}
+
+TEST(PublicLogCount, LoadedChatKeepsCountWhenPublicLogsAreEmpty)
+{
+    using Source = publiclogs::MessageCount::Source;
+    publiclogs::MessageCount count;
+    Message row;
+    row.id = "local-1";
+    row.userID = "1001";
+    row.loginName = "viewer";
+    row.channelName = "chan";
+    ASSERT_TRUE(count.observeChatMessage(row, "1001", "chan"));
+    EXPECT_EQ(count.display(), "1");
+    const QJsonObject empty{{"identity", QJsonObject{{"user_id", "1001"}}},
+        {"channel", "chan"}, {"source", "public_logs"}, {"status", "empty"}};
+    count.observePage(empty, "1001", "chan", Source::Public);
+    EXPECT_EQ(count.display(), "1");
+    count.observeMessage(row.id, Source::Public);
+    EXPECT_EQ(count.display(), "1");
+    row.id = "local-2";
+    row.flags.set(MessageFlag::Disabled); // deleted original is still a chat message
+    EXPECT_TRUE(count.observeChatMessage(row, "1001", "chan"));
+    EXPECT_EQ(count.display(), "2");
+    row.id = "other";
+    EXPECT_FALSE(count.observeChatMessage(row, "1002", "chan"));
+    EXPECT_FALSE(count.observeChatMessage(row, "1001", "elsewhere"));
+    row.flags.set(MessageFlag::System);
+    EXPECT_FALSE(count.observeChatMessage(row, "1001", "chan"));
+    row.flags = {MessageFlag::Whisper};
+    EXPECT_FALSE(count.observeChatMessage(row, "1001", "chan"));
+    row.flags = {MessageFlag::AutoModOffendingMessage};
+    EXPECT_FALSE(count.observeChatMessage(row, "1001", "chan"));
+    row.flags = {MessageFlag::SharedMessage};
+    row.channelName.clear();
+    EXPECT_FALSE(count.observeChatMessage(row, "1001", "chan"));
+    auto refused = empty;
+    refused.insert("status", "refused");
+    count.observePage(refused, "1001", "chan", Source::Public);
+    EXPECT_EQ(count.display(), "2");
+}
+
+TEST(PublicLogCount, TwitchAggregateDoesNotDoubleCountOtherSources)
+{
+    publiclogs::MessageCount count;
+    using Source = publiclogs::MessageCount::Source;
+    count.setTwitchCount(0);
+    EXPECT_EQ(count.display(), "0");
+    count.observeMessage("same", Source::Other);
+    count.observeMessage("same", Source::Twitch);
+    EXPECT_EQ(count.display(), "1");
+    count.observeMessage("new", Source::Twitch);
+    EXPECT_EQ(count.display(), "2");
+    count.setTwitchCount(660);
+    EXPECT_EQ(count.display(), "660");
+    count.observeMessage("older", Source::Other);
+    EXPECT_EQ(count.display(), "660");
+    count.setTwitchCount(999);
+    EXPECT_EQ(count.display(), "999+");
+    count.clearTwitch();
+    EXPECT_EQ(count.display(), "2");
 }

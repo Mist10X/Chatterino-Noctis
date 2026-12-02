@@ -71,7 +71,11 @@
 #include "widgets/helper/RoundAvatar.hpp"
 #include "widgets/helper/ChannelView.hpp"
 #include "widgets/helper/MenuStyle.hpp"
+#include "util/Twitch.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
+
+#include <QTextLayout>
+#include <QWindow>
 #include "widgets/helper/UsercardChrome.hpp"
 #include "widgets/helper/UsercardRolesPage.hpp"
 #include "widgets/helper/UsercardMotionViewport.hpp"
@@ -394,6 +398,74 @@ protected:
 private:
     std::shared_ptr<Paint> paint_;
     QColor color_;
+};
+
+// Allow the card to measure a complete line without enforcing that width as
+// a hard minimum. When the screen or a manual resize leaves less room, keep
+// the same text and give it the height it needs to wrap.
+class UsercardFactLabel final : public Label
+{
+public:
+    explicit UsercardFactLabel(const QString &text)
+        : Label(text)
+    {
+        this->setWordWrap(true);
+        auto policy = this->sizePolicy();
+        policy.setHeightForWidth(true);
+        this->setSizePolicy(policy);
+    }
+
+    std::function<void()> changed;
+
+    int heightForWidth(int width) const override
+    {
+        const auto natural = this->sizeHint();
+        if (width >= natural.width() || this->getText().isEmpty())
+        {
+            return natural.height();
+        }
+        const auto font = getApp()->getFonts()->getFont(
+            this->getFontStyle(), this->scale());
+        QTextLayout text(this->getText(), font);
+        QTextOption options;
+        options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        text.setTextOption(options);
+        text.beginLayout();
+        qreal height = 0;
+        const auto contentWidth = std::max<qreal>(
+            1, width - this->currentPadding_.left() -
+                   this->currentPadding_.right());
+        for (auto line = text.createLine(); line.isValid();
+             line = text.createLine())
+        {
+            line.setLineWidth(contentWidth);
+            height += line.height();
+        }
+        text.endLayout();
+        return std::max(natural.height(),
+                        int(std::ceil(height + this->currentPadding_.top() +
+                                      this->currentPadding_.bottom())));
+    }
+
+protected:
+    QSize sizeHint() const override
+    {
+        return Label::sizeHint() + QSize(1, 1);
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return {0, this->sizeHint().height()};
+    }
+
+    void updateSize() override
+    {
+        Label::updateSize();
+        if (this->changed)
+        {
+            this->changed();
+        }
+    }
 };
 
 class UsercardFactRow final : public QWidget
@@ -1392,7 +1464,7 @@ void createUsercardStatusRow(LayoutCreator<QVBoxLayout> &vbox, QWidget **rowOut,
     icon->setVisible(false);
     layout->addWidget(icon, 0, Qt::AlignVCenter);
 
-    auto *label = new Label("");
+    auto *label = new UsercardFactLabel("");
     label->setPadding({});
     layout->addWidget(label, 1, Qt::AlignVCenter);
 
@@ -1726,6 +1798,41 @@ bool isModerationNoticeAbout(const Message &message)
                                 MessageFlag::Deletion);
 }
 
+bool targetsUsercardModeration(const MessagePtr &message, const QString &userId,
+                               const QString &login, const QString &channel)
+{
+    return message && message->flags.hasAny(MessageFlag::Timeout, MessageFlag::Untimeout) &&
+        (!message->flags.has(MessageFlag::SharedMessage) ||
+         message->channelName.compare(channel, Qt::CaseInsensitive) == 0) &&
+        ((!userId.isEmpty() && message->timeoutUserID == userId) ||
+         (message->timeoutUserID.isEmpty() && !login.isEmpty() &&
+          message->timeoutUser.compare(login, Qt::CaseInsensitive) == 0));
+}
+
+MoltorinoAuthToken usercardHistoryAuth(const TwitchChannel &channel)
+{
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    const bool activeMod = account && !account->isAnon() && channel.hasModRights();
+    if (activeMod)
+    {
+        const auto saved = MoltorinoAuth::resolveSelectedUserToken();
+        if (saved.hasToken() && saved.userId == account->getUserId())
+            return saved;
+    }
+
+    // Keep the existing explicitly configured moderator-account support.
+    // A legacy token or a cached role of the current account without live
+    // moderator rights is not confirmation of access.
+    const auto saved = MoltorinoAuth::resolveModerationToken(channel.roomId(), channel.getName());
+    if (!saved.legacy && saved.hasToken() && !saved.userId.isEmpty() &&
+        (!account || saved.userId != account->getUserId() || activeMod))
+        return saved;
+    if (activeMod && !account->getOAuthToken().isEmpty())
+        return {account->getOAuthToken(), account->getUserId(),
+                account->getUserName(), false};
+    return {};
+}
+
 bool checkMessageUserName(const QString &userName, MessagePtr message,
                           const QString &userId = {},
                           const QString &channelName = {})
@@ -1831,24 +1938,33 @@ ChannelPtr filterMessages(const QString &userName, const QString &userId,
                           ChannelPtr channel)
 {
     std::vector<MessagePtr> snapshot = channel->getMessageSnapshot();
+    const auto &channelName = channel->getName();
+    std::erase_if(snapshot, [&](const auto &message) {
+        return !checkMessageUserName(userName, message, userId, channelName);
+    });
 
     ChannelPtr channelPtr;
     if (channel->isTwitchChannel())
     {
-        channelPtr = std::make_shared<TwitchChannel>(channel->getName());
+        channelPtr = std::make_shared<TwitchChannel>(channelName);
     }
     else
     {
-        channelPtr =
-            std::make_shared<Channel>(channel->getName(), Channel::Type::None);
+        channelPtr = std::make_shared<Channel>(channelName, Channel::Type::None);
+    }
+    if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+    {
+        const auto moderation = twitch->cachedModerationHistoryForUser(userId);
+        if (!moderation.empty())
+        {
+            snapshot.insert(snapshot.end(), moderation.begin(), moderation.end());
+            std::ranges::stable_sort(snapshot, {}, &Message::serverReceivedTime);
+        }
     }
 
     for (const auto &message : snapshot)
     {
-        if (checkMessageUserName(userName, message, userId, channel->getName()))
-        {
-            appendUsercardMessage(*channelPtr, message);
-        }
+        appendUsercardMessage(*channelPtr, message);
     }
 
     return channelPtr;
@@ -2843,12 +2959,12 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                 metadata.emplace<Label>(uiText(TEXT_PRONOUNS).arg(uiText(TEXT_LOADING)))
                     .assign(&this->ui_.pronounsLabel);
             }
-            metadata.emplace<Label>(uiText(TEXT_FOLLOWERS).arg(""))
+            metadata.emplace<UsercardFactLabel>(uiText(TEXT_FOLLOWERS).arg(""))
                 .assign(&this->ui_.followerCountLabel);
-            metadata.emplace<Label>(uiText("Messages found in channel: %1").arg(u"…"))
+            metadata.emplace<UsercardFactLabel>(uiText("Messages found in channel: %1").arg(u"…"))
                 .assign(&this->ui_.logMessageCountLabel);
             this->ui_.logMessageCountLabel->hide();
-            metadata.emplace<Label>(uiText(TEXT_CREATED).arg(""))
+            metadata.emplace<UsercardFactLabel>(uiText(TEXT_CREATED).arg(""))
                 .assign(&this->ui_.createdDateLabel);
             metadata.emplace<Label>("").assign(&this->ui_.lastLiveLabel);
             createUsercardColorRow(metadata, &this->ui_.userColorRow,
@@ -2987,11 +3103,18 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->ui_.followerCountLabel, UsercardFactRow::Icon::Followers, facts));
     factsLayout->addWidget(new UsercardFactRow(
         this->ui_.logMessageCountLabel, UsercardFactRow::Icon::Messages, facts));
-    for (auto *label : {this->ui_.createdDateLabel, this->ui_.followageLabel,
-                        this->ui_.subageLabel, this->ui_.subGiftLabel,
-                        this->ui_.followerCountLabel, this->ui_.logMessageCountLabel})
+    for (auto [label, name] : {
+             std::pair{this->ui_.createdDateLabel, "UsercardCreatedDate"},
+             std::pair{this->ui_.followageLabel, "UsercardFollowage"},
+             std::pair{this->ui_.subageLabel, "UsercardSubage"},
+             std::pair{this->ui_.subGiftLabel, "UsercardSubGift"},
+             std::pair{this->ui_.followerCountLabel, "UsercardFollowerCount"},
+             std::pair{this->ui_.logMessageCountLabel, "UsercardLogMessageCount"}})
     {
         label->setFontStyle(FontStyle::UiTabs);
+        label->setObjectName(QString::fromLatin1(name));
+        static_cast<UsercardFactLabel *>(label)->changed =
+            [this] { this->scheduleExpandedBadgeFit(); };
     }
     // The facts sit in a rounded panel instead of between two lines.
     auto *factsHost = new QWidget(this->ui_.profile);
@@ -3067,6 +3190,8 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                      [this] { this->updateQuickActionLayout(); });
     std::ignore = this->userStateChanged_.connect([this] {
         this->updateQuickActions();
+        this->refreshTwitchLogMessageCount();
+        this->maybeStartUsercardMessageAutoLoad();
     });
 
     // second line
@@ -3622,7 +3747,8 @@ void UserInfoPopup::scaleChangedEvent(float scale)
     }
 
     this->setMinimumSize(int(300 * scale), int(240 * scale));
-    if (this->ui_.resizeGrip && !this->isVisible())
+    this->updateCardSizeLimit();
+    if (this->ui_.resizeGrip && !this->isVisible() && !this->manualProfileSize_)
         this->resize(qRound(670 * scale), qRound(370 * scale));
     if (this->ui_.resizeGrip)
     {
@@ -3646,10 +3772,18 @@ void UserInfoPopup::scaleChangedEvent(float scale)
 #ifdef Q_OS_WIN
 bool UserInfoPopup::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
 {
+    const auto *event = static_cast<MSG *>(message);
+    if ((event->message == WM_SYSCOMMAND &&
+         (event->wParam & 0xFFF0) == SC_MAXIMIZE) ||
+        (event->message == WM_NCLBUTTONDBLCLK && event->wParam == HTCAPTION))
+    {
+        *result = 0;
+        return true;
+    }
     const bool handled = DraggablePopup::nativeEvent(eventType, message, result);
     // A delayed profile fit can start after the press. Keep the entire drag
     // in Qt instead of entering a nested Windows caption-move loop.
-    if (handled && static_cast<MSG *>(message)->message == WM_NCHITTEST &&
+    if (handled && event->message == WM_NCHITTEST &&
         *result == HTCAPTION)
         *result = HTCLIENT;
     return handled;
@@ -3714,17 +3848,14 @@ void UserInfoPopup::finishCardDrag()
     {
         this->releaseMouse();
     }
-    // A badge animation can finish while the pointer owns the position.
-    // Once released, constrain the expanded card to the current monitor.
-    if (this->badgeFitBase_ && this->ui_.badgeStrip &&
-        this->ui_.badgeStrip->property("expanded").toBool())
+    // Keep the pointer offset while dragging, including across screens.
+    // Once released the card can be fitted within the destination work area.
+    this->updateCardSizeLimit();
+    if (!this->badgeFitInProgress_)
     {
-        if (!this->badgeFitInProgress_)
-        {
-            this->applyAutoFitGeometry(this->geometry());
-        }
-        this->scheduleExpandedBadgeFit();
+        this->applyAutoFitGeometry(this->geometry());
     }
+    this->scheduleExpandedBadgeFit();
 }
 
 void UserInfoPopup::applyAutoFitGeometry(const QRect &geometry)
@@ -3740,19 +3871,62 @@ void UserInfoPopup::applyAutoFitGeometry(const QRect &geometry)
         // Preserve a manually chosen position while it remains valid. The
         // old unconditional resize bypassed the screen-edge correction for
         // every future expansion, even long after the drag ended.
-        QRect desired(this->pos(), geometry.size());
-        if (auto *screen = this->screen())
+        QRect desired(this->geometry().topLeft(), geometry.size());
+        const auto available = this->availableContentGeometry();
+        if (available.isValid())
         {
-            const auto available = screen->availableGeometry();
-            desired.setHeight(std::min(desired.height(), available.height()));
+            desired.setSize(desired.size().boundedTo(available.size()));
             desired.moveTop(std::clamp(desired.top(), available.top(),
                 std::max(available.top(), available.bottom() - desired.height() + 1)));
+            desired.moveLeft(std::clamp(desired.left(), available.left(),
+                std::max(available.left(), available.right() - desired.width() + 1)));
         }
         this->setGeometry(desired);
     }
     else
     {
         this->setGeometry(geometry);
+    }
+}
+
+QRect UserInfoPopup::availableContentGeometry() const
+{
+    const auto *screen = this->screen();
+    if (!screen)
+    {
+        return {};
+    }
+    // setGeometry() uses the client area on a decorated pinned card.
+    const auto frame = this->frameGeometry();
+    const auto content = this->geometry();
+    return screen->availableGeometry().adjusted(
+        std::max(0, content.left() - frame.left()),
+        std::max(0, content.top() - frame.top()),
+        -std::max(0, frame.right() - content.right()),
+        -std::max(0, frame.bottom() - content.bottom()));
+}
+
+void UserInfoPopup::updateCardSizeLimit()
+{
+    const auto available = this->availableContentGeometry();
+    if (this->cardDragOffset_ || !available.isValid())
+    {
+        return;
+    }
+    if (const auto *monitor = this->screen())
+    {
+        QObject::connect(monitor, &QScreen::availableGeometryChanged,
+                         this, &UserInfoPopup::updateCardSizeLimit,
+                         Qt::UniqueConnection);
+    }
+    // Leave room around the card so resizing cannot make it a fullscreen
+    // window or cross the Windows taskbar when the card moves.
+    const QSize limit(qRound(available.width() * .92),
+                      qRound(available.height() * .92));
+    const QSize maximum = limit.expandedTo(this->minimumSize());
+    if (maximum != this->maximumSize())
+    {
+        this->setMaximumSize(maximum);
     }
 }
 
@@ -3788,6 +3962,13 @@ void UserInfoPopup::resizeEvent(QResizeEvent *event)
 void UserInfoPopup::showEvent(QShowEvent *event)
 {
     DraggablePopup::showEvent(event);
+    this->updateCardSizeLimit();
+    if (auto *window = this->windowHandle())
+    {
+        QObject::connect(window, &QWindow::screenChanged,
+                         this, &UserInfoPopup::updateCardSizeLimit,
+                         Qt::UniqueConnection);
+    }
     // Fit the real profile on the first show, then repeat after Qt has
     // delivered deferred layout requests or remote profile facts.
     if (this->getLayoutContainer()->layout())
@@ -3829,14 +4010,15 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
         {
             // Keep room for the message/punishment pane, but allow the profile
             // to take all space needed for its contents when the monitor fits it.
-            const int right = std::max(this->ui_.rightColumn->minimumSizeHint().height(), int(110 * this->scale()));
+            const int right = this->ui_.rightColumn->minimumHeight();
             overhead = this->height() - this->ui_.columns->height() +
                        this->ui_.columns->handleWidth() + right;
         }
-        const auto available = this->screen()->availableGeometry();
+        const auto available = this->availableContentGeometry();
+        const int cap = std::min(this->maximumHeight(), available.height());
         this->badgeFitTargetHeight_ = std::clamp(required + overhead,
-            this->badgeFitBase_->height(), std::max(this->badgeFitBase_->height(), available.height()));
-        predictedFits = required + overhead <= available.height();
+            this->badgeFitBase_->height(), std::max(this->badgeFitBase_->height(), cap));
+        predictedFits = required + overhead <= cap;
     }
     else
     {
@@ -3875,12 +4057,12 @@ void UserInfoPopup::applyBadgeFit(qreal fraction)
         return;
     this->badgeFitApplying_ = true;
     const auto base = *this->badgeFitBase_;
-    const auto available = this->screen()->availableGeometry();
+    const auto available = this->availableContentGeometry();
     const int interpolated = qRound(base.height() + (this->badgeFitTargetHeight_ - base.height()) * fraction);
     const bool opening = this->ui_.badgeStrip->property("expanded").toBool();
     const int h = opening ? std::max(this->height(), interpolated) : interpolated;
-    const int y = std::clamp(this->y(), available.top(), std::max(available.top(), available.bottom() - h + 1));
-    const QRect desired(this->x(), y, this->width(), h);
+    const int y = std::clamp(this->geometry().top(), available.top(), std::max(available.top(), available.bottom() - h + 1));
+    const QRect desired(this->geometry().left(), y, this->width(), h);
     if (desired != this->geometry())
     {
         this->badgeFitExpectedSize_ = desired.size();
@@ -5141,6 +5323,9 @@ void UserInfoPopup::installEvents()
         [this](const QString &, auto) {
             this->moderationCountsKey_.clear();
             ++this->moderationCountsGeneration_;
+            this->twitchLogCountKey_.clear();
+            ++this->twitchLogCountGeneration_;
+            this->logMessageCount_.clearTwitch();
             if (!this->isKick_ && !this->userId_.isEmpty() &&
                 getSettings()->showFollowButtonInUsercard)
             {
@@ -5252,6 +5437,7 @@ void UserInfoPopup::refreshUsercardModerationCounts()
         return;
     }
     this->moderationCountsKey_ = key;
+    this->moderationCountsIncomplete_ = false;
     const auto generation = ++this->moderationCountsGeneration_;
     this->ui_.timeoutWidget->setPunishmentCounts(placeholder);
     this->ui_.timeoutWidget->setPunishmentStatus(showCounts ? uiText("Ban status: unknown") : QString{});
@@ -5276,15 +5462,41 @@ void UserInfoPopup::refreshUsercardModerationCounts()
                current && current->getUserId() == accountId;
     };
     this->ui_.timeoutWidget->setPunishmentStatus(uiText("Checking..."));
-    TwitchGql::getChatBanStatus(channelId, targetId, token,
-        [self, valid](bool banned) {
-            if (valid())
+    TwitchGql::getChatRestrictionStatus(channelId, targetId, token,
+        [self, valid](const GqlChatRestrictionStatus &status) {
+            if (!valid())
+                return;
+            if (status.permanentlyBanned)
+            {
+                self->ui_.timeoutWidget->setPunishmentStatus(uiText("Banned"), true);
+                return;
+            }
+            if (status.timeoutExpiresAt.isValid())
+            {
+                const auto local = status.timeoutExpiresAt.toLocalTime();
                 self->ui_.timeoutWidget->setPunishmentStatus(
-                    uiText(banned ? "Banned" : "Not banned"), banned);
+                    uiText("Timeout until %1").arg(local.toString(
+                        local.date() == QDate::currentDate() ? "HH:mm" : "dd.MM HH:mm")), true);
+                const auto delay = std::clamp<qint64>(
+                    QDateTime::currentDateTimeUtc().msecsTo(status.timeoutExpiresAt) + 250,
+                    250, 24LL * 60 * 60 * 1000);
+                QTimer::singleShot(int(delay), self, [self, valid] {
+                    if (valid())
+                    {
+                        self->moderationCountsKey_.clear();
+                        self->refreshUsercardModerationCounts();
+                    }
+                });
+                return;
+            }
+            self->ui_.timeoutWidget->setPunishmentStatus(uiText("Not banned"));
         },
         [self, valid](const QString &) {
             if (valid())
+            {
+                self->moderationCountsIncomplete_ = true;
                 self->ui_.timeoutWidget->setPunishmentStatus(uiText("Ban status: unknown"));
+            }
         });
     TwitchGql::getUsercardModerationCounts(channelId, targetId, token,
         [self, generation, channelId, accountId, targetId](std::optional<GqlUsercardModerationCounts> counts) {
@@ -5300,10 +5512,12 @@ void UserInfoPopup::refreshUsercardModerationCounts()
             {
                 return;
             }
+            self->moderationCountsIncomplete_ |= !counts || !counts->bans || !counts->timeouts;
             if (counts)
             {
-                const auto format = [](int count, bool more) {
-                    return QLocale().toString(count) + (more ? QStringLiteral("+") : QString());
+                const auto format = [](std::optional<int> count, bool more) {
+                    return count ? QLocale().toString(*count) + (more ? QStringLiteral("+") : QString())
+                                 : QStringLiteral("—");
                 };
                 self->ui_.timeoutWidget->setPunishmentCounts(
                     uiText("Bans: %1 · Timeouts: %2").arg(
@@ -5311,6 +5525,22 @@ void UserInfoPopup::refreshUsercardModerationCounts()
                         format(counts->timeouts, counts->moreTimeouts)));
             }
         });
+}
+
+void UserInfoPopup::scheduleModerationCountsRefresh()
+{
+    if (this->offlinePreview_ || this->moderationRefreshQueued_ ||
+        !this->showLocalModerationPanel())
+        return;
+    this->moderationRefreshQueued_ = true;
+    const auto generation = this->usercardMessagesRequestGeneration_;
+    QTimer::singleShot(200, this, [this, generation] {
+        if (generation != this->usercardMessagesRequestGeneration_)
+            return;
+        this->moderationRefreshQueued_ = false;
+        this->moderationCountsKey_.clear();
+        this->refreshUsercardModerationCounts();
+    });
 }
 
 bool UserInfoPopup::shouldShowModerationActions(bool requireResolvedLogin) const
@@ -5429,6 +5659,8 @@ void UserInfoPopup::setData(const QString &name,
     }
     this->moderationCountsKey_.clear();
     ++this->moderationCountsGeneration_;
+    this->twitchLogCountKey_.clear();
+    ++this->twitchLogCountGeneration_;
     this->ui_.timeoutWidget->setPunishmentCounts({});
     this->ui_.timeoutWidget->setPunishmentStatus({});
     const QStringView idPrefix = u"id:";
@@ -5857,6 +6089,15 @@ void UserInfoPopup::updateYouTubeLatestMessages()
 
 void UserInfoPopup::updateLatestMessages()
 {
+    if (getSettings()->usercardPublicLogs && !this->isKick_ && !this->isYouTube_ &&
+        !this->userId_.isEmpty() && this->underlyingChannel_->isTwitchChannel())
+    {
+        const auto channelName = this->underlyingChannel_->getName();
+        for (const auto &message : this->underlyingChannel_->getMessageSnapshot())
+            this->logMessageCount_.observeChatMessage(*message, this->userId_, channelName);
+        this->refreshLogMessageCount();
+    }
+    this->refreshTwitchLogMessageCount();
     this->usercardMessagesChannel_ = filterMessages(
         this->userName_, this->isKick_ ? QString{} : this->userId_,
         this->underlyingChannel_);
@@ -5869,12 +6110,37 @@ void UserInfoPopup::updateLatestMessages()
 
     this->updateUsercardMessagesVisibility();
     this->maybeStartUsercardMessageAutoLoad();
+    if (!this->usercardTwitchHistoryStarted_ && this->usercardMessagesChannel_ &&
+        this->usercardMessagesChannel_->hasMessages())
+        this->maybeLoadMoreUsercardMessagesFromScroll();
     this->scheduleHistoryViewportFill();
 
+    this->refreshReplacedConnection_ =
+        std::make_unique<pajlada::Signals::ScopedConnection>(
+            this->underlyingChannel_->messageReplaced.connect(
+                [this](size_t, const MessagePtr &previous, const MessagePtr &replacement) {
+                    if (targetsUsercardModeration(replacement, this->userId_, this->userName_,
+                                                  this->underlyingChannel_->getName()))
+                    {
+                        this->scheduleModerationCountsRefresh();
+                        if (this->usercardMessagesChannel_ && previous &&
+                            previous->flags.has(MessageFlag::Timeout))
+                            this->usercardMessagesChannel_->replaceMessage(previous, replacement);
+                    }
+                }));
     this->refreshConnection_ =
         std::make_unique<pajlada::Signals::ScopedConnection>(
             this->underlyingChannel_->messageAppended.connect(
                 [this](auto message, auto) {
+                    if (message && getSettings()->usercardPublicLogs &&
+                        !this->isKick_ && !this->isYouTube_ &&
+                        this->underlyingChannel_->isTwitchChannel() &&
+                        this->logMessageCount_.observeChatMessage(
+                            *message, this->userId_, this->underlyingChannel_->getName()))
+                        this->refreshLogMessageCount();
+                    if (targetsUsercardModeration(message, this->userId_, this->userName_,
+                                                  this->underlyingChannel_->getName()))
+                        this->scheduleModerationCountsRefresh();
                     if (this->updateTargetModerationStatusFromMessage(message))
                     {
                         this->userStateChanged_.invoke();
@@ -5990,6 +6256,92 @@ void UserInfoPopup::finishHistoryRecheck(bool added, bool failed)
     this->updateUsercardMessagesVisibility();
 }
 
+void UserInfoPopup::refreshTwitchLogMessageCount()
+{
+    if (this->offlinePreview_)
+        return;
+    const auto *channel = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    const bool authorized = getSettings()->usercardPublicLogs && channel &&
+        channel->hasModRights() && !channel->roomId().isEmpty() &&
+        !this->userId_.isEmpty() && account && !account->isAnon();
+    const auto key = authorized
+        ? QStringList{channel->roomId(), this->userId_, account->getUserId()}.join(u'|')
+        : QString{};
+    if (key == this->twitchLogCountKey_)
+        return;
+    this->twitchLogCountKey_ = key;
+    const auto generation = ++this->twitchLogCountGeneration_;
+    this->twitchLogCountPending_ = false;
+    this->twitchLogCountComplete_ = false;
+    this->logMessageCount_.clearTwitch();
+    this->refreshLogMessageCount();
+    if (!authorized)
+    {
+        this->maybeRequestPublicLogCount();
+        return;
+    }
+    if (this->logMessageCount_.total() >= publiclogs::COUNT_LIMIT)
+        return;
+    const auto saved = MoltorinoAuth::resolveSelectedUserToken();
+    const auto token = saved.userId == account->getUserId() && saved.hasToken()
+        ? saved.token : account->getOAuthToken();
+    const auto channelId = channel->roomId();
+    const auto targetId = this->userId_;
+    const auto accountId = account->getUserId();
+    const QPointer<UserInfoPopup> self(this);
+    this->twitchLogCountPending_ = true;
+    TwitchGql::getUsercardMessageCount(channelId, targetId, token, this,
+        [self, generation, channelId, targetId, accountId](
+            std::optional<GqlUsercardMessageCount> data) {
+            if (!self || generation != self->twitchLogCountGeneration_ ||
+                self->userId_ != targetId || !getSettings()->usercardPublicLogs)
+                return;
+            self->twitchLogCountPending_ = false;
+            const auto *source = dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
+            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+            if (!source || source->roomId() != channelId || !source->hasModRights() ||
+                !account || account->getUserId() != accountId)
+                return;
+            if (data)
+            {
+                using Source = publiclogs::MessageCount::Source;
+                self->logMessageCount_.setTwitchCount(data->count);
+                self->logMessageCount_.markAvailable(Source::Twitch);
+                for (const auto &id : data->ids)
+                    self->logMessageCount_.observeMessage(id, Source::Twitch);
+                self->twitchLogCountComplete_ = data->complete;
+                self->refreshLogMessageCount();
+            }
+            self->maybeRequestPublicLogCount();
+        });
+}
+
+void UserInfoPopup::maybeRequestPublicLogCount()
+{
+    if (this->offlinePreview_ || this->publicLogCountRequested_ ||
+        this->twitchLogCountPending_ || this->twitchLogCountComplete_ ||
+        this->logMessageCount_.total() >= publiclogs::COUNT_LIMIT ||
+        !getSettings()->usercardPublicLogs || this->userId_.isEmpty() ||
+        this->userName_.isEmpty() ||
+        !dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()))
+        return;
+    this->publicLogCountRequested_ = true;
+    const auto uid = this->userId_;
+    const auto room = this->underlyingChannel_->getName();
+    const auto generation = this->usercardMessagesRequestGeneration_;
+    publiclogs::requestPage(uid, this->userName_, room, {}, this,
+        [this, generation, uid, room](const QJsonObject &page) {
+            if (generation != this->usercardMessagesRequestGeneration_ ||
+                this->userId_ != uid || !this->underlyingChannel_ ||
+                this->underlyingChannel_->getName() != room || !getSettings()->usercardPublicLogs)
+                return;
+            this->logMessageCount_.observePage(
+                page, uid, room, publiclogs::MessageCount::Source::Public);
+            this->refreshLogMessageCount();
+        }, true);
+}
+
 void UserInfoPopup::refreshLogMessageCount()
 {
     const bool visible = getSettings()->usercardPublicLogs &&
@@ -6032,12 +6384,14 @@ bool UserInfoPopup::hasCachedOlderHistory() const
 
 void UserInfoPopup::scheduleHistoryViewportFill()
 {
+    const bool twitch = !this->offlinePreview_ && this->usercardTwitchHistoryStarted_ &&
+        this->usercardMessagesHasNextPage_ && this->usercardMessagesError_.isEmpty();
     if (this->historyViewportFillQueued_ || this->historyViewportFillBlocked_ ||
         this->publicHistoryLoading_ || this->usercardMessagesLoading_ ||
         !this->ui_.latestMessages ||
-        (!this->publicHistoryStarted_ && !this->offlineHistoryAutoFill_) ||
+        (!twitch && !this->publicHistoryStarted_ && !this->offlineHistoryAutoFill_) ||
         (this->offlinePreview_ && !this->offlineHistoryAutoFill_) ||
-        !this->canUsePublicHistory())
+        (!twitch && !this->canUsePublicHistory()) || this->historyRechecking_)
         return;
     const auto generation = this->usercardMessagesRequestGeneration_;
     this->historyViewportFillQueued_ = true;
@@ -6058,7 +6412,11 @@ void UserInfoPopup::scheduleHistoryViewportFill()
             if (!view->getScrollBar().isHidden())
                 return;
         }
-        this->requestPublicHistory(HistoryRequest::FillViewport);
+        if (!this->offlinePreview_ && this->usercardTwitchHistoryStarted_ &&
+            this->usercardMessagesHasNextPage_ && this->usercardMessagesError_.isEmpty())
+            this->requestMoreUsercardMessages(false);
+        else
+            this->requestPublicHistory(HistoryRequest::FillViewport);
     });
 }
 
@@ -6068,6 +6426,7 @@ void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
     const bool userInitiated = reason != HistoryRequest::FillViewport;
     const auto login = this->userName_.isEmpty() ? this->loginHint_ : this->userName_;
     if (!this->canUsePublicHistory() || this->publicHistoryLoading_ ||
+        this->usercardMessagesLoading_ ||
         login.isEmpty() || (!userInitiated && !this->publicHistoryStarted_ &&
                             !this->offlineHistoryAutoFill_))
     {
@@ -6264,6 +6623,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
     }
     this->updatePublicHistoryButton();
     this->updateUsercardMessagesVisibility();
+    this->maybeStartUsercardMessageAutoLoad();
     this->scheduleHistoryViewportFill();
 }
 
@@ -6392,6 +6752,13 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
     for (const auto &message : this->underlyingChannel_->getMessageSnapshot())
     {
         add(message, true);
+    }
+    if (auto *twitch = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()))
+    {
+        for (const auto &message : twitch->cachedModerationHistoryForUser(this->userId_))
+        {
+            add(message, true);
+        }
     }
     std::vector<MessagePtr> messages;
     messages.reserve(size_t(byId.size()));
@@ -6560,12 +6927,22 @@ void UserInfoPopup::updatePublicHistoryButton()
 
 void UserInfoPopup::resetUsercardMessageLoader()
 {
+    this->refreshReplacedConnection_.reset();
     this->resetPublicHistory();
     ++this->usercardMessagesRequestGeneration_;
+    this->moderationRefreshQueued_ = false;
+    this->twitchLogCountKey_.clear();
+    ++this->twitchLogCountGeneration_;
+    this->twitchLogCountPending_ = false;
+    this->twitchLogCountComplete_ = false;
+    this->publicLogCountRequested_ = false;
+    this->logMessageCount_.clearTwitch();
     this->usercardMessagesCursor_.clear();
     this->usercardMessagesError_.clear();
     this->usercardMessagesLoading_ = false;
     this->usercardMessagesHasNextPage_ = true;
+    this->usercardTwitchHistoryStarted_ = false;
+    this->usercardTwitchHistoryAuthId_.clear();
     this->usercardMessagesChannel_.reset();
     this->updatePublicHistoryButton();
 }
@@ -6585,24 +6962,36 @@ bool UserInfoPopup::canLoadMoreUsercardMessages() const
         return false;
     }
 
-    const auto auth = MoltorinoAuth::resolveModerationToken(
-        twitchChannel->roomId(), twitchChannel->getName());
-    if (!auth.hasToken())
-    {
-        return false;
-    }
-
-    return !auth.legacy || twitchChannel->hasModRights();
+    return usercardHistoryAuth(*twitchChannel).hasToken();
 }
 
 void UserInfoPopup::maybeStartUsercardMessageAutoLoad()
 {
-    if (this->usercardMessagesChannel_ && this->usercardMessagesChannel_->hasMessages())
-        this->maybeLoadMoreUsercardMessagesFromScroll();
+    if (!this->offlinePreview_ && !this->usercardTwitchHistoryAuthId_.isEmpty())
+    {
+        const auto *channel = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
+        if (!channel || usercardHistoryAuth(*channel).userId != this->usercardTwitchHistoryAuthId_)
+        {
+            // Drop history from the previous permission context, including
+            // its count and outstanding callbacks. The local buffer remains.
+            this->resetUsercardMessageLoader();
+            this->updateLatestMessages();
+            return;
+        }
+    }
+    if (!this->offlinePreview_ && !this->usercardTwitchHistoryStarted_ &&
+        !this->publicHistoryLoading_ && !this->usercardMessagesLoading_ &&
+        !this->historyRechecking_ && this->canLoadMoreUsercardMessages())
+    {
+        this->requestMoreUsercardMessages(false);
+        return;
+    }
 }
 
 void UserInfoPopup::requestMoreUsercardMessages(bool manual)
 {
+    if (manual && this->moderationCountsIncomplete_)
+        this->scheduleModerationCountsRefresh();
     if (this->usercardMessagesLoading_ || this->publicHistoryLoading_ ||
         this->historyRechecking_)
     {
@@ -6622,7 +7011,7 @@ void UserInfoPopup::requestMoreUsercardMessages(bool manual)
         {
             this->usercardMessagesLoading_ = true;
             this->updatePublicHistoryButton();
-            this->fetchMoreUsercardMessages(0);
+            this->fetchMoreUsercardMessages(7);
         }
         else
             this->finishHistoryRecheck(false, false);
@@ -6638,6 +7027,9 @@ void UserInfoPopup::requestMoreUsercardMessages(bool manual)
     }
 
     this->usercardMessagesError_.clear();
+    if (!this->usercardTwitchHistoryStarted_)
+        this->historyViewportFillBlocked_ = false;
+    this->usercardTwitchHistoryStarted_ = true;
     this->usercardMessagesLoading_ = true;
     this->updateUsercardMessagesVisibility();
     this->fetchMoreUsercardMessages(2);
@@ -6661,7 +7053,7 @@ void UserInfoPopup::maybeLoadMoreUsercardMessagesFromScroll()
     this->requestMoreUsercardMessages(false);
 }
 
-void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
+void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString recheckCursor)
 {
     auto *twitchChannel =
         dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
@@ -6677,15 +7069,11 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
         return;
     }
 
-    QString authError;
-    const auto auth = MoltorinoAuth::resolveModerationToken(
-        twitchChannel->roomId(), twitchChannel->getName(), &authError);
-    if (!auth.hasToken() || (auth.legacy && !twitchChannel->hasModRights()))
+    const auto auth = usercardHistoryAuth(*twitchChannel);
+    if (!auth.hasToken())
     {
         this->usercardMessagesError_ =
-            authError.isEmpty()
-                ? uiText(QStringLiteral("No saved Chatterino Noctis moderator login found."))
-                : authError;
+            uiText("No saved Chatterino Noctis moderator login found.");
         this->usercardMessagesLoading_ = false;
         if (this->historyRechecking_)
         {
@@ -6693,31 +7081,51 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
             return;
         }
         this->updateUsercardMessagesVisibility();
+        this->requestPublicHistory(HistoryRequest::Manual);
         return;
     }
 
+    this->usercardTwitchHistoryAuthId_ = auth.userId;
     const auto generation = this->usercardMessagesRequestGeneration_;
     const auto channelId = twitchChannel->roomId();
     const auto channelName = twitchChannel->getName();
     const auto targetUserId = this->userId_;
-    const auto cursor = this->usercardMessagesCursor_;
+    const bool recheck = this->historyRechecking_;
+    // Rechecking an exhausted history must start at the newest page, not at
+    // the saved pagination cursor for older messages.
+    const auto cursor = recheck ? recheckCursor : this->usercardMessagesCursor_;
     const QPointer<UserInfoPopup> self(this);
+    const auto currentRequest = [self, generation, channelId, targetUserId,
+                                 authId = auth.userId] {
+        if (!self || generation != self->usercardMessagesRequestGeneration_ ||
+            self->userId_ != targetUserId)
+            return false;
+        const auto *channel = dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
+        if (!channel || channel->roomId() != channelId ||
+            usercardHistoryAuth(*channel).userId != authId)
+        {
+            self->resetUsercardMessageLoader();
+            self->updateLatestMessages();
+            return false;
+        }
+        return true;
+    };
 
     TwitchGql::getUsercardMessagesBySender(
-        channelId, targetUserId, cursor, auth.token,
-        [self, generation, targetUserId, channelName, emptyPageSkipsLeft,
-         cursor](GqlUsercardMessagePage page) mutable {
-            if (!self ||
-                generation != self->usercardMessagesRequestGeneration_ ||
-                self->userId_ != targetUserId)
+        channelId, targetUserId, cursor, auth.token, this,
+        [self, currentRequest, targetUserId, channelName, recheck,
+         emptyPageSkipsLeft](GqlUsercardMessagePage page) {
+            if (!currentRequest())
             {
                 return;
             }
 
-            if (!page.nextCursor.isEmpty())
-                self->usercardMessagesCursor_ = page.nextCursor;
-            self->usercardMessagesHasNextPage_ =
-                page.hasNextPage && !page.nextCursor.isEmpty() && page.nextCursor != cursor;
+            if (!recheck)
+            {
+                self->usercardMessagesHasNextPage_ = page.hasNextPage;
+                if (page.hasNextPage)
+                    self->usercardMessagesCursor_ = page.nextCursor;
+            }
 
             if (!self->usercardMessagesChannel_)
             {
@@ -6734,10 +7142,13 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
             auto *renderChannel =
                 dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
             using CountSource = publiclogs::MessageCount::Source;
-            self->logMessageCount_.markAvailable(CountSource::Other);
+            if (!page.hasNextPage || !page.messages.isEmpty())
+                self->logMessageCount_.markAvailable(CountSource::Twitch);
             QSet<QString> known;
             for (const auto &stored : self->publicHistoryMessages_)
                 known.insert(stored->id);
+            const auto previouslyKnown = known;
+            bool overlapped = false;
             for (auto it = page.messages.crbegin(); it != page.messages.crend();
                  ++it)
             {
@@ -6747,9 +7158,11 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
                 {
                     continue;
                 }
-                self->logMessageCount_.observeMessage(it->id, CountSource::Other);
-                if (known.contains(it->id) || self->usercardMessagesChannel_->findMessageByID(it->id))
+                self->logMessageCount_.observeMessage(it->id, CountSource::Twitch);
+                const bool alreadyVisible = bool(self->usercardMessagesChannel_->findMessageByID(it->id));
+                if (known.contains(it->id) || alreadyVisible)
                 {
+                    overlapped |= previouslyKnown.contains(it->id) || alreadyVisible;
                     continue;
                 }
                 known.insert(it->id);
@@ -6768,8 +7181,14 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
                         self->publicHistoryMessages_.end(), messages.begin(), messages.end());
                     self->rebuildPublicHistoryView(true);
                 }
+                self->historyRecheckAdded_ |= !messages.empty();
+                if (page.hasNextPage && !overlapped && emptyPageSkipsLeft > 0)
+                {
+                    self->fetchMoreUsercardMessages(emptyPageSkipsLeft - 1, page.nextCursor);
+                    return;
+                }
                 self->usercardMessagesLoading_ = false;
-                self->finishHistoryRecheck(!messages.empty(), false);
+                self->finishHistoryRecheck(!messages.empty(), page.hasNextPage && !overlapped);
                 return;
             }
             if (!messages.empty())
@@ -6780,6 +7199,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
                 self->usercardMessagesLoading_ = false;
                 self->usercardMessagesError_.clear();
                 self->updateUsercardMessagesVisibility();
+                self->scheduleHistoryViewportFill();
                 QTimer::singleShot(0, self.data(), [self] {
                     if (self)
                     {
@@ -6796,19 +7216,21 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft)
             }
 
             self->usercardMessagesLoading_ = false;
+            if (self->usercardMessagesHasNextPage_)
+                self->usercardMessagesError_ =
+                    uiText("Twitch returned no new messages. Use History to retry.");
             self->updateUsercardMessagesVisibility();
-            if (!self->usercardMessagesHasNextPage_)
-                self->requestMoreUsercardMessages(false);
+            self->requestMoreUsercardMessages(false);
         },
-        [self, generation](const QString &error) {
-            if (!self || generation != self->usercardMessagesRequestGeneration_)
+        [self, currentRequest](const QString &error) {
+            if (!currentRequest())
             {
                 return;
             }
 
             qCWarning(chatterinoWidget)
                 << "Failed to load usercard messages:" << error;
-            self->usercardMessagesError_ = error;
+            self->usercardMessagesError_ = uiText("Could not load Twitch history. Use History to retry.");
             self->usercardMessagesLoading_ = false;
             if (self->historyRechecking_)
             {
@@ -6942,32 +7364,9 @@ void UserInfoPopup::updateUserData()
         this->refreshPublicHistoryColors();
         this->updateQuickActions();
 
-        // The public logs' newest page starts loading now, so the history
-        // button shows it at once.
-        if (getSettings()->usercardPublicLogs && !this->offlinePreview_ &&
-            dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()) !=
-                nullptr)
-        {
-            const auto uid = this->userId_;
-            const auto room = this->underlyingChannel_->getName();
-            this->refreshLogMessageCount();
-            publiclogs::prefetch(uid, this->userName_, room);
-            publiclogs::requestPage(uid, this->userName_, room, {}, this,
-                [this, isCurrentRequest, uid, room](const QJsonObject &page) {
-                    if (!isCurrentRequest() || this->userId_ != uid ||
-                        !this->underlyingChannel_ ||
-                        this->underlyingChannel_->getName() != room)
-                        return;
-                    if (!getSettings()->usercardPublicLogs)
-                    {
-                        this->refreshLogMessageCount();
-                        return;
-                    }
-                    this->logMessageCount_.observePage(
-                        page, uid, room, publiclogs::MessageCount::Source::Public);
-                    this->refreshLogMessageCount();
-                }, true);
-        }
+        // The Twitch count gets first chance on moderated channels; only
+        // sample the external mirrors if the direct count is unavailable.
+        this->maybeRequestPublicLogCount();
 
         this->resetNameHistory();
         this->updatePublicHistoryButton();
@@ -6976,23 +7375,14 @@ void UserInfoPopup::updateUserData()
         this->updateAvatarUrl();
         this->updateNotes();
 
-        // copyable button for login name of users with a localized username
-        if (user.displayName.toLower() != user.login)
-        {
-            this->ui_.localizedNameLabel->setText(user.displayName);
-            this->ui_.localizedNameLabel->setProperty("copy-text",
-                                                      user.displayName);
-            this->ui_.localizedNameLabel->setVisible(true);
-            this->ui_.localizedNameCopyButton->setVisible(true);
-        }
-        else
-        {
-            this->ui_.nameLabel->setText(user.displayName);
-            this->ui_.nameLabel->setProperty("copy-text", user.displayName);
-        }
+        const auto label = twitchNameForList(user.login, user.displayName);
+        this->ui_.nameLabel->setText(label);
+        this->ui_.nameLabel->setProperty("copy-text", label);
+        this->ui_.localizedNameLabel->hide();
+        this->ui_.localizedNameCopyButton->hide();
 
         this->setWindowTitle(uiText(TEXT_TITLE).arg(
-            user.displayName, this->underlyingChannel_->getName()));
+            label, this->underlyingChannel_->getName()));
         if (getSettings()->showUsercardCreatedDate)
         {
             auto createdAt =
@@ -7106,7 +7496,7 @@ void UserInfoPopup::updateUserData()
                                  user.id == account->getUserId();
             const bool followageViaHelix =
                 followChannel &&
-                (followChannel->isBroadcaster() || followChannel->isMod()) &&
+                followChannel->hasModRights() &&
                 !followChannel->roomId().isEmpty();
             const bool followageViaIvr =
                 !ownCard && !followageViaHelix &&
@@ -7302,7 +7692,7 @@ void UserInfoPopup::updateUserData()
                             }
                             else
                             {
-                                this->setUsercardFollowage(std::nullopt);
+                                this->setUsercardFollowage(std::nullopt, uiText("Follow not found"));
                             }
                         },
                         [this, isCurrentRequest](const auto &errorMessage) {
@@ -7314,7 +7704,7 @@ void UserInfoPopup::updateUserData()
                                 return;
                             }
 
-                            this->setUsercardFollowage(std::nullopt);
+                            this->setUsercardFollowage(std::nullopt, uiText("Could not load follow date"));
                         });
                 }
             }
@@ -8378,12 +8768,10 @@ void UserInfoPopup::setUsercardFollowage(
         const auto url =
             u"https://followage.showmasterokda.com/?user="_s +
             QString::fromUtf8(QUrl::toPercentEncoding(this->userName_));
-        this->ui_.followageLabel->setText(
-            uiText("Twitch hides the date · open on followage"));
+        this->ui_.followageLabel->setText(uiText("Twitch hides the date"));
         this->ui_.followageLabel->setToolTip(
-            uiText("Opens followage.showmasterokda.com on %1: the channels "
-                   "they follow, with the dates")
-                .arg(this->userName_));
+            uiText("Click to open the followage page in your browser."));
+        this->ui_.followageLabel->setMouseTracking(true);
         this->ui_.followageLabel->setProperty("openUrl", url);
         this->ui_.followageLabel->setCursor(Qt::PointingHandCursor);
         this->ui_.followageRow->setVisible(true);

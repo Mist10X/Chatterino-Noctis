@@ -3447,9 +3447,7 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
         this->setCursor(Qt::PointingHandCursor);
         this->tooltipWidget_->setOne({.image = nullptr, .text = uiText("Delete uploaded picture")});
         this->tooltipWidget_->setWordWrap(false);
-        this->tooltipWidget_->moveTo(event->globalPosition().toPoint() + QPoint(16, 16),
-                                     widgets::BoundsChecking::CursorPosition);
-        this->tooltipWidget_->show();
+        this->tooltipWidget_->showNearCursor(event->globalPosition().toPoint());
         return;
     }
     if (hoverLayoutElement->getLink().type == Link::UserAction)
@@ -3543,6 +3541,15 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
         }
         return;
     }
+    if (dynamic_cast<const RaidOriginElement *>(element))
+    {
+        this->setCursor(Qt::ArrowCursor);
+        this->tooltipWidget_->hide();
+        const auto region = hoverLayoutElement->getRect().translated(event->position() - relativePos);
+        noctistooltip::showText(event->globalPosition().toPoint(),
+                               element->getTooltip(), this, region.toAlignedRect());
+        return;
+    }
     if (const auto *picture = dynamic_cast<const ImagePreviewLayoutElement *>(hoverLayoutElement))
     {
         this->setCursor(Qt::PointingHandCursor);
@@ -3567,9 +3574,7 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
         this->tooltipWidget_->setOne({.image = image, .text = {},
                                      .customWidth = pixels.width(),
                                      .customHeight = pixels.height()});
-        this->tooltipWidget_->moveTo(event->globalPosition().toPoint() + QPoint(16, 16),
-                                     widgets::BoundsChecking::CursorPosition);
-        this->tooltipWidget_->show();
+        this->tooltipWidget_->showNearCursor(event->globalPosition().toPoint());
         return;
     }
     const auto *emoteElement = dynamic_cast<const EmoteElement *>(element);
@@ -3719,11 +3724,8 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
             });
         }
 
-        this->tooltipWidget_->moveTo(
-            event->globalPosition().toPoint() + QPoint(16, 16),
-            widgets::BoundsChecking::CursorPosition);
         this->tooltipWidget_->setWordWrap(isLinkValid);
-        this->tooltipWidget_->show();
+        this->tooltipWidget_->showNearCursor(event->globalPosition().toPoint());
     }
 
     // check if word has a link
@@ -5336,6 +5338,7 @@ void ChannelView::setLinkInfoTooltip(LinkInfo *info)
         .text = info->tooltip(),
         .customWidth = thumbnailPixels,
         .customHeight = thumbnailPixels,
+        .linkPreview = true,
     });
 
     if (info->isLoaded())
@@ -5371,10 +5374,8 @@ void ChannelView::showHoveredLinkPreview()
         getApp()->getLinkResolver()->resolve(info);
     }
     this->setLinkInfoTooltip(info);
-    this->tooltipWidget_->moveTo(this->hoveredLinkPos_ + QPoint(16, 16),
-                                 widgets::BoundsChecking::CursorPosition);
     this->tooltipWidget_->setWordWrap(true);
-    this->tooltipWidget_->show();
+    this->tooltipWidget_->showNearCursor(this->hoveredLinkPos_);
 }
 
 void ChannelView::forgetHoveredLink()
@@ -5396,7 +5397,6 @@ void ChannelView::pendingLinkInfoStateChanged()
         return;
     }
     this->setLinkInfoTooltip(this->pendingLinkInfo_.data());
-    this->tooltipWidget_->applyLastBoundsCheck();
 }
 
 void ChannelView::updateID()

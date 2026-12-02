@@ -49,7 +49,6 @@
 #include "widgets/Label.hpp"
 #include "widgets/splits/Split.hpp"
 #include "widgets/splits/SplitContainer.hpp"
-#include "widgets/TooltipWidget.hpp"
 
 #include <QDrag>
 #include <QCheckBox>
@@ -808,7 +807,7 @@ struct MultiTooltipRow {
 QString multiTooltipName(const Channel &channel, bool mixed,
                          MultiChannel::Platform platform)
 {
-    auto name = channel.getLocalizedName();
+    auto name = channel.getDisplayName();
     if (name.isEmpty())
     {
         name = channel.getName();
@@ -1065,7 +1064,6 @@ namespace chatterino {
 SplitHeader::SplitHeader(Split *split)
     : BaseWidget(split)
     , split_(split)
-    , tooltipWidget_(new TooltipWidget(this))
 {
     this->initializeLayout();
 
@@ -1115,20 +1113,6 @@ SplitHeader::SplitHeader(Split *split)
         },
         this->managedConnections_);
 
-    auto *window = dynamic_cast<BaseWindow *>(this->window());
-    if (window)
-    {
-        // Hack: In some cases Qt doesn't send the leaveEvent the "actual" last mouse receiver.
-        // This can happen when quickly moving the mouse out of the window and right clicking.
-        // To prevent the tooltip from getting stuck, we use the window's leaveEvent.
-        this->managedConnections_.managedConnect(window->leaving, [this] {
-            if (this->tooltipWidget_->isVisible())
-            {
-                this->tooltipWidget_->hide();
-            }
-        });
-    }
-
     this->scaleChangedEvent(this->scale());
 }
 
@@ -1142,27 +1126,6 @@ void SplitHeader::initializeLayout()
             .light = ":/buttons/moderationDisabled-lightMode.svg",
         },
         this, {3, 3});
-
-    this->chatModesButton_ = new SvgButton(
-        {.dark = ":/buttons/chatModes.svg", .light = ":/buttons/chatModes.svg"},
-        this, {5, 5});
-    this->chatModesButton_->setObjectName("NoctisChatModesButton");
-    this->chatModesButton_->setToolTip(uiText("Chat modes"));
-    this->chatModesButton_->setAccessibleName(uiText("Chat modes"));
-    this->chatModesButton_->hide();
-    QObject::connect(this->chatModesButton_, &Button::leftClicked, this, [this] {
-        auto channel = std::dynamic_pointer_cast<TwitchChannel>(
-            this->split_->getSelectedChannel());
-        if (!channel || !channel->hasModRights() || channel->roomId().isEmpty() ||
-            !this->split_->getModerationMode() ||
-            getApp()->getAccounts()->twitch.getCurrent()->isAnon())
-            return;
-        if (!this->chatModesDialog_)
-            this->chatModesDialog_ = new ChatModesDialog(channel, this->split_);
-        this->chatModesDialog_->show();
-        this->chatModesDialog_->raise();
-        this->chatModesDialog_->activateWindow();
-    });
 
     this->chattersButton_ = new SvgButton(
         {
@@ -1215,6 +1178,8 @@ void SplitHeader::initializeLayout()
     auto *layout = makeLayout<QHBoxLayout>({
         // title
         this->titleLabel_ = makeWidget<Label>([](auto w) {
+            w->setObjectName("NoctisSplitHeaderTitle");
+            w->setMouseTracking(true);
             w->setFontStyle(FontStyle::UiMediumBold);
             w->setSizePolicy(QSizePolicy::MinimumExpanding,
                              QSizePolicy::Preferred);
@@ -1235,7 +1200,6 @@ void SplitHeader::initializeLayout()
         this->manageChannelButton_,
         // moderator
         this->moderationButton_,
-        this->chatModesButton_,
         // chat statistics
         this->statsButton_,
         // chatter list
@@ -2004,7 +1968,6 @@ void SplitHeader::scaleChangedEvent(float scale)
     this->dropdownButton_->setFixedWidth(w);
     this->manageChannelButton_->setFixedWidth(w);
     this->moderationButton_->setFixedWidth(w);
-    this->chatModesButton_->setFixedWidth(w);
     this->chattersButton_->setFixedWidth(w);
     this->statsButton_->setFixedWidth(w);
     this->youtubeRefreshButton_->setFixedWidth(w);
@@ -2015,7 +1978,7 @@ void SplitHeader::updateChannelText()
 {
     auto indirectChannel = this->split_->getIndirectChannel();
     this->isLive_ = false;
-    this->tooltipText_ = QString();
+    QString tooltip;
 
     if (auto *mc =
             dynamic_cast<MultiChannel *>(this->split_->getChannel().get()))
@@ -2029,7 +1992,7 @@ void SplitHeader::updateChannelText()
                 mainText += ", ";
             }
             first = false;
-            mainText += child.channel->getLocalizedName();
+            mainText += child.channel->getDisplayName();
         }
 
         auto viewers = sumMultichannelViewers(*mc);
@@ -2054,7 +2017,7 @@ void SplitHeader::updateChannelText()
         this->titleLabel_->setShouldElide(true);
         this->titleLabel_->setElideSuffix(suffix);
         this->titleLabel_->setText(mainText.isEmpty() ? uiText("<empty>") : mainText);
-        this->tooltipText_ = formatMultiChannelTooltip(*mc);
+        this->titleLabel_->setToolTip(formatMultiChannelTooltip(*mc));
         return;
     }
 
@@ -2065,7 +2028,7 @@ void SplitHeader::updateChannelText()
 
     auto selectedChannel = this->split_->getSelectedChannel();
 
-    auto title = selectedChannel->getLocalizedName();
+    auto title = selectedChannel->getDisplayName();
 
     if (indirectChannel.getType() == Channel::Type::TwitchWatching)
     {
@@ -2127,7 +2090,7 @@ void SplitHeader::updateChannelText()
                     .execute();
                 this->lastThumbnail_.restart();
             }
-            this->tooltipText_ = formatTooltip(*streamStatus, this->thumbnail_);
+            tooltip = formatTooltip(*streamStatus, this->thumbnail_);
 
             // A dot instead of "(live)", the details muted after the name.
             this->titleLabel_->setLeadingDot(
@@ -2139,7 +2102,7 @@ void SplitHeader::updateChannelText()
         }
         else
         {
-            this->tooltipText_ = formatOfflineTooltip(*streamStatus);
+            tooltip = formatOfflineTooltip(*streamStatus);
         }
     }
     else if (auto *kickChannel =
@@ -2167,14 +2130,14 @@ void SplitHeader::updateChannelText()
                     .execute();
                 this->lastThumbnail_.restart();
             }
-            this->tooltipText_ = formatTooltip(twitch, this->thumbnail_, true);
+            tooltip = formatTooltip(twitch, this->thumbnail_, true);
             this->titleLabel_->setLeadingDot(QColor(0xff, 0x4f, 0x5e));
             this->titleLabel_->setDetails(
                 formatStreamDetails(twitch, *getSettings(), {}));
         }
         else
         {
-            this->tooltipText_ = formatOfflineTooltip(twitch);
+            tooltip = formatOfflineTooltip(twitch);
         }
     }
     else if (auto *youtubeChannel =
@@ -2206,7 +2169,7 @@ void SplitHeader::updateChannelText()
                     .execute();
                 this->lastThumbnail_.restart();
             }
-            this->tooltipText_ = formatYouTubeTooltip(stream, this->thumbnail_);
+            tooltip = formatYouTubeTooltip(stream, this->thumbnail_);
 
             title += " (live)";
             if (getSettings()->headerViewerCount && stream.viewerCount >= 0)
@@ -2216,7 +2179,7 @@ void SplitHeader::updateChannelText()
         }
         else
         {
-            this->tooltipText_ = formatYouTubeOfflineTooltip(stream);
+            tooltip = formatYouTubeOfflineTooltip(stream);
         }
     }
 
@@ -2226,19 +2189,41 @@ void SplitHeader::updateChannelText()
     }
 
     this->titleLabel_->setText(title.isEmpty() ? uiText("<empty>") : title);
+    this->titleLabel_->setToolTip(tooltip);
+}
+
+bool SplitHeader::canChangeChatModes() const
+{
+    const auto channel = this->split_->getSelectedChannel();
+    const auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
+    return twitch && !twitch->roomId().isEmpty() && twitch->hasModRights() &&
+           this->split_->getModerationMode() &&
+           !getApp()->getAccounts()->twitch.getCurrent()->isAnon();
+}
+
+void SplitHeader::showChatModesDialog()
+{
+    if (!this->canChangeChatModes())
+    {
+        return;
+    }
+    if (!this->chatModesDialog_)
+    {
+        this->chatModesDialog_ = new ChatModesDialog(
+            std::static_pointer_cast<TwitchChannel>(this->split_->getSelectedChannel()),
+            this->split_);
+    }
+    this->chatModesDialog_->show();
+    this->chatModesDialog_->raise();
+    this->chatModesDialog_->activateWindow();
 }
 
 void SplitHeader::updateIcons()
 {
     auto channel = this->split_->getSelectedChannel();
-    const auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
-    const bool canChangeModes = twitch && !twitch->roomId().isEmpty() &&
-        twitch->hasModRights() && this->split_->getModerationMode() &&
-        !getApp()->getAccounts()->twitch.getCurrent()->isAnon();
-    this->chatModesButton_->setVisible(canChangeModes);
-    this->chatModesButton_->setColor(this->theme->window.text);
     if (this->chatModesDialog_ &&
-        (!canChangeModes || !static_cast<ChatModesDialog *>(this->chatModesDialog_.data())->validContext()))
+        (!this->canChangeChatModes() ||
+         !static_cast<ChatModesDialog *>(this->chatModesDialog_.data())->validContext()))
     {
         this->chatModesDialog_->close();
         this->chatModesDialog_.clear();
@@ -2388,58 +2373,8 @@ void SplitHeader::mouseDoubleClickEvent(QMouseEvent *event)
     this->doubleClicked_ = true;
 }
 
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-void SplitHeader::enterEvent(QEnterEvent *event)
-#else
-void SplitHeader::enterEvent(QEvent *event)
-#endif
-{
-    if (!this->tooltipText_.isEmpty())
-    {
-        this->tooltipWidget_->setOne({nullptr, this->tooltipText_});
-        const bool isMulti = dynamic_cast<MultiChannel *>(
-                                 this->split_->getChannel().get()) != nullptr;
-        // A wrapping label sizes to a break in the text, which drops the
-        // status of a long channel name onto the next line. Multi rows are
-        // already one line each, so size the tooltip to the longest row.
-        this->tooltipWidget_->setWordWrap(!isMulti);
-        this->tooltipWidget_->adjustSize();
-
-        // On Windows, a lot of the resizing/activating happens when calling
-        // show() and calling it doesn't synchronously create a visible window,
-        // so moving the window won't cause the visible window to jump.
-        //
-        // On other platforms, this isn't the case, hence we call show() after
-        // moving.
-#ifdef Q_OS_WIN
-        this->tooltipWidget_->show();
-#endif
-
-        auto pos =
-            this->mapToGlobal(this->rect().bottomLeft()) +
-            QPoint((this->width() - this->tooltipWidget_->width()) / 2, 1);
-
-        this->tooltipWidget_->moveTo(pos,
-                                     widgets::BoundsChecking::CursorPosition);
-
-#ifndef Q_OS_WIN
-        this->tooltipWidget_->show();
-#endif
-    }
-
-    BaseWidget::enterEvent(event);
-}
-
-void SplitHeader::leaveEvent(QEvent *event)
-{
-    this->tooltipWidget_->hide();
-
-    BaseWidget::leaveEvent(event);
-}
-
 void SplitHeader::themeChangedEvent()
 {
-    this->chatModesButton_->setColor(this->theme->window.text);
     auto palette = QPalette();
 
     if (this->split_->hasFocus())

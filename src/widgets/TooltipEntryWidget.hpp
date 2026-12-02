@@ -23,6 +23,7 @@ public:
     void setImageScale(int w, int h);
     void setPreviewScale(float scale);
     void setWordWrap(bool wrap);
+    bool setContentLimit(const QSize &limit);
 
     void setText(const QString &text);
     void setImage(ImagePtr image);
@@ -37,13 +38,18 @@ protected:
     bool event(QEvent *event) override;
 
 private:
+    class Caption;
+
+    void updateCaptionLimit();
+
     QLabel *displayImage_ = nullptr;
-    QLabel *displayText_ = nullptr;
+    Caption *displayText_ = nullptr;
 
     bool attemptRefresh_ = false;
 
     ImagePtr image_ = nullptr;
     QSize customSize;
+    QSize contentLimit_;
     float previewScale_ = 0.F;
     bool wordWrap_ = false;
 };

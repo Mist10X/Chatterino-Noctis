@@ -129,6 +129,25 @@ QRegularExpression twitchUserLoginRegexp()
     return re;
 }
 
+QString twitchNameForList(QStringView login, QStringView displayName)
+{
+    login = login.trimmed();
+    displayName = displayName.trimmed();
+    const auto alias = displayName.indexOf(u'(');
+    if (alias > 0 && displayName.endsWith(u')'))
+    {
+        const auto prefix = displayName.left(alias).trimmed();
+        if (prefix.compare(login, Qt::CaseInsensitive) == 0 ||
+            (login.isEmpty() && twitchUserNameRegexp().matchView(prefix).hasMatch()))
+        {
+            displayName = prefix;
+        }
+    }
+    return login.isEmpty() || displayName.compare(login, Qt::CaseInsensitive) == 0
+               ? displayName.toString()
+               : login.toString();
+}
+
 void cleanHelixColorName(QString &color)
 {
     color = color.toLower();

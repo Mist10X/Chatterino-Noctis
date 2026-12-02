@@ -21,6 +21,7 @@
 #include "util/CombinePath.hpp"
 #include "util/SelfCheck.hpp"
 #include "util/UnixSignalHandler.hpp"
+#include "util/WidgetHelpers.hpp"
 #include "widgets/dialogs/LastRunCrashDialog.hpp"
 #include "widgets/helper/MenuStyle.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
@@ -347,6 +348,7 @@ void runGui(QApplication &a, const Modes &modes, const Paths &paths,
             Settings &settings, const Args &args, Updates &updates)
 {
     initQt(args, settings);
+    widgets::installInitialDialogSizing(a);
     initResources();
     initializeUiLanguage(settings.uiLanguage.getValue());
     initSignalHandler();

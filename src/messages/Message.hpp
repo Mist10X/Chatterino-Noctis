@@ -140,6 +140,8 @@ struct Message {
         AutoModHeld,
         ModerationBan,
         ModerationTimeout,
+        ModerationUnban,
+        ModerationUntimeout,
         ModeratorAnniversary,
         SevenTVEmoteAdded,
         SevenTVEmoteRemoved,

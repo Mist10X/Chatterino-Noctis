@@ -142,6 +142,12 @@ bool Settings::isHighlightedUser(const QString &username)
 void Settings::migrate(bool isTest)
 {
     Q_UNUSED(isTest);
+    if (!this->noctisFontDefaultsApplied)
+    {
+        this->chatFontFamily = QStringLiteral(DEFAULT_FONT_FAMILY);
+        this->chatFontWeight = DEFAULT_FONT_WEIGHT;
+        this->noctisFontDefaultsApplied = true;
+    }
     if (!this->noctisThemeIrcDefaultsApplied)
     {
         // One-time reset for existing profiles, not a recurring restriction.

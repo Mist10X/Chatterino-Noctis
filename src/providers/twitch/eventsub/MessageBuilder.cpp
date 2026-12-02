@@ -277,6 +277,7 @@ void makeModerateMessage(
     const lib::payload::channel_moderate::v2::Event &event,
     const lib::payload::channel_moderate::v2::Unban &action)
 {
+    builder->channelNotice = Message::ChannelNotice::ModerationUnban;
     builder->flags.set(MessageFlag::ModerationAction, MessageFlag::Untimeout);
 
     QString text;
@@ -305,6 +306,7 @@ void makeModerateMessage(
     const lib::payload::channel_moderate::v2::Event &event,
     const lib::payload::channel_moderate::v2::Untimeout &action)
 {
+    builder->channelNotice = Message::ChannelNotice::ModerationUntimeout;
     builder->flags.set(MessageFlag::ModerationAction, MessageFlag::Untimeout);
 
     QString text;

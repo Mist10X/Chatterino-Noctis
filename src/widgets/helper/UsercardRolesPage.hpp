@@ -5,6 +5,7 @@
 #include "providers/twitch/ModdexRoles.hpp"
 
 #include <QUrl>
+#include <QElapsedTimer>
 #include <QWidget>
 
 #include <array>
@@ -17,7 +18,7 @@ class QVBoxLayout;
 
 namespace chatterino {
 
-/// Public assigned roles of a Twitch account.
+/// Public assigned roles of a Twitch account, independent of the local Archive.
 class UsercardRolesPage final : public QWidget
 {
     Q_OBJECT
@@ -44,9 +45,10 @@ private:
     static std::size_t index(bool past, moddex::RoleKind kind);
     std::size_t selectedIndex() const;
 
-    void resetLists();
+    void resetLists(bool preserveSelection = false);
+    void retryUnavailable();
     void ensureLoaded();
-    void requestCurrent();
+    void requestCurrent(bool refresh = false);
     void requestPage(bool past, moddex::RoleKind kind);
     void retry();
     void unavailable();
@@ -62,6 +64,7 @@ private:
     std::array<ListState, 4> lists_;
     QString userId_;
     std::size_t generation_ = 0;
+    QElapsedTimer unavailableAt_;
     bool active_ = false;
     bool networkEnabled_ = true;
     bool past_ = false;

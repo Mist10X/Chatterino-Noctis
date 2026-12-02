@@ -8,7 +8,9 @@
 #include "messages/Image.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/WindowManager.hpp"
+#include "widgets/helper/NoctisTooltip.hpp"
 
+#include <QCursor>
 #include <QPainter>
 
 #include <algorithm>
@@ -49,6 +51,7 @@ TooltipWidget::TooltipWidget(BaseWidget *parent)
     : BaseWindow({BaseWindow::TopMost, BaseWindow::DontFocus,
                   BaseWindow::DisableLayoutSave},
                  tooltipParentFor(parent))
+    , source_(parent)
 {
     assert(parent != nullptr);
     QObject::connect(parent, &QObject::destroyed, this, &QObject::deleteLater);
@@ -110,8 +113,9 @@ TooltipWidget::TooltipWidget(BaseWidget *parent)
 
             if (needSizeAdjustment)
             {
+                this->currentLayout()->activate();
                 this->adjustSize();
-                this->applyLastBoundsCheck();
+                this->placeNearCursor();
             }
         });
 }
@@ -137,18 +141,24 @@ void TooltipWidget::set(const std::vector<TooltipEntry> &entries,
     }
 
     this->setVisibleEntries(entries.size());
+    this->hasLinkPreview_ = entries.size() == 1 && entries.front().linkPreview;
+    const auto limit = this->hasLinkPreview_
+        ? this->linkPreviewLimit(this->cursorPosition_.value_or(QCursor::pos()))
+        : QSize{};
 
     for (size_t i = 0; i < entries.size(); ++i)
     {
         if (auto *entryWidget = this->entryAt(static_cast<int>(i)))
         {
             const auto &entry = entries[i];
+            entryWidget->setContentLimit(limit);
             entryWidget->setPreviewScale(entry.previewScale);
             entryWidget->setImage(entry.image);
             entryWidget->setText(entry.text);
             entryWidget->setImageScale(entry.customWidth, entry.customHeight);
         }
     }
+    this->currentLayout()->activate();
     this->adjustSize();
 }
 
@@ -345,14 +355,80 @@ void TooltipWidget::clearEntries()
     this->setVisibleEntries(0);
 }
 
+QRect TooltipWidget::linkPreviewArea(const QPoint &cursor) const
+{
+    const auto workArea = noctistooltip::cursorWorkArea(cursor, this->source_);
+    if (!this->source_)
+    {
+        return workArea;
+    }
+    const auto *window = this->source_->window();
+    const QRect chat(window->mapToGlobal(QPoint{}), window->size());
+    const auto visible = workArea.isValid() ? chat.intersected(workArea) : chat;
+    return visible.isValid() ? visible : workArea;
+}
+
+QSize TooltipWidget::linkPreviewLimit(const QPoint &cursor) const
+{
+    constexpr QSize maximumPreview(540, 500);
+    const auto bounds = this->linkPreviewArea(cursor);
+    const auto size = bounds.isValid() ? bounds.size() : maximumPreview;
+    const auto margins = this->currentLayout()->contentsMargins();
+    return maximumPreview.boundedTo(
+        size - QSize(margins.left() + margins.right() + 16,
+                     margins.top() + margins.bottom() + 16)).expandedTo(QSize(1, 1));
+}
+
+void TooltipWidget::showNearCursor(const QPoint &cursor)
+{
+    this->cursorPosition_ = cursor;
+    if (this->hasLinkPreview_ &&
+        this->entryAt(0)->setContentLimit(this->linkPreviewLimit(cursor)))
+    {
+        this->currentLayout()->activate();
+        this->adjustSize();
+    }
+    if (!this->isVisible())
+    {
+        noctistooltip::hideText();
+        this->adjustSize();
+        this->placeNearCursor();
+        this->show();
+        return;
+    }
+    this->placeNearCursor();
+}
+
+void TooltipWidget::placeNearCursor()
+{
+    if (!this->cursorPosition_)
+        return;
+    const auto &cursor = *this->cursorPosition_;
+    const auto available = this->hasLinkPreview_
+        ? this->linkPreviewArea(cursor)
+        : noctistooltip::cursorWorkArea(cursor, this);
+    const auto point = noctistooltip::positionNearCursor(cursor, this->size(), available);
+    if (this->pos() != point)
+        this->move(point);
+}
+
 void TooltipWidget::hideEvent(QHideEvent *)
 {
+    this->cursorPosition_.reset();
+    this->hasLinkPreview_ = false;
     this->clearEntries();
 }
 
 void TooltipWidget::showEvent(QShowEvent *)
 {
     this->adjustSize();
+    this->placeNearCursor();
+}
+
+void TooltipWidget::resizeEvent(QResizeEvent *event)
+{
+    BaseWindow::resizeEvent(event);
+    this->placeNearCursor();
 }
 
 void TooltipWidget::changeEvent(QEvent *)

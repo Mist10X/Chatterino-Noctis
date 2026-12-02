@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QHash>
 #include <QJsonArray>
+#include <QList>
 #include <QMap>
 #include <QSet>
 #include <QString>
@@ -20,11 +21,11 @@
 namespace chatterino {
 
 class Channel;
+class TwitchChannel;
 
-/// What happened in one channel's chat during the current stream (or, while
-/// it is offline, since the channel was opened), for the "Chat statistics"
-/// window. The part of a stream before the chat was opened is read from the
-/// public rustlog mirrors.
+/// Statistics of one channel's current or recently finished stream. If the
+/// stream interval is unknown, counts start with the local chat. Public logs
+/// fill intervals missed by the client within a known stream.
 struct ChannelStatsData {
     struct Chatter {
         QString name;
@@ -34,6 +35,11 @@ struct ChannelStatsData {
     struct EmoteUse {
         EmotePtr emote;
         int uses = 0;
+    };
+    struct Category {
+        QString id;
+        QString name;
+        qint64 seconds = 0;
     };
     /// Reading the beginning of the stream from the public logs.
     enum class History {
@@ -49,6 +55,11 @@ struct ChannelStatsData {
 
     QDateTime since;
     QDateTime streamStarted;
+    QDateTime streamEnded;
+    QString streamId;
+    QList<Category> categories;
+    bool endWasObserved = false;
+    bool endNoticeDismissed = false;
     bool countLimitReached = false;
     bool sinceStreamStart = false;
     bool live = false;
@@ -74,6 +85,9 @@ public:
     /// Starts counting this channel (once per channel object); the messages
     /// already in it are counted too.
     static void attach(const std::shared_ptr<Channel> &channel);
+    /// Called only on a successful Twitch live-status response.
+    static bool observeStreamStatus(const TwitchChannel &channel);
+    static void dismissEndNotice(const QString &channelName, bool anonymous);
     /// A copy of the numbers so far (empty if the channel is not counted).
     static ChannelStatsData get(const QString &channelName, bool anonymous = false);
     static void requestHistory(const QString &channelName, bool anonymous = false);

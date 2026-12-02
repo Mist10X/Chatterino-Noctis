@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: MIT
 
 #include "widgets/TooltipEntryWidget.hpp"
+#include "widgets/helper/TextFont.hpp"
 
+#include <QAbstractTextDocumentLayout>
 #include <QEvent>
-#include <QFontDatabase>
+#include <QPainter>
+#include <QTextDocument>
+#include <QTextOption>
 #include <QVBoxLayout>
+#include <QtMath>
 
 #include <algorithm>
 
@@ -24,34 +29,104 @@ void applyCaptionFont(QLabel *label, QFont font, bool compactPreview)
         {
             font.setPointSizeF(std::max(7.5, font.pointSizeF() * 0.88));
         }
-        // A copied Qt font may retain an explicit Regular face regardless of
-        // its new weight. Select the real SemiBold/Bold bundled Montserrat
-        // face, preserving the user's family and a heavier chosen weight.
-        font.setStyleName(QString());
-        font.setWeight(std::max(QFont::DemiBold, font.weight()));
-        if (font.family().compare(QStringLiteral("Noctis Montserrat"),
-                                  Qt::CaseInsensitive) == 0)
-        {
-            const bool bold = font.weight() >= QFont::Bold;
-            for (const auto &style : QFontDatabase::styles(font.family()))
-            {
-                auto normalized = style.toLower();
-                normalized.remove(u' ');
-                normalized.remove(u'-');
-                if (normalized == (bold ? QStringLiteral("bold")
-                                        : QStringLiteral("semibold")) ||
-                    (!bold && normalized == QStringLiteral("demibold")))
-                {
-                    font.setStyleName(style);
-                    break;
-                }
-            }
-        }
+        font = withSemiBoldText(font);
     }
     label->setFont(font);
 }
 
 }  // namespace
+
+class TooltipEntryWidget::Caption : public QLabel
+{
+public:
+    using QLabel::QLabel;
+
+    bool setLimit(QSize limit, int ordinaryWidth)
+    {
+        if (!limit.isValid())
+        {
+            const bool hadLimit = this->limit_.isValid();
+            if (hadLimit)
+            {
+                this->setMinimumSize(0, 0);
+                this->setMaximumHeight(QWIDGETSIZE_MAX);
+            }
+            this->limit_ = limit;
+            this->setMaximumWidth(ordinaryWidth);
+            this->update();
+            return hadLimit;
+        }
+        if (this->limit_ == limit && this->text_ == this->text() &&
+            this->document_.defaultFont() == this->font())
+        {
+            return false;
+        }
+
+        this->limit_ = limit;
+        this->text_ = this->text();
+        this->document_.setDocumentMargin(0);
+        this->document_.setDefaultFont(this->font());
+        auto option = this->document_.defaultTextOption();
+        option.setAlignment(Qt::AlignHCenter);
+        option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        this->document_.setDefaultTextOption(option);
+        if (Qt::mightBeRichText(this->text_))
+        {
+            this->document_.setHtml(this->text_);
+        }
+        else
+        {
+            this->document_.setPlainText(this->text_);
+        }
+        this->document_.setTextWidth(-1);
+        const int width = std::clamp(qCeil(this->document_.idealWidth()), 1,
+                                     limit.width());
+        this->document_.setTextWidth(width);
+        const int height = qCeil(this->document_.size().height());
+        this->clipped_ = height > limit.height();
+        this->setFixedSize(width, std::clamp(height, 1, limit.height()));
+        this->update();
+        return true;
+    }
+
+protected:
+    void paintEvent(QPaintEvent *event) override
+    {
+        if (!this->limit_.isValid())
+        {
+            QLabel::paintEvent(event);
+            return;
+        }
+
+        QPainter painter(this);
+        QAbstractTextDocumentLayout::PaintContext context;
+        context.palette = this->palette();
+        context.palette.setColor(QPalette::Text,
+                                 this->palette().color(QPalette::WindowText));
+        context.clip = this->rect();
+        if (this->clipped_)
+        {
+            const int lineHeight = this->fontMetrics().lineSpacing();
+            const auto overflow = this->rect().adjusted(
+                0, std::max(0, this->height() - lineHeight), 0, 0);
+            painter.setFont(this->font());
+            painter.setPen(context.palette.color(QPalette::Text));
+            painter.drawText(overflow, Qt::AlignCenter, QStringLiteral("…"));
+            context.clip.setBottom(overflow.top() - 1);
+        }
+        if (!context.clip.isEmpty())
+        {
+            painter.setClipRect(context.clip);
+            this->document_.documentLayout()->draw(&painter, context);
+        }
+    }
+
+private:
+    QSize limit_;
+    QString text_;
+    QTextDocument document_;
+    bool clipped_ = false;
+};
 
 TooltipEntryWidget::TooltipEntryWidget(QWidget *parent)
     : TooltipEntryWidget(nullptr, "", 0, 0, parent)
@@ -74,9 +149,10 @@ TooltipEntryWidget::TooltipEntryWidget(ImagePtr image, const QString &text,
     this->displayImage_->setAlignment(Qt::AlignHCenter);
     this->displayImage_->setStyleSheet("background: transparent");
     this->displayImage_->hide();
-    this->displayText_ = new QLabel(text);
+    this->displayText_ = new Caption(text);
     this->displayText_->setAlignment(Qt::AlignHCenter);
     this->displayText_->setStyleSheet("background: transparent");
+    this->displayText_->setVisible(!text.isEmpty());
 
     layout->addWidget(this->displayImage_);
     layout->addWidget(this->displayText_);
@@ -96,9 +172,11 @@ void TooltipEntryWidget::setPreviewScale(float scale)
     }
     this->previewScale_ = scale;
     applyCaptionFont(this->displayText_, this->font(), scale > 0.F);
-    this->displayText_->setMaximumWidth(scale > 0.F ? 264 : QWIDGETSIZE_MAX);
     this->setWordWrap(this->wordWrap_);
-    this->refreshPixmap();
+    if (!this->refreshPixmap())
+    {
+        this->updateCaptionLimit();
+    }
 }
 
 bool TooltipEntryWidget::event(QEvent *event)
@@ -112,6 +190,7 @@ bool TooltipEntryWidget::event(QEvent *event)
     {
         applyCaptionFont(this->displayText_, this->font(),
                          this->previewScale_ > 0.F);
+        this->updateCaptionLimit();
     }
     return handled;
 }
@@ -126,10 +205,48 @@ void TooltipEntryWidget::setImageScale(int w, int h)
     this->refreshPixmap();
 }
 
+bool TooltipEntryWidget::setContentLimit(const QSize &limit)
+{
+    if (this->contentLimit_ == limit)
+    {
+        return false;
+    }
+    this->contentLimit_ = limit;
+    if (!this->refreshPixmap())
+    {
+        this->updateCaptionLimit();
+    }
+    return true;
+}
+
+void TooltipEntryWidget::updateCaptionLimit()
+{
+    auto limit = this->contentLimit_;
+    if (limit.isValid() && !this->displayImage_->isHidden())
+    {
+        const auto imageHeight =
+            qCeil(this->displayImage_->pixmap().deviceIndependentSize().height());
+        limit.setHeight(std::max(1, limit.height() - imageHeight - this->layout()->spacing()));
+    }
+    if (this->displayText_->setLimit(limit, this->previewScale_ > 0.F ? 264 : QWIDGETSIZE_MAX))
+    {
+        this->layout()->activate();
+        this->updateGeometry();
+    }
+}
+
 void TooltipEntryWidget::setText(const QString &text)
 {
+    if (this->displayText_->text() == text)
+    {
+        return;
+    }
     this->displayText_->setText(text);
     this->displayText_->setVisible(!text.isEmpty());
+    if (!this->refreshPixmap())
+    {
+        this->updateCaptionLimit();
+    }
 }
 
 void TooltipEntryWidget::setImage(ImagePtr image)
@@ -150,6 +267,7 @@ void TooltipEntryWidget::clearImage()
     this->image_ = nullptr;
     this->attemptRefresh_ = false;
     this->setImageScale(0, 0);
+    this->updateCaptionLimit();
 }
 
 bool TooltipEntryWidget::refreshPixmap()
@@ -186,11 +304,32 @@ bool TooltipEntryWidget::refreshPixmap()
         target = target.expandedTo(QSize(1, 1));
     }
 
+    if (this->contentLimit_.isValid())
+    {
+        const int captionReserve = this->displayText_->text().isEmpty()
+            ? 0
+            : this->displayText_->fontMetrics().lineSpacing() * 2 + this->layout()->spacing();
+        const qreal dpr = this->devicePixelRatioF();
+        const QSize limit(std::max(1, qFloor(this->contentLimit_.width() * dpr)),
+                          std::max(1, qFloor((this->contentLimit_.height() - captionReserve) * dpr)));
+        if (target.isEmpty())
+        {
+            target = pixmap->size();
+        }
+        target = pixmap->size().scaled(target, Qt::KeepAspectRatio);
+        if (target.width() > limit.width() || target.height() > limit.height())
+        {
+            target.scale(limit, Qt::KeepAspectRatio);
+        }
+        target = target.expandedTo(QSize(1, 1));
+    }
     if (!target.isEmpty())
     {
         this->displayImage_->setPixmap(pixmap->size() == target
             ? *pixmap
-            : pixmap->scaled(target, Qt::KeepAspectRatio,
+            : pixmap->scaled(target, this->contentLimit_.isValid()
+                                         ? Qt::IgnoreAspectRatio
+                                         : Qt::KeepAspectRatio,
                              Qt::SmoothTransformation));
 
         if (this->displayImage_->pixmap().size() != target)
@@ -203,6 +342,7 @@ bool TooltipEntryWidget::refreshPixmap()
         this->displayImage_->setPixmap(*pixmap);
     }
     this->displayImage_->show();
+    this->updateCaptionLimit();
     // The image arrived; unrelated later layout notifications shouldn't
     // rescale it and call adjustSize repeatedly while the cursor is moving.
     this->attemptRefresh_ = false;

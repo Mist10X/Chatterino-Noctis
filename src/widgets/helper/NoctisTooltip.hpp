@@ -13,6 +13,12 @@ namespace chatterino::noctistooltip {
 // previews. Safe to call again in test applications.
 void install();
 
+// Shared placement for labels and rich previews. Use the cursor's monitor,
+// flip sides at its edges, then clamp to the available work area.
+QRect cursorWorkArea(const QPoint &cursor, const QWidget *owner);
+QPoint positionNearCursor(const QPoint &cursor, const QSize &size,
+                          const QRect &available);
+
 // Used by custom hover surfaces and brief action confirmations. A non-empty
 // region describes the hovered area in owner-local coordinates. A positive
 // duration is for brief feedback after a click, independent of mouse hover.

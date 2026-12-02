@@ -749,7 +749,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
     RuleDialog dialog(parent);
     dialog.setObjectName("NoctisAutoReplyEditor");
     dialog.setWindowTitle(uiText("Chat auto-replies"));
-    dialog.resize(920, 630);
+    dialog.resize(880, 570);
     const auto scale = std::clamp(getSettings()->getClampedUiScale(), 1.F, 1.4F);
     auto font = getApp()->getFonts()->getFont(FontStyle::ChatMedium, scale);
     font.setWeight(std::max(font.weight(), QFont::Medium));

@@ -566,6 +566,8 @@ TEST_F(PunishmentIndicatorTest, SevenTVNoticeRendersProviderLogo)
                                         {emote}, now).release();
         const auto remove = MessageBuilder(liveUpdatesRemoveEmoteMessage, "7TV", {},
                                            {emote}, now).release();
+        EXPECT_TRUE(add->messageText.endsWith(emote.name));
+        EXPECT_TRUE(remove->messageText.endsWith(emote.name));
         const auto bttv = MessageBuilder(liveUpdatesAddEmoteMessage, "BTTV", {},
                                          {emote}, now).release();
         EXPECT_GT(cyanPixels(this->paint(add, scale, 1.5).image), 10);

@@ -51,6 +51,11 @@ private:
     int publicRelayRoute_ = 0;
     quint64 publicRelayGeneration_ = 0;
     bool publicRelayActive_ = false;
+    bool publicDirectAttempt_ = false;
+    bool publicDirectTried_ = false;
+    bool publicDirectProbeTimeout_ = false;
+    quint64 publicDirectGeneration_ = 0;
+    QString publicDirectKey_;
     bool publicContentActive_ = false;
     QElapsedTimer publicRelayWait_;
     qint64 publicRelayWaitRemaining_ = 0;

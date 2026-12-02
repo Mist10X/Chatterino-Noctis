@@ -7,6 +7,8 @@
 
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "common/Mist1XVersion.hpp"
+#    include "common/network/DirectFirstPolicy.hpp"
+#    include <QDateTime>
 #    include "common/network/ProviderRelayPath.hpp"
 #    include "common/network/PublicServerAccess.hpp"
 #    include "common/network/PublicServerAccessPolicy.hpp"
@@ -96,6 +98,8 @@ bool publicOriginalOnly(const QNetworkRequest &request)
 }
 
 #ifdef NOCTIS_PUBLIC_RELAY
+chatterino::noctis::DirectRouteCooldown publicDirectRoutes;
+
 struct RelayPath {
     QString path;
     bool isContent = false;
@@ -168,11 +172,9 @@ void NetworkTask::run()
         return;
     }
 #ifdef NOCTIS_PUBLIC_RELAY
-    // At startup wait only for requests actually supported by the relay.
-    // The two access routes may take up to 9 seconds. This bounded startup
-    // wait is separate from the request budget so a short timeout (e.g.
-    // badges) still has enough time to reach either network route.
-    if (noctis::publicServerLeasePending() &&
+    // Original image lookups require the resolved server-side source.
+    if (publicOriginalOnly(this->data_->request) &&
+        noctis::publicServerLeasePending() &&
         (this->publicRelayWait_.isValid() || !this->data_->deadline ||
          !this->data_->deadline->hasExpired()) &&
         !publicRelayPath(*this->data_).path.isEmpty())
@@ -210,9 +212,31 @@ void NetworkTask::run()
         this->timer_->start(std::chrono::milliseconds(this->data_->deadline->remainingTime()));
     }
     // The deadline is already running before the first proxy/TCP/TLS attempt.
-    this->reply_ = this->createPublicRelayReply();
-    if (!this->reply_ && !publicOriginalOnly(this->data_->request))
-        this->reply_ = this->createReply();
+#ifdef NOCTIS_PUBLIC_RELAY
+    const auto credential = noctis::publicServerCredential();
+    if ((credential || noctis::publicServerLeasePending()) &&
+        !publicOriginalOnly(this->data_->request) &&
+        !publicRelayPath(*this->data_).path.isEmpty())
+    {
+        this->publicDirectGeneration_ = credential ? credential->generation : 0;
+        this->publicDirectKey_ = noctis::DirectRouteCooldown::key(this->data_->request.url());
+        this->publicDirectAttempt_ = !credential || publicDirectRoutes.shouldTry(
+            this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
+            this->publicDirectGeneration_);
+        if (!this->publicDirectAttempt_)
+            this->reply_ = this->createPublicRelayReply();
+    }
+#endif
+    if (!this->reply_)
+    {
+        if (publicOriginalOnly(this->data_->request))
+            this->reply_ = this->createPublicRelayReply();
+        else
+        {
+            this->publicDirectTried_ = true;
+            this->reply_ = this->createReply();
+        }
+    }
     if (!this->reply_)
     {
         this->completed_ = true;
@@ -244,6 +268,28 @@ void NetworkTask::run()
 void NetworkTask::attachReply()
 {
     QObject::connect(this->reply_, &QNetworkReply::finished, this, &NetworkTask::finished);
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (this->publicDirectAttempt_)
+    {
+        // Preserve room for the relay even if the first TCP or TLS attempt stalls.
+        const auto remaining = this->data_->deadline ? this->data_->deadline->remainingTime() : 12000;
+        const auto probe = std::min<qint64>(2500, remaining - 3500);
+        if (probe > 0)
+        {
+            QPointer<QNetworkReply> direct = this->reply_;
+            QTimer::singleShot(std::chrono::milliseconds(probe), this, [this, direct] {
+                if (!this->completed_ && direct && direct == this->reply_ &&
+                    !direct->isFinished() &&
+                    !direct->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid() &&
+                    !(this->data_->hasCaller && this->data_->caller.isNull()))
+                {
+                    this->publicDirectProbeTimeout_ = true;
+                    direct->abort();
+                }
+            });
+        }
+    }
+#endif
 #ifndef NDEBUG
     if (this->data_->ignoreSslErrors && !this->publicRelayActive_)
     {
@@ -501,6 +547,45 @@ void NetworkTask::finished()
 {
     if (this->completed_) return;
 #ifdef NOCTIS_PUBLIC_RELAY
+    if (std::exchange(this->publicDirectAttempt_, false) &&
+        !(this->data_->hasCaller && this->data_->caller.isNull()) &&
+        (!this->data_->deadline || !this->data_->deadline->hasExpired()))
+    {
+        const auto status = this->reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const auto credential = noctis::publicServerCredential();
+        if (status != 0)
+            publicDirectRoutes.reached(this->publicDirectKey_, this->publicDirectGeneration_);
+        if (status == 0 && (this->publicDirectProbeTimeout_ ||
+            noctis::directTransportUnavailable(status, this->reply_->error())))
+        {
+            publicDirectRoutes.failed(this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
+                                      this->publicDirectGeneration_);
+            if (!credential && !this->publicDirectGeneration_ &&
+                noctis::publicServerLeasePending() &&
+                (!this->data_->deadline || this->data_->deadline->remainingTime() > 3500))
+            {
+                if (!this->publicRelayWait_.isValid())
+                    this->publicRelayWait_.start();
+                if (this->publicRelayWait_.elapsed() < noctis::PublicStatusStartupWaitMs)
+                {
+                    this->publicDirectAttempt_ = true;
+                    QTimer::singleShot(125, this, &NetworkTask::finished);
+                    return;
+                }
+            }
+            if (credential && (!this->publicDirectGeneration_ ||
+                credential->generation == this->publicDirectGeneration_))
+            {
+                if (auto *relay = this->createPublicRelayReply())
+                {
+                    this->reply_->deleteLater();
+                    this->reply_ = relay;
+                    this->attachReply();
+                    return;
+                }
+            }
+        }
+    }
     if (this->publicRelayActive_ && !(this->data_->hasCaller && this->data_->caller.isNull()) &&
         (!this->data_->deadline || !this->data_->deadline->hasExpired()))
     {
@@ -526,8 +611,12 @@ void NetworkTask::finished()
             this->publicRelayActive_ = false;
             this->publicContentActive_ = false;
             this->reply_ = sameSession && !(recognized && code == 403) ? this->createPublicRelayReply() : nullptr;
-            if (!this->reply_ && !publicOriginalOnly(this->data_->request))
+            if (!this->reply_ && !this->publicDirectTried_ &&
+                !publicOriginalOnly(this->data_->request))
+            {
+                this->publicDirectTried_ = true;
                 this->reply_ = this->createReply();
+            }
             if (this->reply_)
             {
                 old->deleteLater();

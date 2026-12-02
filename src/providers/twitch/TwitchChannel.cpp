@@ -4,6 +4,8 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/CategoryTracker.hpp"
+#include "providers/twitch/ChannelStats.hpp"
 #include "providers/twitch/ModeratorAutoReplies.hpp"
 
 #include "Application.hpp"
@@ -798,6 +800,21 @@ TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
         if (this->disconnected_)
         {
             const auto now = std::chrono::system_clock::now();
+            if (this->lastConnectedAt_ && *this->lastConnectedAt_ < now)
+            {
+                const auto millis = [](const auto &time) {
+                    return std::chrono::duration_cast<std::chrono::milliseconds>(
+                               time.time_since_epoch()).count();
+                };
+                const auto oldest = millis(now - std::chrono::days(30));
+                std::erase_if(this->historyDisconnects_, [&](const auto &range) {
+                    return range.second < oldest;
+                });
+                if (this->historyDisconnects_.size() == 128)
+                    this->historyDisconnects_.erase(this->historyDisconnects_.begin());
+                this->historyDisconnects_.emplace_back(millis(*this->lastConnectedAt_),
+                                                        millis(now));
+            }
             this->loadRecentMessagesReconnect({this->lastConnectedAt_, now});
             this->lastConnectedAt_ = now;
             this->disconnected_ = false;
@@ -1526,14 +1543,22 @@ void TwitchChannel::updateStreamStatus(
         {
             this->onLiveStatusChanged(true, isInitialUpdate);
         }
+        categorytracker::observe(this->roomId(), stream.id, stream.gameId, stream.gameName,
+                                 QDateTime::fromString(stream.startedAt, Qt::ISODate));
+        ChannelStats::observeStreamStatus(*this);
         if (auto *moderator = ModeratorAutoReplies::existing()) moderator->observeStream(*this);
         this->streamStatusChanged.invoke();
     }
     else
     {
-        if (this->setLive(false))
+        const bool changed = this->setLive(false);
+        if (changed)
         {
             this->onLiveStatusChanged(false, isInitialUpdate);
+        }
+        const bool statsChanged = ChannelStats::observeStreamStatus(*this);
+        if (changed || statsChanged)
+        {
             this->streamStatusChanged.invoke();
         }
     }
@@ -1627,6 +1652,11 @@ void TwitchChannel::updateStreamGame(const QString &gameName,
             streamId = status->streamId;
             streamStart = status->startedAt;
         }
+    }
+    if (!streamId.isEmpty())
+    {
+        categorytracker::observe(this->roomId(), streamId, gameId, gameName, streamStart);
+        ChannelStats::observeStreamStatus(*this);
     }
     if (auto *moderator = ModeratorAutoReplies::existing()) moderator->observeStream(*this);
     this->streamStatusChanged.invoke();
@@ -3222,64 +3252,121 @@ void TwitchChannel::finishRecentMessages()
     }
 }
 
+std::vector<QJsonObject> TwitchChannel::readModerationHistory() const
+{
+    if (getApp()->isTest() || isAppAboutToQuit() ||
+        !getSettings()->loadTwitchMessageHistoryOnConnect || !this->hasModRights())
+        return {};
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    if (!account || account->isAnon())
+        return {};
+    const auto name = eventsub::liftHistory::fileName(account->getUserId(), this->roomId());
+    if (name.isEmpty())
+        return {};
+    return eventsub::liftHistory::read(getApp()->getPaths().cacheFilePath(name),
+                                      QDateTime::currentDateTimeUtc());
+}
+
+std::vector<MessagePtr> TwitchChannel::cachedModerationHistoryForUser(const QString &targetId)
+{
+    if (targetId.isEmpty())
+        return {};
+    auto rows = this->readModerationHistory();
+    std::erase_if(rows, [&](const auto &row) {
+        const auto source = row.value("source").toString();
+        return row.value("targetId").toString() != targetId ||
+               (!source.isEmpty() && source.compare(this->getName(), Qt::CaseInsensitive) != 0);
+    });
+    std::vector<MessagePtr> messages;
+    if (!rows.empty())
+    {
+        auto snapshot = this->getMessageSnapshot();
+        std::erase_if(snapshot, [&](const auto &message) {
+            return message->timeoutUserID != targetId;
+        });
+        for (const auto &record : eventsub::liftHistory::missingRecords(rows, snapshot))
+            messages.push_back(this->buildCachedModerationMessage(record));
+    }
+    return messages;
+}
+
 void TwitchChannel::restoreModerationLiftHistory()
 {
     if (getApp()->isTest() || isAppAboutToQuit() || this->loadingRecentMessages_.test() ||
         !getSettings()->loadTwitchMessageHistoryOnConnect || !this->hasModRights())
         return;
-    const auto account = getApp()->getAccounts()->twitch.getCurrent();
-    if (!account || account->isAnon())
-        return;
-    const auto name = eventsub::liftHistory::fileName(account->getUserId(), this->roomId());
-    if (name.isEmpty())
-        return;
-    const auto rows = eventsub::liftHistory::read(getApp()->getPaths().cacheFilePath(name), QDateTime::currentDateTimeUtc());
+    auto rows = this->readModerationHistory();
     this->enrichModerationHistoryActors(rows);
-    QSet<QString> existing;
-    for (const auto &message : this->getMessageSnapshot())
+    if (!rows.empty())
     {
-        if (!message->id.isEmpty())
-            existing.insert(message->id);
+        const auto snapshot = this->getMessageSnapshot();
+        eventsub::liftHistory::keepWithinBufferedChat(rows, snapshot, this->getName(),
+                                                       this->historyDisconnects_);
+        std::vector<MessagePtr> messages;
+        for (const auto &record : eventsub::liftHistory::missingRecords(rows, snapshot))
+            messages.push_back(this->buildCachedModerationMessage(record));
+        this->fillInMissingMessages(messages);
     }
-    std::vector<MessagePtr> messages;
-    for (const auto &record : rows)
-    {
-        const auto kind = record.value("kind").toString();
-        if (kind != u"unban" && kind != u"untimeout")
-            continue;
-        const auto id = record.value("id").toString();
-        if (existing.contains(id))
-            continue;
-        eventsub::EventSubMessageBuilder builder(this, eventsub::liftHistory::time(record).toLocalTime());
-        builder->flags.set(MessageFlag::ModerationAction, MessageFlag::Untimeout, MessageFlag::RecentMessage);
-        builder->id = id;
-        builder->loginName = record.value("actor").toString();
-        builder->timeoutUser = record.value("target").toString();
-        builder->timeoutUserID = record.value("targetId").toString();
-        QString text;
-        const auto appendUser = [&](const QString &login, const QString &displayName, bool trailing) {
-            auto *el = builder.emplace<MentionElement>(displayName.isEmpty() ? login : displayName,
-                login, MessageColor::System, this->getUserColor(login));
-            el->setTrailingSpace(trailing);
-            text += login;
-            if (trailing)
-                text += u' ';
-        };
-        appendUser(builder->loginName, record.value("actorName").toString(), true);
-        builder.emplaceSystemTextAndUpdate(uiText(record.value("kind").toString() == QStringLiteral("unban") ? "unbanned" : "untimedout"), text);
-        const auto source = record.value("source").toString();
-        appendUser(builder->timeoutUser, record.value("targetName").toString(), !source.isEmpty());
-        if (!source.isEmpty())
-        {
-            builder.emplaceSystemTextAndUpdate(uiText("in"), text);
-            appendUser(source, record.value("sourceName").toString(), false);
-        }
-        builder.emplaceSystemTextAndUpdate(".", text);
-        builder.setMessageAndSearchText(text);
-        messages.push_back(builder.release());
-    }
-    this->fillInMissingMessages(messages);
     this->recoverModerationHistoryActors();
+}
+
+MessagePtr TwitchChannel::buildCachedModerationMessage(const QJsonObject &record)
+{
+    const auto kind = record.value("kind").toString();
+    const auto id = record.value("id").toString();
+    const bool lift = kind == u"unban" || kind == u"untimeout";
+    eventsub::EventSubMessageBuilder builder(this, eventsub::liftHistory::time(record).toLocalTime());
+    builder->flags.set(MessageFlag::ModerationAction, MessageFlag::RecentMessage);
+    builder->flags.set(lift ? MessageFlag::Untimeout : MessageFlag::Timeout);
+    if (lift)
+    {
+        builder->channelNotice = kind == u"unban" ? Message::ChannelNotice::ModerationUnban
+                                                 : Message::ChannelNotice::ModerationUntimeout;
+    }
+    else
+    {
+        builder->channelNotice = eventsub::liftHistory::punishmentNotice(record);
+    }
+    builder->id = id;
+    builder->loginName = record.value("actor").toString();
+    builder->timeoutUser = record.value("target").toString();
+    builder->timeoutUserID = record.value("targetId").toString();
+    QString text;
+    const auto appendUser = [&](const QString &login, const QString &displayName, bool trailing) {
+        auto *el = builder.emplace<MentionElement>(displayName.isEmpty() ? login : displayName,
+            login, MessageColor::System, this->getUserColor(login));
+        el->setTrailingSpace(trailing);
+        text += login;
+        if (trailing)
+            text += u' ';
+    };
+    if (!builder->loginName.isEmpty())
+    {
+        appendUser(builder->loginName, record.value("actorName").toString(), true);
+    }
+    const auto action = kind == u"ban" ? "banned" :
+        kind == u"timeout" ? "timed out" : kind == u"unban" ? "unbanned" : "untimedout";
+    builder.emplaceSystemTextAndUpdate(uiText(action), text);
+    const auto source = record.value("source").toString();
+    const int seconds = kind == u"timeout" ? record.value("duration").toInt() : 0;
+    appendUser(builder->timeoutUser, record.value("targetName").toString(),
+               seconds > 0 || !source.isEmpty());
+    if (seconds > 0)
+    {
+        builder.emplaceSystemTextAndUpdate(uiText("for"), text);
+        builder.emplaceSystemTextAndUpdate(formatUiTime(seconds), text)
+            ->setTrailingSpace(!source.isEmpty());
+    }
+    if (!source.isEmpty())
+    {
+        builder.emplaceSystemTextAndUpdate(uiText("in"), text);
+        appendUser(source, record.value("sourceName").toString(), false);
+        builder->flags.set(MessageFlag::SharedMessage);
+        builder->channelName = source;
+    }
+    builder.emplaceSystemTextAndUpdate(".", text);
+    builder.setMessageAndSearchText(text);
+    return builder.release();
 }
 
 void TwitchChannel::enrichModerationHistoryActors(const std::vector<QJsonObject> &rows,

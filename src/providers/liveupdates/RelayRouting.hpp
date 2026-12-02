@@ -58,7 +58,7 @@ public:
             this->retryAt_ = {};
         }
         fallback.generation = generation;
-        if (!primary)
+        if (!primary || this->directRetryAt_ <= now)
         {
             return fallback;
         }
@@ -80,8 +80,12 @@ public:
     void failed(int route, std::optional<quint64> generation,
                 Clock::time_point now = Clock::now())
     {
-        if (route >= 0 && route < int(this->retryAt_.size()) &&
-            generation == this->generation_)
+        if (route == -1)
+        {
+            this->directRetryAt_ = now + std::chrono::seconds(30);
+        }
+        else if (route >= 0 && route < int(this->retryAt_.size()) &&
+                 generation == this->generation_)
         {
             this->retryAt_[size_t(route)] = now + std::chrono::seconds(30);
         }
@@ -89,6 +93,7 @@ public:
 
 private:
     LiveUpdateRelayFactory factory_;
+    Clock::time_point directRetryAt_{};
     std::array<Clock::time_point, 2> retryAt_{};
     std::optional<quint64> generation_;
 };

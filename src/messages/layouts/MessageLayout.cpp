@@ -82,6 +82,10 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
             return NoticeIcon::Ban;
         case ChannelNotice::ModerationTimeout:
             return NoticeIcon::Timeout;
+        case ChannelNotice::ModerationUnban:
+            return NoticeIcon::Unban;
+        case ChannelNotice::ModerationUntimeout:
+            return NoticeIcon::Untimeout;
         case ChannelNotice::None:
             break;
     }
@@ -165,14 +169,18 @@ QColor noticeColor(NoticeIcon kind)
             return {239, 68, 84};
         case NoticeIcon::Timeout:
             return {234, 179, 8};
+        case NoticeIcon::Unban:
+            return {99, 190, 145};
+        case NoticeIcon::Untimeout:
+            return {108, 183, 166};
         case NoticeIcon::Deletion:
             return {150, 150, 160};
         case NoticeIcon::EmoteAdded:
         case NoticeIcon::SevenTVEmoteAdded:
-            return {139, 195, 176};
+            return {94, 205, 151};
         case NoticeIcon::EmoteRemoved:
         case NoticeIcon::SevenTVEmoteRemoved:
-            return {210, 149, 161};
+            return {230, 105, 126};
         case NoticeIcon::Subscribers:
         case NoticeIcon::Slow:
         case NoticeIcon::Followers:
@@ -895,9 +903,9 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
             const bool emoteEvent = this->message_->flags.hasAny(
                 MessageFlag::LiveUpdatesAdd, MessageFlag::LiveUpdatesRemove);
             fill.setAlpha(held ? 48 : kind == NoticeIcon::Gift ? 10
-                                : emoteEvent ? 35 : (connection ? 30 : (channelEvent ? 18 : 26)));
+                                : emoteEvent ? 46 : (connection ? 30 : (channelEvent ? 18 : 26)));
             edge.setAlpha(held ? 175 : kind == NoticeIcon::Gift ? 35
-                                : emoteEvent ? 115 : (connection ? 108 : (channelEvent ? 65 : 90)));
+                                : emoteEvent ? 145 : (connection ? 108 : (channelEvent ? 65 : 90)));
             const qreal radius = ((connection || held) ? 5.0 : 4.0) * this->scale_;
             painter.save();
             painter.setRenderHint(QPainter::Antialiasing);

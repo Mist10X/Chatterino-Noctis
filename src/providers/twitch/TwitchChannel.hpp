@@ -678,6 +678,8 @@ public:
     const std::vector<HelixMinimalUser> &getSharedChatSessionParticipants()
         const;
 
+    std::vector<MessagePtr> cachedModerationHistoryForUser(const QString &targetId);
+
 private:
     struct NameOptions {
         // displayName is the non-CJK-display name for this user
@@ -712,6 +714,8 @@ private:
     };
     void loadRecentMessagesReconnect(HistoryRange range);
     void finishRecentMessages();
+    std::vector<QJsonObject> readModerationHistory() const;
+    MessagePtr buildCachedModerationMessage(const QJsonObject &record);
     void restoreModerationLiftHistory();
     void enrichModerationHistoryActors(const std::vector<QJsonObject> &rows,
                                        const QString &cachePath = {});
@@ -867,6 +871,7 @@ private:
     bool disconnected_{};
     std::optional<std::chrono::time_point<std::chrono::system_clock>>
         lastConnectedAt_{};
+    std::vector<std::pair<qint64, qint64>> historyDisconnects_;
     std::atomic_flag loadingRecentMessages_ = ATOMIC_FLAG_INIT;
     std::optional<HistoryRange> pendingReconnectHistory_;
     bool historyBadgeRefreshQueued_ = false;

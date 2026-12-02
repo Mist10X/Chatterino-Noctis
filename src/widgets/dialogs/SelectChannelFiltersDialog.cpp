@@ -7,11 +7,13 @@
 
 #include "controllers/filters/FilterRecord.hpp"
 #include "singletons/Settings.hpp"
+#include "util/WidgetHelpers.hpp"
+#include "widgets/helper/ContentSizedScrollArea.hpp"
 
 #include <QCheckBox>
 #include <QLabel>
 #include <QPushButton>
-#include <QScrollArea>
+#include <QStyle>
 #include <QVBoxLayout>
 
 namespace chatterino {
@@ -29,9 +31,8 @@ SelectChannelFiltersDialog::SelectChannelFiltersDialog(
     auto *scrollAreaContent = new QWidget;
     scrollAreaContent->setLayout(itemVbox);
 
-    auto *scrollArea = new QScrollArea;
+    auto *scrollArea = new ContentSizedScrollArea;
     scrollArea->setWidgetResizable(true);
-    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scrollArea->setWidget(scrollAreaContent);
 
     vbox->addWidget(scrollArea);
@@ -90,6 +91,15 @@ SelectChannelFiltersDialog::SelectChannelFiltersDialog(
             itemVbox->addWidget(checkbox);
         }
     }
+
+    const auto margins = vbox->contentsMargins();
+    const auto contentWidth = scrollAreaContent->sizeHint().width() +
+        2 * scrollArea->frameWidth() +
+        scrollArea->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr,
+                                         scrollArea);
+    const auto preferredWidth = contentWidth + margins.left() + margins.right();
+    widgets::fitWindowToContent(this, parent ? parent->screen() : this->screen(),
+                                QSize(preferredWidth, sizeHint().height()));
 }
 
 const QList<QUuid> &SelectChannelFiltersDialog::getSelection() const

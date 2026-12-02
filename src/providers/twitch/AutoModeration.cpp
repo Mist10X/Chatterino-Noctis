@@ -592,7 +592,7 @@ void openAutoModeration(QWidget *parent,
     QDialog dialog(parent);
     dialog.setObjectName("NoctisAutoModeration");
     dialog.setWindowTitle(uiText("Automatic moderation"));
-    dialog.resize(720,500);
+    dialog.resize(720,480);
     dialog.setMinimumSize(540,390);
     dialog.setSizeGripEnabled(true);
     auto font = getApp()->getFonts()->getFont(FontStyle::ChatMedium,
@@ -662,6 +662,20 @@ void openAutoModeration(QWidget *parent,
     words->setObjectName("AutoModerationWords");
     words->setHorizontalHeaderLabels({uiText("Enabled"),bundle.label("word_pattern","Word or phrase"),uiText("Action"),uiText("Timeout duration"),uiText("Reason"),uiText("Parameters"),bundle.label("word_match_mode","Matching mode")});
     words->horizontalHeader()->moveSection(6,2);
+    QStringList wordActions{uiText("Timeout"), bundle.label("word_ban","Ban"),
+                            bundle.label("word_delete","Delete message")};
+    for (const auto &preset : bundle.rewardActions)
+        if (preset.id != WordBanAction && preset.id != WordDeleteAction &&
+            (preset.sources.contains("message") || preset.sources.contains("held")))
+            wordActions.append(preset.title.localized());
+    words->setComboCaptions(2, wordActions);
+    QStringList wordModes{bundle.label("word_substring","Contains phrase"),
+                          bundle.label("word_whole","Whole word"),
+                          bundle.label("word_exact","Full match"),
+                          bundle.label("word_all","All words")};
+    for (const auto &matcher : bundle.wordMatchers)
+        wordModes.append(matcher.title.localized());
+    words->setComboCaptions(6, wordModes);
     wordPage->addWidget(words,1);
     auto *wordButtons = new QHBoxLayout;
     auto *addWord = new QPushButton(uiText("Add rule"),&dialog);
@@ -677,6 +691,7 @@ void openAutoModeration(QWidget *parent,
     rewards->setObjectName("AutoModerationRewards");
     rewards->setHorizontalHeaderLabels({uiText("Enabled"),uiText("Reward"),uiText("Action"),uiText("Timeout duration"),uiText("Reason"),uiText("Parameters")});
     rewards->setColumnHidden(5,true);
+    rewards->setComboCaptions(2, {uiText("Timeout"), uiText("Remove timeout")});
     rewardPage->addWidget(rewards,1);
     auto *rewardButtons = new QHBoxLayout;
     auto *refreshRewards = new QPushButton(uiText("Refresh rewards"),&dialog);

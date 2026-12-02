@@ -7,6 +7,7 @@
 #include "singletons/Settings.hpp"
 #include "singletons/Theme.hpp"
 #include "widgets/BaseWidget.hpp"
+#include "widgets/helper/TextFont.hpp"
 
 #include <QAbstractButton>
 #include <QAbstractItemDelegate>
@@ -14,10 +15,12 @@
 #include <QAbstractTextDocumentLayout>
 #include <QAction>
 #include <QApplication>
+#include <QEnterEvent>
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHeaderView>
 #include <QHelpEvent>
+#include <QHoverEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
@@ -37,6 +40,11 @@
 
 namespace chatterino::noctistooltip {
 namespace {
+
+bool isChannelHeader(const QWidget *widget)
+{
+    return widget && widget->objectName() == u"NoctisSplitHeaderTitle";
+}
 
 float tooltipScale(QWidget *owner)
 {
@@ -60,6 +68,7 @@ public:
     {
         this->setObjectName("NoctisTooltipText");
         document_.setDocumentMargin(0);
+        document_.documentLayout()->setPaintDevice(this);
         this->setAutoFillBackground(false);
     }
 
@@ -134,8 +143,9 @@ public:
     {
         const auto scale = tooltipScale(owner);
         const auto *theme = getApp()->getThemes();
+        const auto channelHeader = isChannelHeader(owner);
         background_ = theme->messages.backgrounds.alternate;
-        background_.setAlpha(249);
+        background_.setAlpha(channelHeader ? 255 : 249);
         border_ = theme->tabs.dividerLine;
         radius_ = 8 * scale;
         const int horizontal = qRound(10 * scale);
@@ -145,9 +155,13 @@ public:
         const int maxWidth = std::max(1, std::min(qRound(420 * scale),
                                                   available.width() - 2 * horizontal));
         const int maxHeight = std::max(1, available.height() - 2 * vertical);
-        label_->configure(text,
-                           getApp()->getFonts()->getFont(FontStyle::ChatMediumSmall, scale),
-                           theme->messages.textColors.regular, maxWidth, maxHeight);
+        auto font = getApp()->getFonts()->getFont(FontStyle::ChatMediumSmall, scale);
+        if (channelHeader)
+        {
+            font = withSemiBoldText(font);
+            font.setHintingPreference(QFont::PreferFullHinting);
+        }
+        label_->configure(text, font, theme->messages.textColors.regular, maxWidth, maxHeight);
         this->adjustSize();
         this->update();
     }
@@ -315,6 +329,8 @@ public:
             tooltip_ = new TextTooltip;
         }
         QScopedValueRollback<bool> updating(updating_, true);
+        if (owner_ != owner)
+            this->restoreMouseTracking();
         QObject::disconnect(ownerDestroyed_);
         owner_ = owner;
         ownerDestroyed_ = connect(owner, &QObject::destroyed, this,
@@ -324,6 +340,11 @@ public:
         custom_ = custom;
         wholeOwner_ = region.isEmpty() || region == owner->rect();
         transient_ = durationMs > 0;
+        if (!transient_ && !custom_ && !owner_->hasMouseTracking())
+        {
+            trackingEnabled_ = true;
+            owner_->setMouseTracking(true);
+        }
         this->placeTip(position, true);
         tooltip_->show();
         tooltip_->raise();
@@ -340,29 +361,34 @@ public:
     void placeTip(const QPoint &position, bool configure = false)
     {
         lastPosition_ = position;
-        auto *screen = QGuiApplication::screenAt(position);
-        if (!screen)
-        {
-            screen = owner_->screen();
-        }
-        const auto available = screen->availableGeometry();
+        const auto available = cursorWorkArea(position, owner_);
         if (configure || available != available_)
         {
             available_ = available;
             tooltip_->configure(text_, owner_, available);
         }
-        auto place = position + QPoint(12, 19);
-        if (place.y() + tooltip_->height() > available.bottom())
-        {
-            place.setY(position.y() - tooltip_->height() - 8);
-        }
-        place.setX(qBound(available.left(), place.x(),
-                          std::max(available.left(), available.right() - tooltip_->width() + 1)));
-        place.setY(qBound(available.top(), place.y(),
-                          std::max(available.top(), available.bottom() - tooltip_->height() + 1)));
+        const auto place = positionNearCursor(position, tooltip_->size(), available);
         if (tooltip_->pos() != place)
         {
             tooltip_->move(place);
+        }
+    }
+
+    void refreshStandardTip(const QPoint &position)
+    {
+        if (!owner_ || transient_ || custom_)
+        {
+            return;
+        }
+        const auto point = owner_->mapFromGlobal(position);
+        const auto tip = tooltipAt(owner_, point);
+        if (!owner_->rect().contains(point) || tip.text.isEmpty() || tip.redundant)
+        {
+            this->hideTip();
+        }
+        else
+        {
+            this->showTip(position, tip.text, owner_, tip.region);
         }
     }
 
@@ -370,6 +396,7 @@ public:
     {
         timer_.stop();
         QObject::disconnect(ownerDestroyed_);
+        this->restoreMouseTracking();
         owner_.clear();
         region_ = {};
         text_.clear();
@@ -381,10 +408,23 @@ public:
         }
     }
 
+    void restoreMouseTracking()
+    {
+        if (trackingEnabled_ && owner_)
+            owner_->setMouseTracking(false);
+        trackingEnabled_ = false;
+    }
+
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override
     {
-        if (updating_ || (!owner_ && event->type() != QEvent::ToolTip))
+        if (updating_)
+        {
+            return false;
+        }
+        const auto type = event->type();
+        if (!owner_ && type != QEvent::ToolTip && type != QEvent::Enter &&
+            type != QEvent::MouseMove)
         {
             return false;
         }
@@ -394,20 +434,40 @@ protected:
         {
             return false;
         }
+        // The channel preview opens on hover itself. The platform's help
+        // timer only handles other standard tooltips.
+        if ((type == QEvent::Enter || (type == QEvent::MouseMove && owner_ != widget)) &&
+            isChannelHeader(widget) && !transient_ &&
+            QGuiApplication::mouseButtons() == Qt::NoButton)
+        {
+            const auto position = type == QEvent::Enter
+                ? static_cast<QEnterEvent *>(event)->globalPosition().toPoint()
+                : static_cast<QMouseEvent *>(event)->globalPosition().toPoint();
+            if (widget->rect().contains(widget->mapFromGlobal(position)) && !widget->toolTip().isEmpty())
+            {
+                this->showTip(position, widget->toolTip(), widget, widget->rect());
+                return false;
+            }
+        }
         if (event->type() == QEvent::ToolTip && widget && tryGetApp() &&
             !isAppAboutToQuit())
         {
             auto *help = static_cast<QHelpEvent *>(event);
-            // Qt sends a delayed help event even for custom hover surfaces.
-            // It can bubble to a parent with no tooltip. Keep the more precise
-            // custom tip while the pointer is still over its source.
-            if (owner_ && !transient_ && custom_ &&
-                (owner_ == widget || widget->isAncestorOf(owner_)) &&
-                region_.contains(owner_->mapFromGlobal(help->globalPos())))
+            // A delayed help event can bubble to an ancestor and replace
+            // the more precise tooltip that already belongs to this point.
+            if (owner_ && !transient_ && region_.contains(
+                    owner_->mapFromGlobal(help->globalPos())) &&
+                (widget->isAncestorOf(owner_) || (custom_ && owner_ == widget)))
             {
-                this->placeTip(help->globalPos());
-                event->accept();
-                return true;
+                if (custom_)
+                    this->placeTip(help->globalPos());
+                else
+                    this->refreshStandardTip(help->globalPos());
+                if (owner_)
+                {
+                    event->accept();
+                    return true;
+                }
             }
             const auto tip = tooltipAt(widget, help->pos());
             if (!tip.text.isEmpty())
@@ -443,9 +503,21 @@ protected:
         switch (event->type())
         {
             case QEvent::MouseButtonPress:
-            case QEvent::Wheel:
             case QEvent::ApplicationDeactivate:
                 this->hideTip();
+                break;
+            case QEvent::Wheel:
+                // A wheel may scroll an item view, changing the row under a
+                // stationary cursor. Read the new geometry after Qt scrolls.
+                if (!transient_ && !custom_ && widget &&
+                    (widget == owner_ || widget->isAncestorOf(owner_) ||
+                     owner_->isAncestorOf(widget)))
+                {
+                    QTimer::singleShot(0, this, [this, owner = owner_] {
+                        if (owner_ == owner)
+                            this->refreshStandardTip(lastPosition_);
+                    });
+                }
                 break;
             case QEvent::KeyPress:
                 if (transient_)
@@ -453,16 +525,29 @@ protected:
                     this->hideTip();
                 }
                 break;
-            case QEvent::MouseMove: {
-                const auto position = static_cast<QMouseEvent *>(event)->globalPosition().toPoint();
-                if (!transient_ &&
-                    (!region_.contains(owner_->mapFromGlobal(position)) ||
-                     (widget && widget != owner_ &&
-                      !owner_->isAncestorOf(widget) && !widget->isAncestorOf(owner_))))
+            case QEvent::MouseMove:
+            case QEvent::HoverMove: {
+                if (transient_)
+                    break;
+                const auto position = event->type() == QEvent::MouseMove
+                    ? static_cast<QMouseEvent *>(event)->globalPosition().toPoint()
+                    : static_cast<QHoverEvent *>(event)->globalPosition().toPoint();
+                if (widget && widget != owner_ &&
+                    !owner_->isAncestorOf(widget) && !widget->isAncestorOf(owner_))
                 {
                     this->hideTip();
                 }
-                else if (!transient_)
+                else if (!custom_)
+                {
+                    // Track the actual tab, menu action or table cell,
+                    // including when it changes between help events.
+                    this->refreshStandardTip(position);
+                }
+                else if (!region_.contains(owner_->mapFromGlobal(position)))
+                {
+                    this->hideTip();
+                }
+                else
                 {
                     this->placeTip(position);
                 }
@@ -499,17 +584,9 @@ protected:
                 }
                 break;
             case QEvent::ToolTipChange:
-                if (widget == owner_ && !transient_ && !custom_)
+                if (widget == owner_)
                 {
-                    const auto tip = tooltipAt(widget, widget->mapFromGlobal(lastPosition_));
-                    if (tip.text.isEmpty() || tip.redundant)
-                    {
-                        this->hideTip();
-                    }
-                    else
-                    {
-                        this->showTip(lastPosition_, tip.text, widget, tip.region);
-                    }
+                    this->refreshStandardTip(lastPosition_);
                 }
                 break;
             default:
@@ -530,12 +607,38 @@ private:
     bool transient_ = false;
     bool custom_ = false;
     bool wholeOwner_ = false;
+    bool trackingEnabled_ = false;
     bool updating_ = false;
 };
 
 QPointer<Controller> controller;
 
 }  // namespace
+
+QRect cursorWorkArea(const QPoint &cursor, const QWidget *owner)
+{
+    auto *screen = QGuiApplication::screenAt(cursor);
+    if (!screen)
+        screen = owner ? owner->screen() : QGuiApplication::primaryScreen();
+    return screen ? screen->availableGeometry() : QRect{};
+}
+
+QPoint positionNearCursor(const QPoint &cursor, const QSize &size,
+                          const QRect &available)
+{
+    auto point = cursor + QPoint(12, 19);
+    if (!available.isValid())
+        return point;
+    if (point.x() + size.width() > available.right() + 1)
+        point.setX(cursor.x() - size.width() - 8);
+    if (point.y() + size.height() > available.bottom() + 1)
+        point.setY(cursor.y() - size.height() - 8);
+    point.setX(qBound(available.left(), point.x(),
+                      std::max(available.left(), available.right() + 1 - size.width())));
+    point.setY(qBound(available.top(), point.y(),
+                      std::max(available.top(), available.bottom() + 1 - size.height())));
+    return point;
+}
 
 void install()
 {

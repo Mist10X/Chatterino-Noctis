@@ -5,6 +5,7 @@
 #include "messages/MessageElement.hpp"
 #include <QDateTime>
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -93,6 +94,136 @@ inline bool append(const QString &path, const QJsonObject &row, const QDateTime 
         return false;
     const auto bytes = QJsonDocument(array).toJson(QJsonDocument::Compact);
     return file.write(bytes) == bytes.size() && file.commit();
+}
+
+inline Message::ChannelNotice punishmentNotice(const QJsonObject &row)
+{
+    const auto kind = row.value("kind").toString();
+    if (kind == u"ban")
+        return Message::ChannelNotice::ModerationBan;
+    if (kind == u"timeout")
+        return Message::ChannelNotice::ModerationTimeout;
+    return Message::ChannelNotice::None;
+}
+
+// Cached sanctions may only be replayed into the room's buffered chat when
+// nearby chat messages support their position. On reconnect, require both
+// surrounding messages to have been recovered inside the disconnected range.
+inline void keepWithinBufferedChat(
+    std::vector<QJsonObject> &rows, const std::vector<MessagePtr> &snapshot,
+    const QString &channel, const std::vector<std::pair<qint64, qint64>> &disconnects)
+{
+    struct ChatStamp {
+        qint64 at;
+        bool recovered;
+    };
+    std::vector<ChatStamp> chat;
+    for (const auto &message : snapshot)
+    {
+        if (message->userID.isEmpty() || !message->serverReceivedTime.isValid() ||
+            message->flags.hasAny(MessageFlag::System, MessageFlag::ModerationAction,
+                                  MessageFlag::Whisper, MessageFlag::AutoMod,
+                                  MessageFlag::AutoModOffendingMessage,
+                                  MessageFlag::AutoModOffendingMessageHeader,
+                                  MessageFlag::RestrictedMessage) ||
+            (message->flags.has(MessageFlag::SharedMessage) &&
+             message->channelName.compare(channel, Qt::CaseInsensitive) != 0))
+            continue;
+        chat.push_back({message->serverReceivedTime.toMSecsSinceEpoch(),
+                        message->flags.has(MessageFlag::RecentMessage)});
+    }
+    std::ranges::sort(chat, {}, &ChatStamp::at);
+
+    // History backfill separately treats a five-minute silence as a possible
+    // gap. Keep cache-only rows out of such stretches until chat fills them.
+    constexpr qint64 maxUnconfirmedGapMs = 5 * 60 * 1000;
+    std::erase_if(rows, [&](const auto &row) {
+        const auto source = row.value("source").toString();
+        if (!source.isEmpty() && source.compare(channel, Qt::CaseInsensitive) != 0)
+            return true;
+        const auto at = time(row).toMSecsSinceEpoch();
+        const auto after = std::ranges::lower_bound(chat, at, {}, &ChatStamp::at);
+        if (after != chat.end() && after->at == at)
+            return false;
+        if (after == chat.begin() || after == chat.end())
+            return true;
+        const auto before = std::prev(after);
+        if (after->at - before->at >= maxUnconfirmedGapMs)
+            return true;
+        return std::ranges::any_of(disconnects, [&](const auto &gap) {
+            return gap.first < at && at < gap.second &&
+                   (before->at < gap.first || after->at > gap.second ||
+                    !before->recovered || !after->recovered);
+        });
+    });
+}
+
+inline std::vector<QJsonObject> missingRecords(
+    const std::vector<QJsonObject> &rows,
+    const std::vector<MessagePtr> &snapshot)
+{
+    QSet<QString> ids;
+    QHash<QString, std::vector<MessagePtr>> punishments;
+    for (const auto &message : snapshot)
+    {
+        if (!message->id.isEmpty())
+            ids.insert(message->id);
+        if (message->flags.has(MessageFlag::Timeout) &&
+            !message->timeoutUserID.isEmpty())
+            punishments[message->timeoutUserID].push_back(message);
+    }
+
+    QSet<const Message *> matched;
+    QHash<QString, std::vector<QJsonObject>> confirmed;
+    std::vector<QJsonObject> missing;
+    for (const auto &row : rows)
+    {
+        const auto id = row.value("id").toString();
+        const auto notice = punishmentNotice(row);
+        const auto target = row.value("targetId").toString();
+        if (notice != Message::ChannelNotice::None)
+        {
+            const auto stamp = time(row);
+            const auto source = row.value("source").toString();
+            const auto &candidates = punishments[target];
+            const auto represented = std::find_if(
+                candidates.begin(), candidates.end(),
+                [&](const auto &message) {
+                    if (message->id == id)
+                        return true;
+                    return !matched.contains(message.get()) &&
+                        message->channelNotice == notice &&
+                        message->serverReceivedTime.isValid() &&
+                        message->flags.has(MessageFlag::SharedMessage) == !source.isEmpty() &&
+                        (source.isEmpty() || message->channelName.compare(source, Qt::CaseInsensitive) == 0) &&
+                        std::abs(stamp.msecsTo(message->serverReceivedTime)) <= 2500;
+                });
+            if (represented != candidates.end())
+                matched.insert(represented->get());
+
+            if (id.startsWith(QStringLiteral("eventsub-action:")))
+                confirmed[target].push_back(row);
+            if (represented != candidates.end())
+                continue;
+        }
+        if (!ids.contains(id))
+            missing.push_back(row);
+    }
+
+    // Twitch's actor backfill can save the same sanction under a second ID.
+    // Prefer the actual EventSub observation if both sources describe it.
+    std::erase_if(missing, [&](const auto &row) {
+        if (!row.value("id").toString().startsWith(QStringLiteral("twitch-modlog:")))
+            return false;
+        const auto it = confirmed.constFind(row.value("targetId").toString());
+        return it != confirmed.cend() &&
+            std::ranges::any_of(*it, [&](const auto &other) {
+                return punishmentNotice(row) == punishmentNotice(other) &&
+                    row.value("source") == other.value("source") &&
+                    std::abs(time(row).msecsTo(time(other))) <= 2500;
+            });
+    });
+    return missing;
 }
 
 inline QString missingKind(const Message &message)

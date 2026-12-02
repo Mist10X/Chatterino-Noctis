@@ -8,6 +8,7 @@
 #include "singletons/Theme.hpp"
 #include "widgets/helper/ChannelAvatarLabel.hpp"
 #include "widgets/helper/UsercardChrome.hpp"
+#include "util/Twitch.hpp"
 
 #include <QButtonGroup>
 #include <QFrame>
@@ -209,9 +210,17 @@ void UsercardRolesPage::setTarget(const QString &userId, const QString &)
 
 void UsercardRolesPage::setActive(bool active)
 {
+    const bool reopening = active && !this->active_;
     this->active_ = active;
     if (active)
     {
+        // A 404 can also mean the account has not yet been indexed. Retry only
+        // on a later deliberate visit, never continuously in the background.
+        if (reopening && this->unavailableAt_.isValid() && this->unavailableAt_.hasExpired(60000))
+        {
+            this->retryUnavailable();
+            return;
+        }
         this->ensureLoaded();
     }
 }
@@ -239,13 +248,17 @@ void UsercardRolesPage::setScale(float scale)
     }
 }
 
-void UsercardRolesPage::resetLists()
+void UsercardRolesPage::resetLists(bool preserveSelection)
 {
     // Results for a previously selected card identity are discarded.
     ++this->generation_;
     this->lists_ = {};
-    this->past_ = false;
-    this->kind_ = Kind::Moderator;
+    this->unavailableAt_.invalidate();
+    if (!preserveSelection)
+    {
+        this->past_ = false;
+        this->kind_ = Kind::Moderator;
+    }
     this->renderedIndex_ = -1;
     this->updateControls();
 }
@@ -264,6 +277,9 @@ void UsercardRolesPage::ensureLoaded()
         }
         return;
     }
+    if (this->lists_[0].state == State::Loading || this->lists_[0].state == State::Unavailable ||
+        this->lists_[0].state == State::Error)
+        return;
     for (const auto kind : {Kind::Moderator, Kind::Vip})
     {
         if (this->lists_[index(true, kind)].state == State::Idle)
@@ -273,7 +289,7 @@ void UsercardRolesPage::ensureLoaded()
     }
 }
 
-void UsercardRolesPage::requestCurrent()
+void UsercardRolesPage::requestCurrent(bool refresh)
 {
     auto &mods = this->lists_[0];
     auto &vips = this->lists_[1];
@@ -300,8 +316,20 @@ void UsercardRolesPage::requestCurrent()
             }
             this->finishPage(0, result, std::move(roles.moderators));
             this->finishPage(1, result, std::move(roles.vips));
+            if (result == Result::Error)
+            {
+                for (auto i : {2, 3})
+                    if (!this->lists_[i].loaded) this->lists_[i].state = State::Error;
+            }
+            else if (result == Result::Ok)
+            {
+                for (auto i : {2, 3})
+                    if (!this->lists_[i].loaded && this->lists_[i].state == State::Error)
+                        this->lists_[i].state = State::Idle;
+            }
             this->updateControls();
-        });
+            if (result == Result::Ok) this->ensureLoaded();
+        }, refresh);
 }
 
 void UsercardRolesPage::requestPage(bool past, Kind kind)
@@ -337,7 +365,11 @@ void UsercardRolesPage::requestPage(bool past, Kind kind)
 void UsercardRolesPage::retry()
 {
     const auto &state = this->lists_[this->selectedIndex()];
-    if (!this->past_ && !state.loaded)
+    if (state.state == State::Unavailable)
+    {
+        this->retryUnavailable();
+    }
+    else if ((!this->past_ && !state.loaded) || (!state.loaded && this->lists_[0].state == State::Error))
     {
         this->requestCurrent();
     }
@@ -347,12 +379,23 @@ void UsercardRolesPage::retry()
     }
 }
 
+void UsercardRolesPage::retryUnavailable()
+{
+    if (!this->active_ || !this->networkEnabled_ || this->userId_.isEmpty()) return;
+    this->resetLists(true);
+    // Ask the same canonical public profile by UID. No alternative lookup of
+    // a non-public identity, and no reconstruction from channel lists.
+    this->requestCurrent(true);
+}
+
 void UsercardRolesPage::unavailable()
 {
     // The service deliberately uses the same response for unknown and
-    // non-public identities. Drop loaded rows and don't try another lookup.
+    // non-public identities. Drop loaded rows and permit only a later retry
+    // of the canonical public API, not an alternative lookup.
     ++this->generation_;
     this->lists_ = {};
+    this->unavailableAt_.start();
     for (auto &state : this->lists_)
     {
         state.state = State::Unavailable;
@@ -417,7 +460,7 @@ void UsercardRolesPage::updateControls()
     {
         status = uiText("Waiting for Twitch user ID…");
     }
-    else if (state.state == State::Loading)
+    else if (state.state == State::Loading || (this->past_ && this->lists_[0].state == State::Loading))
     {
         status = uiText("Loading roles…");
     }
@@ -439,7 +482,7 @@ void UsercardRolesPage::updateControls()
     this->source_->setText(this->past_ ? uiText("moddex · removed roles since August 2026")
                                         : uiText("moddex · indexed channels"));
     this->moreButton_->setVisible(state.state == State::Ready && state.page.hasMore);
-    this->retryButton_->setVisible(state.state == State::Error);
+    this->retryButton_->setVisible(state.state == State::Error || state.state == State::Unavailable);
     this->renderRows();
 }
 
@@ -478,7 +521,7 @@ void UsercardRolesPage::addRow(const moddex::Role &role)
     auto *lines = new QVBoxLayout(details);
     lines->setContentsMargins(0, 0, 0, 0);
     lines->setSpacing(qRound(2 * this->scale_));
-    auto *channel = plainLabel(role.displayName.isEmpty() ? role.login : role.displayName,
+    auto *channel = plainLabel(twitchNameForList(role.login, role.displayName),
                                "usercardRoleChannel", details);
     channel->setProperty("channelLogin", role.login);
     channel->setFont(getApp()->getFonts()->getFont(FontStyle::ChatMedium, this->scale_));

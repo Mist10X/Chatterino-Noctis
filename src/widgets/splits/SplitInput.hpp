@@ -277,6 +277,7 @@ protected:
         QLabel *sendWaitStatus;
         QHBoxLayout *buttonsRow;
         ChannelPointsLabel *channelPointsLabel;
+        SvgButton *chatModesButton;
         SvgButton *predictionButton;
         SvgButton *pollButton;
         SvgButton *badgeButton;

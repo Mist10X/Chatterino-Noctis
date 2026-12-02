@@ -43,20 +43,15 @@ namespace chatterino {
 class Args;
 class Modes;
 
-#ifdef Q_OS_WIN32
-// The look of Chatterino Noctis: its bundled Montserrat, semi-bold
-#    define DEFAULT_FONT_FAMILY "Noctis Montserrat"
+// The bundled Noctis typeface is available on every desktop platform.
+#define DEFAULT_FONT_FAMILY "Noctis Montserrat"
+#define DEFAULT_FONT_WEIGHT QFont::DemiBold
+#if defined(Q_OS_WIN32)
 #    define DEFAULT_FONT_SIZE 10
-#    define DEFAULT_FONT_WEIGHT QFont::DemiBold
+#elif defined(Q_OS_MACOS)
+#    define DEFAULT_FONT_SIZE 12
 #else
-#    ifdef Q_OS_MACOS
-#        define DEFAULT_FONT_FAMILY "Helvetica Neue"
-#        define DEFAULT_FONT_SIZE 12
-#    else
-#        define DEFAULT_FONT_FAMILY "Arial"
-#        define DEFAULT_FONT_SIZE 11
-#    endif
-#    define DEFAULT_FONT_WEIGHT QFont::Normal
+#    define DEFAULT_FONT_SIZE 11
 #endif
 
 void _actuallyRegisterSetting(
@@ -1528,6 +1523,8 @@ private:
         "/misc/settingsVersion",
         0,
     };
+    BoolSetting noctisFontDefaultsApplied = {
+        "/misc/noctisFontDefaultsApplied", false};
     BoolSetting noctisThemeIrcDefaultsApplied = {
         "/misc/noctisThemeIrcDefaultsApplied", false};
     BoolSetting noctisThemeMigrated = {

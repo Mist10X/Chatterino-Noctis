@@ -31,6 +31,8 @@ QRegularExpression twitchUserLoginRegexp();
 
 QRegularExpression twitchUserNameRegexp();
 
+QString twitchNameForList(QStringView login, QStringView displayName);
+
 void cleanHelixColorName(QString &color);
 
 QString helixColorDisplayHex(const QString &helixColorName);

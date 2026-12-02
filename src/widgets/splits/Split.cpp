@@ -35,6 +35,7 @@
 #include "widgets/dialogs/RewardQueueDialog.hpp"
 #include "widgets/dialogs/SelectChannelDialog.hpp"
 #include "widgets/dialogs/SelectChannelFiltersDialog.hpp"
+#include "widgets/dialogs/StreamStatsDialog.hpp"
 #include "widgets/dialogs/UserInfoPopup.hpp"
 #include "widgets/helper/ChannelView.hpp"
 #include "widgets/helper/DebugPopup.hpp"
@@ -69,6 +70,7 @@
 #include <QMimeData>
 #include <QMovie>
 #include <QPainter>
+#include <QPushButton>
 #include <QSet>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -112,6 +114,68 @@ bool shouldUseColdTwitchFeatureDelay()
     return twitchStartupTimer().elapsed() <
            DEFERRED_TWITCH_FEATURE_REFRESH_DELAY_MS;
 }
+
+class StreamEndNotice : public QWidget
+{
+public:
+    using QWidget::QWidget;
+
+    void setAppearance(const QColor &surface, const QColor &accent, qreal scale)
+    {
+        this->surface_ = surface;
+        this->accent_ = accent;
+        this->scale_ = scale;
+        this->update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const auto bounds = QRectF(this->rect()).adjusted(2, 1, -2, -1);
+        auto tint = this->accent_;
+        tint.setAlphaF(.13F);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(this->surface_);
+        const auto radius = 8 * this->scale_;
+        painter.drawRoundedRect(bounds, radius, radius);
+        painter.setBrush(tint);
+        painter.drawRoundedRect(bounds, radius, radius);
+        painter.setBrush(this->accent_);
+        const auto mark = 3 * this->scale_;
+        painter.drawRoundedRect(QRectF(bounds.left() + 6 * this->scale_,
+                                     bounds.center().y() - 7 * this->scale_,
+                                     mark, 14 * this->scale_),
+                                mark / 2, mark / 2);
+    }
+
+private:
+    QColor surface_;
+    QColor accent_;
+    qreal scale_ = 1;
+};
+
+class StreamEndDismissButton : public QPushButton
+{
+public:
+    using QPushButton::QPushButton;
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        auto color = this->palette().color(QPalette::ButtonText);
+        color.setAlphaF(this->isDown() || this->underMouse() || this->hasFocus() ? 1.F : .76F);
+        const auto size = qreal(this->height()) / 26.0;
+        painter.setPen(QPen(color, 1.65 * size, Qt::SolidLine, Qt::RoundCap));
+        const auto center = QRectF(this->rect()).center();
+        const auto half = 4.5 * size;
+        painter.drawLine(center + QPointF(-half, -half), center + QPointF(half, half));
+        painter.drawLine(center + QPointF(-half, half), center + QPointF(half, -half));
+    }
+};
 
 void showTutorialVideo(QWidget *parent, const QString &source,
                        const QString &title, const QString &description)
@@ -175,6 +239,7 @@ Split::Split(QWidget *parent)
     this->bSignals_.emplace_back(
         getApp()->getAccounts()->twitch.currentUserChanged.connect([this] {
             this->updateInputPlaceholder();
+            this->refreshModerationMode();
             this->deferredTwitchForcePersonalRefresh_ = true;
             this->scheduleDeferredTwitchRefresh(true);
         }));
@@ -1238,6 +1303,7 @@ void Split::joinChannelInNewTab(const ChannelPtr &channel)
 void Split::refreshModerationMode()
 {
     this->header_->updateIcons();
+    this->input_->updateActionRowCompactness();
     this->view_->queueLayout();
 }
 
@@ -2094,6 +2160,10 @@ void Split::setChannel(IndirectChannel newChannel)
 
     if (mc)
     {
+        for (const auto &child : mc->channels())
+        {
+            ChannelStats::attach(child.channel);
+        }
         this->channelSignalHolder_.managedConnect(
             mc->activeChannelChanged, [this] {
                 this->updateInputPlaceholder();
@@ -2271,6 +2341,7 @@ void Split::updateChannelConnections()
     this->roomModeChangedConnection_.disconnect();
     this->sendWaitConnection_ = pajlada::Signals::ScopedConnection{};
     this->sharedChatConnection_ = pajlada::Signals::ScopedConnection{};
+    this->streamEndNoticeConnection_ = pajlada::Signals::ScopedConnection{};
     this->getInput().setSendWaitStatus({});
 
     auto *channel = this->channel_.get().get();
@@ -2287,6 +2358,9 @@ void Split::updateChannelConnections()
     auto *kc = dynamic_cast<KickChannel *>(channel);
     if (tc)
     {
+        this->streamEndNoticeConnection_ = tc->streamStatusChanged.connect([this] {
+            this->updateStreamEndNotice();
+        });
         this->usermodeChangedConnection_ = tc->userStateChanged.connect([this] {
             this->header_->updateIcons();
             this->header_->updateRoomModes();
@@ -2322,6 +2396,89 @@ void Split::updateChannelConnections()
                 this->getInput().setSendWaitStatus(text);
             });
     }
+    this->updateStreamEndNotice();
+}
+
+void Split::updateStreamEndNotice()
+{
+    const auto channel = this->getSelectedChannel();
+    const auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
+    const auto data = twitch && !twitch->isLive()
+        ? ChannelStats::get(channel->getName(), twitch->isAnonymous())
+        : ChannelStatsData{};
+    if (!data.streamEnded.isValid() || data.endNoticeDismissed)
+    {
+        if (this->streamEndNotice_)
+        {
+            this->streamEndNotice_->hide();
+        }
+        return;
+    }
+    if (!this->streamEndNotice_)
+    {
+        auto *notice = new StreamEndNotice(this);
+        this->streamEndNotice_ = notice;
+        notice->setObjectName(QStringLiteral("NoctisStreamEndNotice"));
+        auto *layout = new QHBoxLayout(notice);
+        auto *title = new QLabel(uiText("The stream has ended"), notice);
+        title->setWordWrap(true);
+        auto *close = new StreamEndDismissButton(notice);
+        close->setObjectName(QStringLiteral("NoctisDismissStreamEndNotice"));
+        close->setAccessibleName(uiText("Dismiss"));
+        close->setToolTip(uiText("Dismiss"));
+        close->setCursor(Qt::PointingHandCursor);
+        auto *action = new QPushButton(uiText("Chat statistics"), notice);
+        action->setObjectName(QStringLiteral("NoctisOpenFinishedStreamStats"));
+        action->setCursor(Qt::PointingHandCursor);
+        layout->addWidget(title, 1);
+        layout->addWidget(action, 0, Qt::AlignVCenter);
+        layout->addWidget(close, 0, Qt::AlignVCenter);
+        this->vbox_->insertWidget(this->vbox_->indexOf(this->input_), notice);
+        QObject::connect(close, &QPushButton::clicked, this, [this] {
+            const auto selected = this->getSelectedChannel();
+            if (const auto *tc = dynamic_cast<TwitchChannel *>(selected.get()))
+            {
+                ChannelStats::dismissEndNotice(tc->getName(), tc->isAnonymous());
+            }
+        });
+        QObject::connect(action, &QPushButton::clicked, this, [this] {
+            const auto selected = this->getSelectedChannel();
+            if (const auto *tc = dynamic_cast<TwitchChannel *>(selected.get()))
+            {
+                showStreamStatsDialog(this->window(), tc->getName(), tc->isAnonymous());
+            }
+        });
+        const auto restyle = [this, notice, layout, title, action, close] {
+            const auto scale = this->scale();
+            const auto accent = this->theme->accent;
+            const auto surface = this->theme->splits.input.background;
+            const auto text = this->theme->splits.input.text;
+            notice->setAppearance(surface, accent, scale);
+            layout->setContentsMargins(qRound(19 * scale), qRound(5 * scale),
+                                       qRound(6 * scale), qRound(5 * scale));
+            layout->setSpacing(qRound(8 * scale));
+            const auto fonts = getApp()->getFonts();
+            title->setFont(fonts->getFont(FontStyle::ChatMediumBold, scale));
+            title->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(text.name()));
+            action->setFont(fonts->getFont(FontStyle::ChatMedium, scale));
+            action->setStyleSheet(QStringLiteral(
+                "QPushButton { color: %1; background: %2; border: 0; border-radius: %3px; padding: %4px %5px; }"
+                "QPushButton:hover, QPushButton:focus { background: %6; color: %2; }")
+                .arg(text.name(), surface.name()).arg(qRound(6 * scale)).arg(qRound(4 * scale))
+                .arg(qRound(9 * scale)).arg(accent.name()));
+            auto palette = close->palette();
+            palette.setColor(QPalette::ButtonText, text);
+            close->setPalette(palette);
+            const auto hitSize = qRound(26 * scale);
+            close->setFixedSize(hitSize, hitSize);
+            close->update();
+        };
+        restyle();
+        this->signalHolder_.managedConnect(this->theme->updated, restyle);
+        this->signalHolder_.managedConnect(getApp()->getFonts()->fontChanged, restyle);
+        this->signalHolder_.managedConnect(this->scaleChanged, [restyle](float) { restyle(); });
+    }
+    this->streamEndNotice_->show();
 }
 
 void Split::setModerationMode(bool value)
@@ -2834,11 +2991,6 @@ void Split::openChatterList()
         }
     }
 
-    const auto chatterListWidth = static_cast<int>(this->width() * 0.5);
-    const auto chatterListHeight =
-        this->height() - this->header_->height() -
-        (this->input_ != nullptr ? this->input_->height() : 0);
-
     auto *chatterDock = new ChatterListWidget(std::move(channel), this);
 
     QObject::connect(chatterDock, &ChatterListWidget::userClicked, this,
@@ -2852,7 +3004,7 @@ void Split::openChatterList()
                                                         channelName);
                      });
 
-    chatterDock->resize(chatterListWidth, chatterListHeight);
+    chatterDock->resize(QSize(460, 520) * this->scale());
     widgets::showAndMoveWindowTo(
         chatterDock, this->mapToGlobal(QPoint{0, this->header_->height()}),
         widgets::BoundsChecking::CursorPosition);

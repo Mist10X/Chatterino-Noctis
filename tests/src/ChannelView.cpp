@@ -14,6 +14,7 @@
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "providers/repetitions/RepeatedMessageDetector.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
 #include "util/VectorMessageSink.hpp"
 #include "common/Channel.hpp"
@@ -119,17 +120,151 @@ TEST(ChannelViewTest, TwitchUsercardCountsAreAuthoritativeOrUnavailable)
     EXPECT_EQ(counts->timeouts, 0);
     auto emptyPage = connection(0, false);
     emptyPage["count"] = QJsonValue::Null;
-    EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(response(emptyPage, zero)));
+    counts = TwitchGql::parseUsercardModerationCounts(response(emptyPage, zero));
+    ASSERT_TRUE(counts);
+    EXPECT_FALSE(counts->bans);
+    EXPECT_EQ(counts->timeouts, 0);
     emptyPage["edges"] = QJsonArray{};
     counts = TwitchGql::parseUsercardModerationCounts(response(emptyPage, emptyPage));
     ASSERT_TRUE(counts);
     EXPECT_EQ(counts->bans, 0);
     EXPECT_EQ(counts->timeouts, 0);
-    EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(
-        response({{"__typename", "ModLogsTargetedActionsError"}}, connection(0, false))));
-    EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(
-        response(connection(-1, false), connection(0, false))));
+    counts = TwitchGql::parseUsercardModerationCounts(
+        response({{"__typename", "ModLogsTargetedActionsError"}}, connection(0, false)));
+    ASSERT_TRUE(counts);
+    EXPECT_FALSE(counts->bans);
+    EXPECT_EQ(counts->timeouts, 0);
+    counts = TwitchGql::parseUsercardModerationCounts(
+        response(connection(-1, false), connection(0, false)));
+    ASSERT_TRUE(counts);
+    EXPECT_FALSE(counts->bans);
+    EXPECT_EQ(counts->timeouts, 0);
+    EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(response({}, {})));
     EXPECT_FALSE(TwitchGql::parseUsercardModerationCounts(QJsonObject{}));
+}
+
+TEST(ChannelViewTest, TwitchUsercardMessageCountUsesOnlyAuthorizedConnectionData)
+{
+    const auto response = [](QJsonObject messages) {
+        return QJsonObject{{"data", QJsonObject{{"viewerCardModLogs",
+            QJsonObject{{"messages", messages}}}}}};
+    };
+    QJsonObject connection{{"__typename", "ViewerCardModLogsMessagesConnection"},
+        {"count", 42}};
+    auto count = TwitchGql::parseUsercardMessageCount(response(connection), "1001");
+    ASSERT_TRUE(count && count->count);
+    EXPECT_EQ(*count->count, 42);
+    connection["count"] = 0;
+    count = TwitchGql::parseUsercardMessageCount(response(connection), "1001");
+    ASSERT_TRUE(count && count->count);
+    EXPECT_EQ(*count->count, 0);
+    connection.remove("count");
+    EXPECT_FALSE(TwitchGql::parseUsercardMessageCount(response(connection), "1001"));
+    connection["edges"] = QJsonArray{};
+    connection["pageInfo"] = QJsonObject{{"hasNextPage", false}};
+    count = TwitchGql::parseUsercardMessageCount(response(connection), "1001");
+    ASSERT_TRUE(count && count->count);
+    EXPECT_EQ(*count->count, 0);
+    const auto row = [](QString type, QString id, QString uid) {
+        return QJsonObject{{"node", QJsonObject{{"__typename", type}, {"id", id},
+            {"sender", QJsonObject{{"id", uid}}}}}};
+    };
+    connection["edges"] = QJsonArray{row("ViewerCardModLogsChatMessage", "a", "1001"),
+        row("ViewerCardModLogsChatMessage", "a", "1001"),
+        row("ViewerCardModLogsChatMessage", "b", "1001"),
+        row("ViewerCardModLogsChatMessage", "foreign", "1002"),
+        row("ViewerCardModLogsCaughtMessage", "held", "1001")};
+    count = TwitchGql::parseUsercardMessageCount(response(connection), "1001");
+    ASSERT_TRUE(count);
+    EXPECT_FALSE(count->count);
+    EXPECT_EQ(count->ids.size(), 2);
+    EXPECT_TRUE(count->ids.contains("a"));
+    EXPECT_TRUE(count->ids.contains("b"));
+    connection["__typename"] = "ViewerCardModLogsMessagesError";
+    EXPECT_FALSE(TwitchGql::parseUsercardMessageCount(response(connection), "1001"));
+    EXPECT_FALSE(TwitchGql::parseUsercardMessageCount(QJsonObject{}, "1001"));
+}
+
+TEST(ChannelViewTest, TwitchUsercardHistoryRejectsDeniedMalformedAndStalledPages)
+{
+    const auto response = [](QJsonObject messages) {
+        return QJsonObject{{"data", QJsonObject{{"viewerCardModLogs",
+            QJsonObject{{"messages", messages}}}}}};
+    };
+    const auto row = [](QString id, QString uid, QString type = "ViewerCardModLogsChatMessage") {
+        return QJsonObject{{"cursor", id + "-cursor"},
+            {"node", QJsonObject{{"__typename", type}, {"id", id},
+                {"sentAt", "2026-11-29T12:00:00Z"},
+                {"sender", QJsonObject{{"id", uid}, {"login", "viewer"}}},
+                {"content", QJsonObject{{"text", "fixture"}}}}}};
+    };
+    QJsonObject connection{{"__typename", "ViewerCardModLogsMessagesConnection"},
+        {"edges", QJsonArray{}}, {"pageInfo", QJsonObject{{"hasNextPage", false}}}};
+    auto page = TwitchGql::parseUsercardMessagePage(response(connection), "1001", {});
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(page->messages.isEmpty());
+    EXPECT_FALSE(page->hasNextPage);
+    connection["edges"] = QJsonArray{row("a", "1001"),
+        row("held", "1001", "ViewerCardModLogsCaughtMessage"),
+        row("action", "1001", "ViewerCardModLogsModActionsMessage")};
+    connection["pageInfo"] = QJsonObject{{"hasNextPage", true}};
+    page = TwitchGql::parseUsercardMessagePage(response(connection), "1001", {});
+    ASSERT_TRUE(page);
+    EXPECT_EQ(page->messages.size(), 1);
+    EXPECT_EQ(page->messages.front().id, "a");
+    EXPECT_EQ(page->nextCursor, "action-cursor"); // omitted rows still advance
+    EXPECT_TRUE(page->hasNextPage);
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePage(response(connection), "1001", "action-cursor"));
+    connection["edges"] = QJsonArray{row("foreign", "1002")};
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePage(response(connection), "1001", {}));
+    connection["edges"] = QJsonArray{};
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePage(response(connection), "1001", {}));
+    connection.remove("pageInfo");
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePage(response(connection), "1001", {}));
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePage(response({{"__typename", "ViewerCardModLogsMessagesError"}}), "1001", {}));
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePage(QJsonObject{}, "1001", {}));
+}
+
+TEST(ChannelViewTest, TwitchUsercardRestrictionDistinguishesActiveTimeoutAndPermanentBan)
+{
+    const auto response = [](QJsonValue value) {
+        return QJsonObject{{"data", QJsonObject{{"chatRoomBanStatus", value}}}};
+    };
+    const auto now = QDateTime::fromString("2026-11-29T12:05:00Z", Qt::ISODate);
+    const auto expiry = QDateTime::fromString("2026-11-29T12:10:00Z", Qt::ISODate);
+    const auto record = QJsonObject{{"createdAt", "2026-11-29T12:00:00Z"},
+                                   {"expiresAt", "2026-11-29T12:10:00Z"}};
+    auto status = TwitchGql::parseChatRestrictionStatus(response(record), now);
+    ASSERT_TRUE(status);
+    EXPECT_FALSE(status->permanentlyBanned);
+    EXPECT_EQ(status->timeoutExpiresAt, expiry);
+    status = TwitchGql::parseChatRestrictionStatus(response(record), expiry.addSecs(1));
+    ASSERT_TRUE(status);
+    EXPECT_FALSE(status->timeoutExpiresAt.isValid());
+    status = TwitchGql::parseChatRestrictionStatus(response(QJsonObject{
+        {"createdAt", "2026-11-29T12:00:00Z"}, {"expiresAt", QJsonValue::Null}}), now);
+    ASSERT_TRUE(status);
+    EXPECT_TRUE(status->permanentlyBanned);
+    EXPECT_FALSE(TwitchGql::parseChatRestrictionStatus(response(QJsonObject{
+        {"createdAt", "2026-11-29T12:00:00Z"}, {"expiresAt", "invalid"}}), now));
+    EXPECT_FALSE(TwitchGql::parseChatRestrictionStatus(response(QJsonObject{}), now));
+}
+
+TEST(ChannelViewTest, TwitchFollowLookupRejectsAggregateOnlyOrWrongIdentity)
+{
+    using Response = HelixGetChannelFollowersResponse;
+    EXPECT_TRUE(Response::parse(QJsonObject{{"total", 5}}, {}));
+    EXPECT_FALSE(Response::parse(QJsonObject{{"total", 5}}, "1001"));
+    const auto empty = Response::parse(QJsonObject{{"total", 0}, {"data", QJsonArray{}}}, "1001");
+    ASSERT_TRUE(empty);
+    EXPECT_FALSE(empty->specifiedFollower);
+    const QJsonObject row{{"user_id", "1001"}, {"user_login", "viewer"},
+                          {"followed_at", "2026-11-29T12:00:00Z"}};
+    const auto found = Response::parse(QJsonObject{{"total", 1}, {"data", QJsonArray{row}}}, "1001");
+    ASSERT_TRUE(found && found->specifiedFollower);
+    EXPECT_EQ(found->specifiedFollower->userId, "1001");
+    EXPECT_FALSE(Response::parse(QJsonObject{{"total", 1}, {"data", QJsonArray{row}}}, "1002"));
+    EXPECT_FALSE(Response::parse(QJsonObject{{"total", 1}, {"data", QJsonArray{QJsonObject{{"user_id", "1001"}}}}}, "1001"));
 }
 
 TEST(ChannelViewTest, TwitchPermanentBanStatusIsAuthoritative)
