@@ -2,6 +2,7 @@
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
+#include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/ModeratorModule.hpp"
 #include "providers/twitch/ModeratorReplyFeatures.hpp"
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
@@ -183,7 +184,7 @@ void openModeratorHelp(QDialog &parent, const QFont &font)
     add(uiText("Question variants"), uiText("Write each alternative on a separate line. Any one matching line is enough; words from different lines are not mixed. Only one reply is selected: full match first, then the shortest matching phrase, then the most specific word set. Identical variants or reordered identical word sets are marked as conflicts."));
     add(uiText("Reply variables"), uiText("{game} — current category name.\n{game_time} — time in the current uninterrupted category segment.\n{game_since} — local time when that segment began.\n{game_total} — total time in this category during the current stream, including earlier visits.\n{timer} — elapsed time of the channel's manual timer."));
     add(uiText("Manual timer"), uiText("Choose the channel and start the timer now, a specified number of minutes ago, or from a specific date and time. It survives restarting Noctis. Use it for activities such as watching a movie without changing category. Stop it when the activity ends."));
-    add(uiText("When replies are sent"), uiText("Category variables do not trigger replies while offline or in Just Chatting. The manual timer requires a live stream and a running timer. If category history has a gap, unknown times are displayed as unknown. Replies are sent only on verified moderator channels; the configured channel pause, account-wide anti-flood and Twitch limits still apply. Duplicate events are never sent again."));
+    add(uiText("When replies are sent"), uiText("Category variables do not trigger replies while offline or in Just Chatting. The manual timer requires a live stream and a running timer. Category timers use saved observations and resume after a restart. Replies are sent only on verified moderator channels; the configured channel pause, account-wide anti-flood and Twitch limits still apply. Duplicate events are never sent again."));
     sections->addStretch();
     scroll->setWidget(content);
     layout->addWidget(scroll, 1);
@@ -277,6 +278,35 @@ struct ModeratorAutoReplies::Impl {
         }
         return confirmed;
     }
+    QDir categoryDirectory() const
+    {
+        return moderator::categoryDirectory(getApp()->getPaths().settingsDirectory, this->account);
+    }
+
+    std::optional<QString> expand(TwitchChannel &channel, const QString &reply)
+    {
+        const auto status = channel.accessStreamStatus();
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        moderator::CategoryState category;
+        const auto uid = channel.roomId();
+        if (status->live && moderator::hasCategoryTokens(reply) && moderator::validUserId(uid))
+        {
+            // Load the existing account history even if access was confirmed
+            // after Twitch delivered its first poll in this process.
+            auto saved = this->categoryStates.find(uid);
+            if (saved == this->categoryStates.end())
+            {
+                auto fromDisk = getApp()->isTest() ? moderator::CategoryState{}
+                    : moderator::readCategory(this->categoryDirectory().filePath(uid + ".json"));
+                saved = this->categoryStates.insert(uid, std::move(fromDisk));
+            }
+            category = moderator::categoryForReply(*saved, categorytracker::states().value(uid),
+                status->streamId, status->gameId, now);
+        }
+        return moderator::expandReply(reply, status->live, status->streamId,
+            status->gameId, status->game, category, this->manualTimers.value(channel.getName()), now);
+    }
+
     void loadRules()
     {
         rules.clear();
@@ -600,8 +630,7 @@ void ModeratorAutoReplies::observeStream(TwitchChannel &channel)
         s.categoryStates[uid].observe(status.streamId, status.gameId, status.game, start, now);
     else
     {
-        const QDir dir(QDir(getApp()->getPaths().settingsDirectory).filePath("moderator-categories-" + s.account));
-        s.categoryStates[uid] = moderator::observeCategoryFile(dir, uid, status.streamId,
+        s.categoryStates[uid] = moderator::observeCategoryFile(s.categoryDirectory(), uid, status.streamId,
             status.gameId, status.game, start, now);
     }
 }
@@ -655,10 +684,7 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         auto output = original.trimmed();
         if (output.contains(u'{'))
         {
-            const auto status = channel.accessStreamStatus();
-            auto expanded = moderator::expandReply(output, status->live, status->streamId,
-                status->gameId, status->game, s.categoryStates.value(channel.roomId()),
-                s.manualTimers.value(channel.getName()), QDateTime::currentSecsSinceEpoch());
+            auto expanded = s.expand(channel, output);
             if (!expanded) return;
             output = *expanded;
         }
@@ -679,13 +705,8 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
                 state.policy->revision != revision) return false;
             const auto *configured = findRepeat(state, name, *invocation);
             if (!configured || configured->reply != original) return false;
-            if (original.contains(u'{'))
-            {
-                const auto status = live->accessStreamStatus();
-                if (!moderator::expandReply(original, status->live, status->streamId,
-                    status->gameId, status->game, state.categoryStates.value(room),
-                    state.manualTimers.value(name), QDateTime::currentSecsSinceEpoch())) return false;
-            }
+            if (original.contains(u'{') && !state.expand(*live, original))
+                return false;
             const auto &restriction = live->ownRestrictionOf(uid);
             using Restriction = TwitchChannel::OwnRestriction::Kind;
             if (restriction.kind == Restriction::Banned || (restriction.kind == Restriction::TimedOut &&
@@ -719,10 +740,7 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     auto reply = candidates.at(*matched)->reply.trimmed();
     if (reply.contains(u'{'))
     {
-        const auto status = channel.accessStreamStatus();
-        auto expanded = moderator::expandReply(reply, status->live, status->streamId,
-            status->gameId, status->game, s.categoryStates.value(channel.roomId()),
-            s.manualTimers.value(channel.getName()), QDateTime::currentSecsSinceEpoch());
+        auto expanded = s.expand(channel, reply);
         if (!expanded) return;
         reply = *expanded;
     }
@@ -935,7 +953,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
     }
     rolesRow->addStretch();
     options->addLayout(rolesRow);
-    auto *trackingHelp = new QLabel(uiText("Category observations are saved across restarts. If a long gap prevents confirming the elapsed time, it is shown as unknown."), optionsPage);
+    auto *trackingHelp = new QLabel(uiText("Category timers use saved observations. If an observation is missing, timing starts with the first reading available."), optionsPage);
     trackingHelp->setObjectName("SecondaryText");
     trackingHelp->setWordWrap(true);
     options->addWidget(trackingHelp);

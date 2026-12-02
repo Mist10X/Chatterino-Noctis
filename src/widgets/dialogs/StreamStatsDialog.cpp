@@ -597,7 +597,7 @@ QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
         }
         else if (missed >= 60)
         {
-            addCategory(uiText("Category unknown"), durationText(missed));
+            addCategory(uiText("No category observations"), durationText(missed));
         }
         layout->addWidget(section(uiText("Stream categories"), box));
     }

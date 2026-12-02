@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common/UiLanguage.hpp"
+#include "providers/twitch/CategoryTrackerState.hpp"
 #include "providers/twitch/ModeratorModule.hpp"
 
 #include <IrcTagsRef>
@@ -127,6 +128,12 @@ struct CategoryState {
         return true;
     }
 
+    bool matches(const QString &streamId, const QString &categoryId, qint64 now) const
+    {
+        return stream == streamId && category == categoryId && since > 0 &&
+            seen >= since && now >= seen;
+    }
+
     QJsonObject encode() const
     {
         QJsonObject totals;
@@ -156,6 +163,11 @@ struct CategoryState {
     }
 };
 
+inline QDir categoryDirectory(const QString &settingsDirectory, const QString &account)
+{
+    return QDir(QDir(settingsDirectory).filePath("moderator-categories-" + account));
+}
+
 inline CategoryState readCategory(const QString &path)
 {
     QFile file(path);
@@ -180,6 +192,43 @@ inline CategoryState observeCategoryFile(const QDir &dir, const QString &channel
     return next;
 }
 
+inline categorytracker::State asRoomObservation(const CategoryState &saved)
+{
+    categorytracker::State state{
+        .stream = saved.stream, .category = saved.category,
+        .name = saved.name, .since = saved.since, .seen = saved.seen,
+        .lowerBound = saved.uncertainSegment, .uncertain = saved.uncertainTotal,
+        .completed = saved.completed};
+    if (!saved.name.isEmpty())
+        state.names.insert(saved.category, saved.name);
+    return state;
+}
+
+// The room's public observations include polls made before Mods could verify
+// the account and channel. Keep the saved Mods state if it has better coverage.
+inline CategoryState categoryForReply(const CategoryState &saved,
+    const categorytracker::State &observed, const QString &streamId,
+    const QString &categoryId, qint64 now)
+{
+    if (observed.stream != streamId || observed.category != categoryId ||
+        observed.since <= 0 || observed.seen < observed.since ||
+        now < observed.seen)
+        return saved;
+    auto combined = observed;
+    if (saved.matches(streamId, categoryId, now))
+        combined = categorytracker::recoverLegacyHistory(observed, asRoomObservation(saved));
+    return {.stream = combined.stream, .category = combined.category,
+            .name = combined.name, .since = combined.since, .seen = combined.seen,
+            .uncertainSegment = combined.lowerBound, .uncertainTotal = combined.uncertain,
+            .completed = combined.completed};
+}
+
+inline bool hasCategoryTokens(QStringView reply)
+{
+    return reply.contains(u"{game}") || reply.contains(u"{game_time}") ||
+        reply.contains(u"{game_since}") || reply.contains(u"{game_total}");
+}
+
 inline QString duration(qint64 seconds)
 {
     const auto minutes = std::max<qint64>(0, seconds / 60);
@@ -187,12 +236,16 @@ inline QString duration(qint64 seconds)
                          : uiText("%1 min").arg(minutes);
 }
 
+inline QString categoryDuration(qint64 seconds)
+{
+    return seconds < 60 ? uiText("%1 s").arg(seconds) : duration(seconds);
+}
+
 inline std::optional<QString> expandReply(QString reply, bool live,
     const QString &streamId, const QString &categoryId, const QString &name,
     const CategoryState &state, qint64 timerStart, qint64 now)
 {
-    const bool usesGame = reply.contains("{game}") || reply.contains("{game_time}") ||
-        reply.contains("{game_since}") || reply.contains("{game_total}");
+    const bool usesGame = hasCategoryTokens(reply);
     const bool usesTimer = reply.contains("{timer}");
     if (!usesGame && !usesTimer) return validReply(reply) ? std::optional<QString>(reply) : std::nullopt;
     if (!live && (usesGame || usesTimer)) return {};
@@ -202,14 +255,17 @@ inline std::optional<QString> expandReply(QString reply, bool live,
     if (usesTimer && (timerStart <= 0 || now < timerStart)) return {};
     // Replace the literal tokens in a single pass. Expansion never recursively
     // interprets category names as another token.
-    const bool known = live && state.stream == streamId && state.category == categoryId &&
-        state.since > 0 && now >= state.seen && now - state.seen <= 90;
+    const bool known = live && state.matches(streamId, categoryId, now);
     const auto unknown = uiText("unknown");
-    const auto playing = known ? now - state.since : 0;
-    const auto game = known && !state.name.isEmpty() ? state.name : unknown;
-    const auto time = known && !state.uncertainSegment ? duration(playing) : unknown;
-    const auto since = known && !state.uncertainSegment ? QDateTime::fromSecsSinceEpoch(state.since).toLocalTime().toString("HH:mm") : unknown;
-    const auto total = known && !state.uncertainTotal ? duration(playing + state.completed.value(state.category)) : unknown;
+    const auto game = !name.isEmpty() ? name : (known && !state.name.isEmpty() ? state.name : unknown);
+    const auto segmentStart = known ? state.since : now;
+    // Keep the last reading if the relevant observation stopped updating.
+    const auto cutoff = known && now - state.seen > 90 ? state.seen : now;
+    const auto playing = cutoff - segmentStart;
+    const auto completed = known ? state.completed.value(state.category) : 0;
+    const auto time = categoryDuration(playing);
+    const auto total = categoryDuration(playing + completed);
+    const auto since = QDateTime::fromSecsSinceEpoch(segmentStart).toLocalTime().toString("HH:mm");
     const std::array<std::pair<QStringView, QString>, 5> replacements{{
         {u"{game}", game}, {u"{game_time}", time}, {u"{game_since}", since},
         {u"{game_total}", total}, {u"{timer}", usesTimer ? duration(now - timerStart) : QString{}}}};

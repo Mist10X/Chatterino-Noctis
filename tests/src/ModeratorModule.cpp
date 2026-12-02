@@ -74,21 +74,153 @@ TEST(ModeratorReplyFeatures, CategorySegmentsSurviveRelaunchAndAccountIsolation)
     EXPECT_EQ(back.completed.value("10"), 55);
     auto reply = expandReply("{game} | {game_time} | {game_total} | {game_since}", true, "100", "10", "Game A", back, 0, streamStart + 155);
     ASSERT_TRUE(reply);
-    EXPECT_TRUE(reply->startsWith("Game A | " + duration(40) + " | " + duration(95)));
+    EXPECT_EQ(*reply, "Game A | " + chatterino::uiText("%1 s").arg(40) +
+        " | " + duration(95) + " | " +
+        QDateTime::fromSecsSinceEpoch(streamStart + 115).toLocalTime().toString("HH:mm"));
     auto otherAccount = observeCategoryFile(accountB, "3000", "100", "10", "Game A", streamStart, streamStart + 115);
     EXPECT_TRUE(otherAccount.uncertainSegment);
     EXPECT_TRUE(otherAccount.completed.isEmpty());
     auto gap = observeCategoryFile(accountA, "3000", "100", "10", "Game A", streamStart, streamStart + 300);
     EXPECT_TRUE(gap.uncertainSegment);
     EXPECT_TRUE(gap.uncertainTotal);
-    auto unknown = expandReply("{game_time} {game_total}", true, "100", "10", "Game A", gap, 0, streamStart + 301);
-    ASSERT_TRUE(unknown);
-    EXPECT_EQ(*unknown, chatterino::uiText("unknown") + " " + chatterino::uiText("unknown"));
+    auto resumedAfterGap = observeCategoryFile(accountA, "3000", "100", "10", "Game A",
+                                               streamStart, streamStart + 360);
+    auto afterGap = expandReply("{game_time} | {game_since} | {game_total}", true, "100",
+                                "10", "Game A", resumedAfterGap, 0, streamStart + 370);
+    ASSERT_TRUE(afterGap);
+    EXPECT_EQ(*afterGap, duration(70) + " | " +
+        QDateTime::fromSecsSinceEpoch(streamStart + 300).toLocalTime().toString("HH:mm") +
+        " | " + duration(125));
     auto newStream = observeCategoryFile(accountA, "3000", "101", "10", "Game A", streamStart + 400, streamStart + 405);
     EXPECT_EQ(newStream.since, streamStart + 400);
     EXPECT_TRUE(newStream.completed.isEmpty());
     EXPECT_FALSE(newStream.uncertainTotal);
     EXPECT_TRUE(observeCategoryFile(accountA, "../bad", "101", "10", "Game A", streamStart + 400, streamStart + 405).stream.isEmpty());
+}
+
+TEST(ModeratorReplyFeatures, LiveRoomObservationRecoversTimeBeforeGrant)
+{
+    const qint64 start = 10000;
+    chatterino::categorytracker::State shared;
+    shared.observe("100", "10", "Game A", start, start + 10);
+    shared.observe("100", "10", "Game A", start, start + 70);
+
+    CategoryState afterGrant;
+    ASSERT_TRUE(afterGrant.observe("100", "10", "Game A", start, start + 70));
+    ASSERT_TRUE(afterGrant.uncertainSegment);
+    const auto chosen = categoryForReply(afterGrant, shared, "100", "10", start + 80);
+    EXPECT_EQ(chosen.since, start);
+    EXPECT_FALSE(chosen.uncertainSegment);
+    EXPECT_EQ(expandReply("{game_time}", true, "100", "10", "Game A", chosen, 0,
+                          start + 80), duration(80));
+
+    const auto wrongStream = categoryForReply(afterGrant, shared, "200", "10", start + 80);
+    EXPECT_FALSE(wrongStream.matches("200", "10", start + 80));
+    auto stale = expandReply("{game} | {game_time}", true, "100", "10", "Game A",
+                             chosen, 0, start + 170);
+    ASSERT_TRUE(stale);
+    EXPECT_EQ(*stale, "Game A | " + duration(70));
+
+    const auto firstReading = expandReply("{game} | {game_time} | {game_since} | {game_total}",
+        true, "200", "10", "Game A", chosen, 0, start + 180);
+    ASSERT_TRUE(firstReading);
+    EXPECT_EQ(*firstReading, "Game A | " + categoryDuration(0) + " | " +
+        QDateTime::fromSecsSinceEpoch(start + 180).toLocalTime().toString("HH:mm") +
+        " | " + categoryDuration(0));
+}
+
+TEST(ModeratorReplyFeatures, StatsRecoverPreUpdateHistoryWithoutOverlapOrGuessing)
+{
+    using chatterino::categorytracker::State;
+    using chatterino::categorytracker::recoverLegacyHistory;
+    constexpr qint64 start = 10000;
+    CategoryState saved;
+    ASSERT_TRUE(saved.observe("100", "10", "Game A", start, start));
+    for (qint64 t = start + 60; t <= start + 3 * 3600; t += 60)
+        ASSERT_TRUE(saved.observe("100", "10", "Game A", start, t));
+
+    State afterUpdate;
+    const auto firstNew = start + 3 * 3600 + 300;
+    afterUpdate.observe("100", "10", "Game A", start, firstNew);
+    for (qint64 t = firstNew + 60; t <= firstNew + 18 * 60; t += 60)
+        afterUpdate.observe("100", "10", "Game A", start, t);
+
+    const auto beforeUpdate = asRoomObservation(CategoryState::decode(saved.encode()));
+    const auto recovered = recoverLegacyHistory(afterUpdate, beforeUpdate);
+    EXPECT_EQ(recovered.completed.value("10"), 3 * 3600);
+    EXPECT_EQ(recovered.seen - recovered.since, 18 * 60);
+    EXPECT_TRUE(recovered.uncertain);
+    EXPECT_EQ(recovered.names.value("10"), "Game A");
+
+    // If Mods is also running, the histories overlap after the new version
+    // starts. Select the longer history rather than adding the same 18 min.
+    ASSERT_TRUE(saved.observe("100", "10", "Game A", start, firstNew));
+    for (qint64 t = firstNew + 60; t <= afterUpdate.seen; t += 60)
+        ASSERT_TRUE(saved.observe("100", "10", "Game A", start, t));
+    const auto overlapping = recoverLegacyHistory(afterUpdate, asRoomObservation(saved));
+    EXPECT_EQ(overlapping.completed.value("10"), 3 * 3600);
+    EXPECT_EQ(overlapping.seen - overlapping.since, 18 * 60);
+    auto anotherStream = beforeUpdate;
+    anotherStream.stream = "200";
+    EXPECT_EQ(recoverLegacyHistory(afterUpdate, anotherStream).encode(), afterUpdate.encode());
+
+    State shortRestart;
+    const auto resumed = start + 3 * 3600 + 60;
+    shortRestart.observe("100", "10", "Game A", start, resumed);
+    const auto continuous = recoverLegacyHistory(shortRestart, beforeUpdate);
+    EXPECT_FALSE(continuous.lowerBound);
+    EXPECT_EQ(continuous.since, start);
+    EXPECT_EQ(continuous.seen, resumed);
+}
+
+TEST(ModeratorReplyFeatures, RecoveredHistoryStaysOnDiskAfterNextPollAndCategoryChange)
+{
+    using namespace chatterino::categorytracker;
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    QDir dir(tmp.path());
+    const qint64 start = 10000;
+    State old;
+    old.observe("100", "10", "Game A", start, start);
+    old.observe("100", "10", "Game A", start, start + 60);
+    old.observe("100", "10", "Game A", start, start + 120);
+    // A previous 2.1.5 run already created a partial room file.
+    updateFile(dir, "3000", "100", "10", "Game A", start, start + 420);
+    updateFile(dir, "3000", "100", "10", "Game A", start, start + 480);
+    updateFile(dir, "3000", "100", "10", "Game A", start, start + 540, false, old);
+    // The next process has no access to the old per-account file.
+    const auto changed = updateFile(dir, "3000", "100", "20", "Game B", start, start + 570);
+    EXPECT_EQ(changed.completed.value("10"), 240);
+    EXPECT_EQ(changed.names.value("10"), "Game A");
+    EXPECT_EQ(changed.names.value("20"), "Game B");
+    updateFile(dir, "3000", "100", "20", "Game B", start, start + 630, false, old);
+    const auto saved = State::decode(readObject(dir.filePath("3000.json")));
+    EXPECT_EQ(saved.completed.value("10"), 240);
+    EXPECT_EQ(saved.seen - saved.since, 60);
+    const auto next = updateFile(dir, "3000", "101", "10", "Game A",
+                                 start + 1000, start + 1005, false, old);
+    EXPECT_TRUE(next.completed.isEmpty());
+    EXPECT_EQ(next.since, start + 1000);
+}
+
+TEST(ModeratorReplyFeatures, ReturningToGameIncludesTimeObservedBeforeLateGrant)
+{
+    const qint64 start = 10000;
+    chatterino::categorytracker::State shared;
+    shared.observe("100", "10", "Game A", start, start + 300);
+    shared.observe("100", "10", "Game A", start, start + 360);
+    shared.observe("100", "20", "Game B", start, start + 390);
+    CategoryState afterGrant;
+    ASSERT_TRUE(afterGrant.observe("100", "20", "Game B", start, start + 390));
+    for (auto t : {420, 480})
+    {
+        shared.observe("100", "10", "Game A", start, start + t);
+        ASSERT_TRUE(afterGrant.observe("100", "10", "Game A", start, start + t));
+    }
+    const auto chosen = categoryForReply(afterGrant, shared, "100", "10", start + 480);
+    EXPECT_EQ(chosen.completed.value("10"), 60);
+    EXPECT_EQ(expandReply("{game_total}", true, "100", "10", "Game A", chosen, 0,
+                          start + 480), duration(120));
 }
 
 TEST(ModeratorReplyFeatures, VariablesNeverSendOfflineJustChattingOrUnsafeExpansion)

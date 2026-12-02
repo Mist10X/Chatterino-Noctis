@@ -9,6 +9,7 @@
 #include <QLockFile>
 #include <QSaveFile>
 #include <algorithm>
+#include <utility>
 
 namespace chatterino::categorytracker {
 
@@ -98,6 +99,63 @@ struct State {
     }
 };
 
+// Within a category keep the larger confirmed total for overlapping
+// histories. Add the current segment separately when the other history
+// predates it.
+inline State recoverLegacyHistory(State observed, State legacy)
+{
+    if (legacy.stream.isEmpty())
+        return observed;
+    if (observed.stream.isEmpty())
+        return legacy;
+    if (observed.stream != legacy.stream)
+        return observed;
+    if (legacy.seen > observed.seen)
+        std::swap(legacy, observed);
+    for (auto it = legacy.names.cbegin(); it != legacy.names.cend(); ++it)
+        if (!observed.names.contains(it.key()))
+            observed.names.insert(it.key(), it.value());
+    if (!observed.uncertain)
+        return observed;
+
+    const bool overlaps = legacy.seen > observed.since;
+    const bool continuous = legacy.category == observed.category &&
+        observed.since - legacy.seen <= 90 &&
+        (legacy.since >= observed.since || observed.lowerBound);
+    if (overlaps && !continuous)
+        return observed;  // Conflicting category transitions cannot be aligned.
+
+    auto prefix = legacy.completed;
+    if (continuous)
+    {
+        const auto previousStart = observed.since;
+        const auto start = std::min(previousStart, legacy.since);
+        // Keep only confirmed time outside the extended active segment.
+        const auto &id = observed.category;
+        const auto completed = std::max(observed.completed.value(id) - (previousStart - start),
+                                        prefix.take(id) - (legacy.since - start));
+        if (completed > 0)
+            observed.completed.insert(id, completed);
+        else
+            observed.completed.remove(id);
+        if (legacy.since <= previousStart)
+        {
+            observed.lowerBound = legacy.lowerBound &&
+                (legacy.since < previousStart || observed.lowerBound);
+            observed.uncertain = observed.uncertain && legacy.uncertain;
+        }
+        observed.since = start;
+    }
+    else
+    {
+        prefix[legacy.category] += legacy.seen - legacy.since;
+    }
+    for (auto it = prefix.cbegin(); it != prefix.cend(); ++it)
+        if (it.value() > observed.completed.value(it.key()))
+            observed.completed.insert(it.key(), it.value());
+    return observed;
+}
+
 inline bool validUid(const QString &uid)
 {
     return !uid.isEmpty() && uid.size() <= 24 && std::all_of(uid.begin(), uid.end(), [](QChar c) { return c >= u'0' && c <= u'9'; });
@@ -124,7 +182,7 @@ inline bool writeObject(const QString &path, const QJsonObject &object)
 // the other's already observed category segments. The GUI never waits for it.
 inline State updateFile(const QDir &dir, const QString &uid, const QString &stream,
                         const QString &id, const QString &name, qint64 start, qint64 now,
-                        bool fromWorker = false)
+                        bool fromWorker = false, const State &legacy = {})
 {
     if (!validUid(uid) || !QDir().mkpath(dir.absolutePath()))
         return {};
@@ -140,6 +198,13 @@ inline State updateFile(const QDir &dir, const QString &uid, const QString &stre
         return state;
     if (now < state.seen)
         return state;
+    if (legacy.stream == stream && legacy.since >= start && legacy.seen <= now)
+    {
+        if (state.stream == stream)
+            state = recoverLegacyHistory(std::move(state), legacy);
+        else
+            state = legacy;
+    }
     state.observe(stream, id, name, start, now);
     if (fromWorker && state.stream == stream && state.category == id && state.seen == now)
         state.workerSeen = now;
