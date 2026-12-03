@@ -79,15 +79,11 @@ public:
     {
         const auto base = Version::instance().fullVersion();
         const auto suffix = text.startsWith(base) ? text.mid(base.size()) : QStringLiteral("invalid");
-        return suffix.isEmpty() || suffix == QStringLiteral(" (safe mode)") ||
-               suffix == QStringLiteral(" (Mods)") ||
-               suffix == QStringLiteral(" (Mods) (safe mode)");
+        return suffix.isEmpty() || suffix == QStringLiteral(" (safe mode)");
     }
 
-    static QString shortCaption(const QString &text)
+    static QString shortCaption()
     {
-        if (text.contains(QStringLiteral(" (Mods)")))
-            return QStringLiteral("Noctis (Mods)");
         return QStringLiteral("Noctis");
     }
 
@@ -107,7 +103,7 @@ protected:
         {
             const auto metrics = this->getFontMetrics();
             const auto area = this->textRect();
-            const auto shortName = shortCaption(this->getText());
+            const auto shortName = shortCaption();
             QString visibleTitle = this->getText();
             if (metrics.horizontalAdvance(visibleTitle) > area.width())
             {
@@ -1125,7 +1121,7 @@ void BaseWindow::calcButtonsSizes()
     const auto fits = [&](float candidate) {
         const auto metrics = getApp()->getFonts()->getFontMetrics(FontStyle::UiTabs, candidate);
         int width = CaptionLabel::isAppCaption(this->windowTitle())
-                        ? qRound(38 * candidate + metrics.horizontalAdvance(CaptionLabel::shortCaption(this->windowTitle()))) + 2
+                        ? qRound(38 * candidate + metrics.horizontalAdvance(CaptionLabel::shortCaption())) + 2
                         : qRound(28 * candidate);
         for (auto *button : this->ui_.buttons)
         {

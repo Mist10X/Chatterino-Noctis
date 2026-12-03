@@ -39,6 +39,10 @@ ImagePtr cachedOriginal(const QString &url);
 /// Only a fixed media-host read route can be used for an original.
 QString originalImageUrl(const QString &link, const QString &thumbnail);
 
+/// The viewer's original, sharing requests for sites with full-size hover previews.
+ImagePtr viewerOriginal(const QString &link, const ImagePtr &thumbnail);
+ImagePtr hoverOriginal(const QString &link, const ImagePtr &thumbnail);
+
 /// Return a locally prepared or resolved thumbnail, starting one shared
 /// metadata request on demand. Called from layout on the GUI thread.
 ImagePtr getOrRequest(LinkInfo &info);

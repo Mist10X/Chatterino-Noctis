@@ -594,11 +594,45 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
         settings.showImagePreviews = true;
         settings.showLinkTitles = false;
         settings.linksDoubleClickOnly = true;
-        const QString url = "https://lightbox.example/screenshot.png";
+        const QString imageClub = "https://image-club.abrdns.com/i/0123456789";
+        const QString media = "https://image-club.abrdns.com/media/0123456789.png";
+        const QString proxy = "https://braize.pajlada.com/chatterino/thumbnail/" +
+                              QString::fromUtf8(QUrl::toPercentEncoding(media));
+        check("Image Club post maps to its own original PNG",
+              imagepreview::originalImageUrl(imageClub, proxy) == media);
+        check("Image Club rejects a different post ID and a foreign target",
+              imagepreview::originalImageUrl(
+                  "https://image-club.abrdns.com/i/1123456789", proxy).isEmpty() &&
+              imagepreview::originalImageUrl(imageClub,
+                  "https://braize.pajlada.com/chatterino/thumbnail/https%3A%2F%2Fexample.org%2Fmedia%2F0123456789.png").isEmpty());
+        const auto remoteThumb = Image::fromLinkThumbnail({proxy});
+        const auto imageClubOriginal = imagepreview::hoverOriginal(imageClub, remoteThumb);
+        check("Image Club hover and click share the pending original request",
+              imageClubOriginal && imageClubOriginal->url().string == media &&
+              imagepreview::viewerOriginal(imageClub, remoteThumb) == imageClubOriginal);
+        const QString url = "https://image.snowrs.com/v/FixtureAbC_.png";
+        const QString snowrsMedia = "https://image.snowrs.com/FixtureAbC_.png";
+        const QString snowrsProxy = "https://braize.pajlada.com/chatterino/thumbnail/" +
+                                    QString::fromUtf8(QUrl::toPercentEncoding(snowrsMedia));
+        const auto snowrsThumb = Image::fromLinkThumbnail({snowrsProxy});
+        const auto snowrsOriginal = imagepreview::hoverOriginal(url, snowrsThumb);
+        check("Snowrs viewer and direct link share the authorized original request",
+              snowrsOriginal && snowrsOriginal->url().string == snowrsMedia &&
+              imagepreview::viewerOriginal(url, snowrsThumb) == snowrsOriginal &&
+              imagepreview::viewerOriginal(snowrsMedia, snowrsThumb) == snowrsOriginal);
+        check("Snowrs rejects different filenames and ambiguous URLs",
+              imagepreview::originalImageUrl("https://image.snowrs.com/v/fixtureAbC_.png", snowrsProxy).isEmpty() &&
+              imagepreview::originalImageUrl(url + "?token=fixture", snowrsProxy).isEmpty() &&
+              imagepreview::originalImageUrl(url, proxy).isEmpty() &&
+              imagepreview::originalImageUrl(url, snowrsMedia).isEmpty());
         QPixmap picture(640, 360);
         picture.fill(QColor("#f500c5"));
         auto image = Image::fromPixmap(picture);
-        imagepreview::rememberUpload(url, image);
+        QPixmap original(1920, 1080);
+        original.fill(QColor("#80ff30"));
+        imagepreview::rememberUpload(url, image, Image::fromPixmap(original));
+        check("full-size upload is separate from its thumbnail",
+              imagepreview::cachedOriginal(url)->width() == 1920 && imagepreview::cachedUpload(url)->width() == 640);
 
         QWidget host;
         host.resize(820, 620);
@@ -654,6 +688,24 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
         check("a real thumbnail is rendered in the chat", at.x() >= 0);
         if (at.x() >= 0)
         {
+            settings.linkInfoTooltip = true;
+            const auto hoverPoint = view.mapToGlobal(at);
+            QMouseEvent hover(QEvent::MouseMove, QPointF(at), QPointF(hoverPoint),
+                              Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(&view, &hover);
+            waitUntil([] { return false; }, 120);
+            bool originalHovered = false;
+            for (auto *widget : QApplication::topLevelWidgets())
+            {
+                if (auto *tip = qobject_cast<TooltipWidget *>(widget); tip && tip->isVisible())
+                {
+                    const auto preview = tip->grab();
+                    const auto color = pixel(preview, tip->rect().center());
+                    originalHovered |= color.green() > 230 && color.red() > 100 && color.blue() < 90;
+                }
+            }
+            check("hovering a Snowrs thumbnail shows the original in the cursor tooltip",
+                  originalHovered && thumbnail().x() >= 0);
             view.pause(PauseReason::Mouse);
             click(&view, at);
             waitUntil([] { return false; }, 220);
@@ -676,8 +728,8 @@ inline int runLinkPreviewChecks(chatterino::Settings &settings,
                       blue.blue() > blue.red() && blue.blue() < 240 &&
                       view.getMessagesSnapshot().size() > beforeSize && !view.paused());
                 const auto centered = pixel(host.grab(), host.rect().center());
-                check("enlarged screenshot is rendered in color",
-                      centered.red() > 230 && centered.blue() > 170 && centered.green() < 20);
+                check("enlarged screenshot renders original pixels instead of thumbnail",
+                      centered.green() > 230 && centered.red() > 100 && centered.blue() < 90);
                 auto *close = overlay->findChild<QToolButton *>();
                 check("image close button stays below native window controls",
                       close && close->isVisible() && close->geometry().top() >= 64);

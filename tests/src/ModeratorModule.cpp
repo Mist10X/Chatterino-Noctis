@@ -72,7 +72,7 @@ TEST(ModeratorReplyFeatures, CategorySegmentsSurviveRelaunchAndAccountIsolation)
     EXPECT_EQ(changed.completed.value("10"), 55);
     auto back = observeCategoryFile(accountA, "3000", "100", "10", "Game A", streamStart, streamStart + 115);
     EXPECT_EQ(back.completed.value("10"), 55);
-    auto reply = expandReply("{game} | {game_time} | {game_total} | {game_since}", true, "100", "10", "Game A", back, 0, streamStart + 155);
+    auto reply = expandReply("{game} | {game_time} | {game_total} | {game_since}", true, "100", "10", "Game A", asRoomObservation(back), 0, streamStart + 155);
     ASSERT_TRUE(reply);
     EXPECT_EQ(*reply, "Game A | " + chatterino::uiText("%1 s").arg(40) +
         " | " + duration(95) + " | " +
@@ -86,9 +86,9 @@ TEST(ModeratorReplyFeatures, CategorySegmentsSurviveRelaunchAndAccountIsolation)
     auto resumedAfterGap = observeCategoryFile(accountA, "3000", "100", "10", "Game A",
                                                streamStart, streamStart + 360);
     auto afterGap = expandReply("{game_time} | {game_since} | {game_total}", true, "100",
-                                "10", "Game A", resumedAfterGap, 0, streamStart + 370);
+                                "10", "Game A", asRoomObservation(resumedAfterGap), 0, streamStart + 370);
     ASSERT_TRUE(afterGap);
-    EXPECT_EQ(*afterGap, duration(70) + " | " +
+    EXPECT_EQ(*afterGap, duration(125) + " | " +
         QDateTime::fromSecsSinceEpoch(streamStart + 300).toLocalTime().toString("HH:mm") +
         " | " + duration(125));
     auto newStream = observeCategoryFile(accountA, "3000", "101", "10", "Game A", streamStart + 400, streamStart + 405);
@@ -110,7 +110,7 @@ TEST(ModeratorReplyFeatures, LiveRoomObservationRecoversTimeBeforeGrant)
     ASSERT_TRUE(afterGrant.uncertainSegment);
     const auto chosen = categoryForReply(afterGrant, shared, "100", "10", start + 80);
     EXPECT_EQ(chosen.since, start);
-    EXPECT_FALSE(chosen.uncertainSegment);
+    EXPECT_FALSE(chosen.lowerBound);
     EXPECT_EQ(expandReply("{game_time}", true, "100", "10", "Game A", chosen, 0,
                           start + 80), duration(80));
 
@@ -223,21 +223,69 @@ TEST(ModeratorReplyFeatures, ReturningToGameIncludesTimeObservedBeforeLateGrant)
                           start + 480), duration(120));
 }
 
+TEST(ModeratorReplyFeatures, SharedCategoryTimeSurvivesGapAndShorterLegacyRecord)
+{
+    using namespace chatterino::categorytracker;
+    constexpr qint64 start = 10000;
+    constexpr qint64 resumed = start + (67 + 9) * 60;
+    constexpr qint64 now = resumed + 48 * 60;
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    QDir dir(tmp.path());
+    State shared;
+    shared.observe("100", "10", "Game A", start, start);
+    for (qint64 t = start + 60; t <= start + 67 * 60; t += 60)
+        shared.observe("100", "10", "Game A", start, t);
+    shared.observe("100", "10", "Game A", start, resumed);
+    for (qint64 t = resumed + 60; t <= now; t += 60)
+        shared.observe("100", "10", "Game A", start, t);
+    ASSERT_TRUE(writeObject(dir.filePath("3000.json"), shared.encode()));
+
+    CategoryState legacy;
+    ASSERT_TRUE(legacy.observe("100", "20", "Game B", start, resumed - 60));
+    for (qint64 t = resumed; t <= now; t += 60)
+        ASSERT_TRUE(legacy.observe("100", "10", "Game A", start, t + 1));
+
+    const auto recovered = updateFile(dir, "3000", "100", "10", "Game A", start,
+                                      now + 1, false, asRoomObservation(legacy));
+    EXPECT_EQ(recovered.visitStarted, start);
+    EXPECT_EQ(recovered.categorySeconds(now + 1), 115 * 60 + 1);
+    const auto chosen = categoryForReply(legacy, recovered, "100", "10", now + 1);
+    EXPECT_EQ(expandReply("{game_time} | {game_total}", true, "100", "10", "Game A",
+                          chosen, 0, now + 1),
+              duration(115 * 60) + " | " + duration(115 * 60));
+
+    // The old room format also recovers the duration from before the gap.
+    auto old = shared.encode();
+    old.remove("visitStarted");
+    old.remove("previousVisitsSeconds");
+    auto restored = State::decode(old);
+    EXPECT_EQ(restored.currentVisitSeconds(now), 115 * 60);
+
+    // A real category switch ends the visit, including when polls resume later.
+    restored.observe("100", "20", "Game B", start, now + 300);
+    restored.observe("100", "10", "Game A", start, now + 360);
+    restored = State::decode(restored.encode());
+    EXPECT_EQ(restored.currentVisitSeconds(now + 420), 60);
+    EXPECT_EQ(restored.categorySeconds(now + 420), 116 * 60);
+    EXPECT_EQ(restored.visitStarted, now + 360);
+}
+
 TEST(ModeratorReplyFeatures, VariablesNeverSendOfflineJustChattingOrUnsafeExpansion)
 {
     CategoryState state;
     ASSERT_TRUE(state.observe("100", "10", "Game A", 1000, 1020));
     for (const auto &token : {"{game}", "{game_time}", "{game_since}", "{game_total}"})
     {
-        EXPECT_FALSE(expandReply(token, false, "100", "10", "Game A", state, 0, 1030));
-        EXPECT_FALSE(expandReply(token, true, "100", "509658", "Just Chatting", state, 0, 1030));
+        EXPECT_FALSE(expandReply(token, false, "100", "10", "Game A", asRoomObservation(state), 0, 1030));
+        EXPECT_FALSE(expandReply(token, true, "100", "509658", "Just Chatting", asRoomObservation(state), 0, 1030));
     }
     state.name = "/ban example";
-    EXPECT_FALSE(expandReply("{game}", true, "100", "10", state.name, state, 0, 1030));
+    EXPECT_FALSE(expandReply("{game}", true, "100", "10", state.name, asRoomObservation(state), 0, 1030));
     state.name = QString(501, 'a');
-    EXPECT_FALSE(expandReply("{game}", true, "100", "10", state.name, state, 0, 1030));
+    EXPECT_FALSE(expandReply("{game}", true, "100", "10", state.name, asRoomObservation(state), 0, 1030));
     state.name = "{timer}";
-    const auto literal = expandReply("{game}", true, "100", "10", state.name, state, 1000, 1030);
+    const auto literal = expandReply("{game}", true, "100", "10", state.name, asRoomObservation(state), 1000, 1030);
     ASSERT_TRUE(literal);
     EXPECT_EQ(*literal, "{timer}");
     const auto staticReply = expandReply("ordinary reply", false, "", "", "", {}, 0, 0);
@@ -304,6 +352,78 @@ TEST(ModeratorModule, SignedGrantAndFailClosedRoleCheck)
     auto revoked = verifyPolicy(fixture.envelope(body), fixture.publicKey, now);
     ASSERT_TRUE(revoked);
     EXPECT_FALSE(permitted(&*revoked, "1000", "1000", channels, "example", true, true));
+}
+
+TEST(ModeratorModule, SignedOpenAccessStillRequiresCurrentConfirmedChannelRole)
+{
+    FixtureKey fixture;
+    const auto now = QDateTime::currentDateTimeUtc();
+    auto body = payload(now);
+    body["access_mode"] = "open";
+    body["revoked_twitch_ids"] = QJsonArray{};
+    const auto policy = verifyPolicy(fixture.envelope(body), fixture.publicKey, now);
+    ASSERT_TRUE(policy);
+    EXPECT_TRUE(policy->openAccess);
+    EXPECT_TRUE(policy->allowsAccount("1000"));
+    EXPECT_TRUE(policy->allowsAccount("2000"));
+    EXPECT_FALSE(policy->allowsAccount({}));
+
+    const QSet<QString> channels{"example"};
+    EXPECT_TRUE(permitted(&*policy, "2000", "2000", channels, "example", true, true));
+    EXPECT_FALSE(permitted(&*policy, "2000", "1000", channels, "example", true, true));
+    EXPECT_FALSE(permitted(&*policy, "2000", "2000", channels, "example", false, true));
+    EXPECT_FALSE(permitted(&*policy, "2000", "2000", channels, "example", true, false));
+    EXPECT_FALSE(permitted(&*policy, "2000", "2000", channels, "another", true, true));
+
+    body["revision"] = 2;
+    body["revoked_twitch_ids"] = QJsonArray{"2000"};
+    const auto revoked = verifyPolicy(fixture.envelope(body), fixture.publicKey, now);
+    ASSERT_TRUE(revoked);
+    EXPECT_FALSE(permitted(&*revoked, "2000", "2000", channels, "example", true, true));
+    EXPECT_TRUE(permitted(&*revoked, "1000", "1000", channels, "example", true, true));
+
+    body["revision"] = 3;
+    body["revoked_twitch_ids"] = QJsonArray{};
+    const auto restored = verifyPolicy(fixture.envelope(body), fixture.publicKey, now);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(permitted(&*restored, "2000", "2000", channels, "example", true, true));
+}
+
+TEST(ModeratorModule, OpenAccessManifestMustBeExplicitValidAndCompatibleWithLegacy)
+{
+    FixtureKey fixture;
+    const auto now = QDateTime::currentDateTimeUtc();
+    auto body = payload(now);
+    const auto valid = [&] { return verifyPolicy(fixture.envelope(body), fixture.publicKey, now).has_value(); };
+    body["access_mode"] = "open";
+    EXPECT_FALSE(valid());
+    body.remove("access_mode");
+    body["revoked_twitch_ids"] = QJsonArray{};
+    EXPECT_FALSE(valid());
+    for (const auto &badMode : QList<QJsonValue>{"closed", "Open", true, QJsonValue::Null})
+    {
+        body["access_mode"] = badMode;
+        EXPECT_FALSE(valid());
+    }
+    body["access_mode"] = "open";
+    for (const auto &badIds : QList<QJsonValue>{
+             "2000", QJsonArray{2000}, QJsonArray{"02000"},
+             QJsonArray{"2000", "2000"}, QJsonArray{"1000"}, QJsonValue::Null})
+    {
+        body["revoked_twitch_ids"] = badIds;
+        EXPECT_FALSE(valid());
+    }
+    QJsonArray tooMany;
+    for (int id = 2000; id <= 2500; ++id)
+        tooMany.append(QString::number(id));
+    body["revoked_twitch_ids"] = tooMany;
+    EXPECT_FALSE(valid());
+
+    body["revoked_twitch_ids"] = QJsonArray{"2000"};
+    auto signedBody = QJsonDocument::fromJson(fixture.envelope(body)).object();
+    body["revoked_twitch_ids"] = QJsonArray{};
+    signedBody["payload"] = QString::fromLatin1(QJsonDocument(body).toJson().toBase64());
+    EXPECT_FALSE(verifyPolicy(QJsonDocument(signedBody).toJson(), fixture.publicKey, now));
 }
 
 TEST(ModeratorModule, SignatureExpirySchemaAndTampering)

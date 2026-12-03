@@ -115,6 +115,7 @@ public:
     void setOfflinePreviewData(const UserInfoPreviewData &data);
     /// Offline preview only: show the moderation strip as for a moderator.
     void previewModerationStrip(bool countsLoaded = true);
+    void previewModerationTimeout(const QDateTime &expiresAt);
 
 public:
     static void openUserChannelAction(const QString &userName,
@@ -144,11 +145,14 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    friend class UserInfoPopupTestAccess;
+
     void registerMnemonicButton(LabelButton *button, int key,
                                 std::function<void()> action);
 
     void installEvents();
     void updateUserData();
+    bool applyResolvedTwitchIdentity(const HelixUser &user);
     void updateLatestMessages();
     void updateUsercardMessagesVisibility();
     void beginBadgeFit(bool expanded, int expandedBadgeHeight);
@@ -425,6 +429,7 @@ private:
         UsercardResizeGrip *resizeGrip = nullptr;
         QToolButton *quickWhisper = nullptr;
         QToolButton *quickProfile = nullptr;
+        QToolButton *punishmentHistory = nullptr;
         QToolButton *quickCopyId = nullptr;
         QToolButton *actions = nullptr;
         QWidget *actionControls = nullptr;
@@ -532,12 +537,16 @@ private:
         void setActionsEnabled(bool localEnabled, bool crossEnabled);
         void setPunishmentCounts(const QString &text);
         void setPunishmentStatus(const QString &text, bool banned = false);
+        void startPunishmentCountdown(const QDateTime &expiresAt,
+                                      std::function<void()> expired);
 
     protected:
         void paintEvent(QPaintEvent *event) override;
 
     private:
         void applyModerationVisibility();
+        void updatePunishmentCountdown();
+        void displayPunishmentStatus(const QString &text, bool restricted);
 
         QWidget *unbanButton_ = nullptr;
         QWidget *banButton_ = nullptr;
@@ -549,6 +558,9 @@ private:
         QWidget *crossActionsGroup_ = nullptr;
         QLabel *punishmentCounts_ = nullptr;
         QLabel *punishmentStatus_ = nullptr;
+        QTimer *punishmentCountdownTimer_ = nullptr;
+        QDateTime punishmentExpiresAt_;
+        std::function<void()> punishmentExpired_;
         bool moderationVisible_ = true;
         int minTimeoutSecs_ = 0;
         std::vector<std::pair<QWidget *, int>> timeoutButtons;

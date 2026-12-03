@@ -252,7 +252,7 @@
                     ]
                 },
                 {
-                    "color": "Text",
+                    "color": "#ffff646e",
                     "flags": "Text",
                     "link": {
                         "type": "None",
@@ -260,7 +260,7 @@
                     },
                     "style": "ChatMedium",
                     "tooltip": "",
-                    "trailingSpace": true,
+                    "trailingSpace": false,
                     "type": "TextElement",
                     "words": [
                         "ass"

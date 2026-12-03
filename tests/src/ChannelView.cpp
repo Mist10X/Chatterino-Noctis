@@ -13,6 +13,7 @@
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "providers/repetitions/RepeatedMessageDetector.hpp"
+#include "providers/twitch/ModerationWorkspaceData.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
@@ -451,4 +452,111 @@ TEST(ChannelViewTest, GoToBottomGeometryUpdatesWhenScaleChanges)
     EXPECT_LT(button->geometry().right(), scrollbar->geometry().left());
     EXPECT_LT(button->width(), view.width());
     EXPECT_EQ(scrollbar->width(), int(view.scale() * 16));
+}
+
+TEST(ChannelViewTest, TwitchModeratorHistoryBatchKeepsSenderAndCursorPerReply)
+{
+    const auto response = [](const QString &sender, const QString &cursor) {
+        const QJsonObject node{{"__typename", "ViewerCardModLogsChatMessage"},
+            {"id", "message-" + sender}, {"sentAt", "2026-11-29T12:00:00Z"},
+            {"sender", QJsonObject{{"id", sender}, {"login", "viewer"}}},
+            {"content", QJsonObject{{"text", "fixture"}}}};
+        const QJsonObject messages{{"edges", QJsonArray{QJsonObject{{"cursor", cursor}, {"node", node}}}},
+            {"pageInfo", QJsonObject{{"hasNextPage", true}}}};
+        return QJsonObject{{"data", QJsonObject{{"viewerCardModLogs",
+            QJsonObject{{"messages", messages}}}}}};
+    };
+    const QVector<GqlUsercardMessagePageRequest> requests{
+        {"1001", "previous"}, {"1002", {}}, {"1003", "stalled"}};
+    QJsonArray batch{response("1001", "next"),
+        QJsonObject{{"errors", QJsonArray{QJsonObject{{"message", "denied"}}}}},
+        response("1003", "stalled")};
+    auto parsed = TwitchGql::parseUsercardMessagePages(batch, requests);
+    ASSERT_TRUE(parsed);
+    ASSERT_TRUE(parsed->at(0));
+    EXPECT_EQ(parsed->at(0)->nextCursor, "next");
+    EXPECT_FALSE(parsed->at(1));
+    EXPECT_FALSE(parsed->at(2));
+
+    batch[1] = response("1003", "other-sender");
+    batch[2] = response("1003", "older");
+    parsed = TwitchGql::parseUsercardMessagePages(batch, requests);
+    ASSERT_TRUE(parsed);
+    EXPECT_FALSE(parsed->at(1));
+    ASSERT_TRUE(parsed->at(2));
+    EXPECT_EQ(parsed->at(2)->messages.front().senderId, "1003");
+    batch.removeLast();
+    EXPECT_FALSE(TwitchGql::parseUsercardMessagePages(batch, requests));
+}
+
+TEST(ModerationWorkspace, AppealsRejectWrongRoomMalformedAndRepeatedCursor)
+{
+    using namespace moderationWorkspace;
+    auto response = [](QJsonArray rows, QString cursor = {}) {
+        return QJsonObject{{"data", rows}, {"pagination", cursor.isEmpty() ? QJsonObject{} : QJsonObject{{"cursor", cursor}}}};
+    };
+    const QJsonObject request{{"id", "appeal"}, {"broadcaster_id", "12"}, {"user_id", "24"},
+        {"user_login", "viewer"}, {"user_name", "Viewer"}, {"text", "please review"}, {"status", "pending"},
+        {"created_at", "2026-12-01T10:00:00Z"}};
+    const auto page = parseAppeals(response({request}, "next"), "12", "pending");
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->items.size(), 1);
+    EXPECT_EQ(page->items[0].userId, "24");
+    EXPECT_EQ(page->cursor, "next");
+    EXPECT_FALSE(parseAppeals(response({request}, "next"), "12", "pending", "next"));
+    EXPECT_FALSE(parseAppeals(response({request}), "17", "pending"));
+    EXPECT_FALSE(parseAppeals(response({request, request}), "12", "pending"));
+    EXPECT_FALSE(parseAppeals(response({request}), "12", "approved"));
+    EXPECT_FALSE(parseAppeals(QJsonObject{}, "12", "pending"));
+    EXPECT_TRUE(parseAppeals(response({}), "12", "pending"));
+}
+
+TEST(ModerationWorkspace, AppealDecisionRequiresConfirmedIdentityAndStatus)
+{
+    using namespace moderationWorkspace;
+    QJsonObject row{{"id", "appeal"}, {"broadcaster_id", "12"}, {"moderator_id", "34"},
+        {"user_id", "24"}, {"status", "approved"}, {"resolved_at", "2026-12-01T11:00:00Z"}};
+    auto root = [&] { return QJsonObject{{"data", QJsonArray{row}}}; };
+    EXPECT_TRUE(confirmedAppealResolution(root(), "12", "appeal", "34", "approved", "24"));
+    EXPECT_FALSE(confirmedAppealResolution(root(), "12", "other", "34", "approved", "24"));
+    EXPECT_FALSE(confirmedAppealResolution(root(), "12", "appeal", "19", "approved", "24"));
+    EXPECT_FALSE(confirmedAppealResolution(root(), "12", "appeal", "34", "approved", "11"));
+    row["status"] = "pending";
+    EXPECT_FALSE(confirmedAppealResolution(root(), "12", "appeal", "34", "approved", "24"));
+}
+
+TEST(ModerationWorkspace, LogRequiresValidPageAndAdvancingCursor)
+{
+    auto log = [](QJsonObject connection) {
+        return QJsonObject{{"data", QJsonObject{{"channel", QJsonObject{{"moderationActionLogs", connection}}}}}};
+    };
+    const QJsonObject node{{"id", "event"}, {"createdAt", "2026-12-01T10:00:00Z"}, {"filterCategoryID", "BANS_AND_UNBANS"}};
+    const QJsonObject edge{{"cursor", "next"}, {"node", node}};
+    auto page = TwitchGql::parseModerationActionLogPage(log({{"edges", QJsonArray{edge}}, {"pageInfo", QJsonObject{{"hasNextPage", true}}}}), {});
+    ASSERT_TRUE(page);
+    EXPECT_EQ(page->actions.size(), 1);
+    EXPECT_EQ(page->actions.front().kind, GqlModerationActionKind::Ban);
+    EXPECT_EQ(page->nextCursor, "next");
+    EXPECT_FALSE(TwitchGql::parseModerationActionLogPage(log({{"edges", QJsonArray{edge}}}), "next"));
+    EXPECT_FALSE(TwitchGql::parseModerationActionLogPage(log({{"pageInfo", QJsonObject{{"hasNextPage", false}}}}), {}));
+    EXPECT_TRUE(TwitchGql::parseModerationActionLogPage(log({{"edges", QJsonArray{}}}), {}));
+}
+
+TEST(ModerationWorkspace, JournalActionLabelsUseTypedActionsAndCompleteRolePhrases)
+{
+    using moderationWorkspace::specificJournalActionLabel;
+    const QStringList actor{"FixtureMod", "fixturemod"};
+    const QStringList target{"FixtureUser", "fixtureuser"};
+    EXPECT_EQ(specificJournalActionLabel("VIP_ADD", {}, "Unknown locale", actor, target),
+              "VIP granted");
+    EXPECT_EQ(specificJournalActionLabel({}, "REMOVE_MODERATOR", {}, actor, target),
+              "Moderator removed");
+    EXPECT_EQ(specificJournalActionLabel("VIP", {}, "VIP removed by FixtureMod.", actor, target),
+              "VIP removed");
+    EXPECT_EQ(specificJournalActionLabel("VIP", {}, "FixtureMod has added FixtureUser as a VIP of this channel.", actor, target),
+              "VIP granted");
+    EXPECT_EQ(specificJournalActionLabel("VIP", {}, "No usable description", actor, target),
+              "VIP role changed");
+    EXPECT_TRUE(specificJournalActionLabel({}, "OTHER", "Message mentioning a VIP added earlier.", actor, target).isEmpty());
+    EXPECT_TRUE(specificJournalActionLabel({}, "OTHER", "FixtureMod added DifferentUser as a VIP.", actor, target).isEmpty());
 }

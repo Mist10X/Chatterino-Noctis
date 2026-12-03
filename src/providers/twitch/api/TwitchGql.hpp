@@ -144,6 +144,13 @@ struct GqlUsercardMessagePage {
     bool hasNextPage = false;
 };
 
+struct GqlUsercardMessagePageRequest {
+    QString senderId;
+    QString cursor;
+};
+
+using GqlUsercardMessagePages = QVector<std::optional<GqlUsercardMessagePage>>;
+
 enum class GqlModerationActionKind {
     Ban,
     Unban,
@@ -376,6 +383,15 @@ void getUsercardMessagesBySender(
     const QString &oauthToken, const QObject *caller,
     std::function<void(GqlUsercardMessagePage)> successCallback,
     std::function<void(const QString &)> failureCallback);
+std::optional<GqlUsercardMessagePages> parseUsercardMessagePages(
+    const QJsonValue &response, const QVector<GqlUsercardMessagePageRequest> &requests);
+void getUsercardMessagesBySenders(
+    const QString &channelId, QVector<GqlUsercardMessagePageRequest> requests,
+    const QString &oauthToken, const QObject *caller,
+    std::function<void(std::optional<GqlUsercardMessagePages>)> successCallback,
+    std::function<void()> failureCallback);
+std::optional<GqlModerationActionLogPage> parseModerationActionLogPage(
+    const QJsonValue &response, const QString &cursor);
 void getModerationActionLogs(
     const QString &channelId, const QString &cursor, const QString &oauthToken,
     std::function<void(GqlModerationActionLogPage)> successCallback,

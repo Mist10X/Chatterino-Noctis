@@ -2512,6 +2512,53 @@ void TwitchGql::getUsercardMessageCount(
         .execute();
 }
 
+std::optional<GqlUsercardMessagePages> TwitchGql::parseUsercardMessagePages(
+    const QJsonValue &response, const QVector<GqlUsercardMessagePageRequest> &requests)
+{
+    const auto replies = response.toArray();
+    if (replies.size() != requests.size())
+        return std::nullopt;
+
+    GqlUsercardMessagePages pages;
+    pages.reserve(requests.size());
+    for (qsizetype i = 0; i < requests.size(); ++i)
+    {
+        const auto &request = requests[i];
+        pages.push_back(parseUsercardMessagePage(replies[i], request.senderId, request.cursor));
+    }
+    return pages;
+}
+
+void TwitchGql::getUsercardMessagesBySenders(
+    const QString &channelId, QVector<GqlUsercardMessagePageRequest> requests,
+    const QString &oauthToken, const QObject *caller,
+    std::function<void(std::optional<GqlUsercardMessagePages>)> successCallback,
+    std::function<void()> failureCallback)
+{
+    QJsonArray payload;
+    for (const auto &request : requests)
+    {
+        QJsonObject variables{{"channelID", channelId}, {"senderID", request.senderId}};
+        if (!request.cursor.isEmpty())
+            variables.insert("cursor", request.cursor);
+        payload.append(persistedPayload(
+            "ViewerCardModLogsMessagesBySender", variables,
+            "eb4e9869e1bb0b3ed553e1ed657fa09f8553781093569c3a5813ad09ee9c0776"));
+    }
+    makeTvPersistedGqlBatchRequest(payload, oauthToken)
+        .caller(caller)
+        .onSuccess([requests = std::move(requests), successCallback](const NetworkResult &result) {
+            successCallback(parseUsercardMessagePages(result.parseJsonValue(), requests));
+        })
+        .onError([successCallback, failureCallback](const NetworkResult &result) {
+            if (result.status() == 400)
+                successCallback(std::nullopt);
+            else
+                failureCallback();
+        })
+        .execute();
+}
+
 std::optional<GqlUsercardModerationCounts> TwitchGql::parseUsercardModerationCounts(
     const QJsonValue &response)
 {
@@ -2597,6 +2644,35 @@ void TwitchGql::getUsercardModerationCounts(
         .execute();
 }
 
+std::optional<GqlModerationActionLogPage> TwitchGql::parseModerationActionLogPage(
+    const QJsonValue &response, const QString &cursor)
+{
+    if (response.isUndefined() || response.isNull() || !extractFirstGqlErrorMessage(response).isEmpty())
+        return std::nullopt;
+    const auto logs = payloadDataObject(response).value("channel").toObject()
+        .value("moderationActionLogs").toObject();
+    const auto edges = logs.value("edges");
+    if (!edges.isArray()) return std::nullopt;
+    GqlModerationActionLogPage page;
+    for (const auto &edge : edges.toArray())
+    {
+        if (!edge.isObject() || !edge.toObject().value("node").isObject()) return std::nullopt;
+        auto action = moderationActionFromNode(edge.toObject());
+        if (!action.createdAt.isValid() || (action.id.isEmpty() && action.cursor.isEmpty())) return std::nullopt;
+        page.nextCursor = action.cursor;
+        page.actions.push_back(std::move(action));
+    }
+    const auto pageInfo = logs.value("pageInfo").toObject();
+    const auto next = pageInfo.value("hasNextPage");
+    if (!next.isUndefined() && !next.isBool()) return std::nullopt;
+    page.hasNextPage = next.toBool(!page.nextCursor.isEmpty());
+    if (const auto end = pageInfo.value("endCursor"); end.isString() && !end.toString().isEmpty())
+        page.nextCursor = end.toString();
+    if (page.hasNextPage && (page.nextCursor.isEmpty() || page.nextCursor == cursor))
+        return std::nullopt;
+    return page;
+}
+
 void TwitchGql::getModerationActionLogs(
     const QString &channelId, const QString &cursor, const QString &oauthToken,
     std::function<void(GqlModerationActionLogPage)> successCallback,
@@ -2610,53 +2686,11 @@ void TwitchGql::getModerationActionLogs(
         "ModActionsList",
         "f09041ba19fdd3d0ceb6e9b9163d5d903eddd625e1b156e8af6deb207ed3e77e",
         variables, oauthToken)
-        .onSuccess([successCallback,
+        .onSuccess([successCallback, cursor,
                     failureCallback](const NetworkResult &result) {
-            const auto root = result.parseJsonValue();
-            if (root.isUndefined() || root.isNull())
-            {
-                failureCallback("Failed to parse GQL response");
-                return;
-            }
-
-            const auto gqlError = extractFirstGqlErrorMessage(root);
-            if (!gqlError.isEmpty())
-            {
-                failureCallback("Twitch API Error: " + gqlError);
-                return;
-            }
-
-            const auto logs = payloadDataObject(root)
-                                  .value("channel")
-                                  .toObject()
-                                  .value("moderationActionLogs")
-                                  .toObject();
-            if (logs.isEmpty())
-            {
-                failureCallback("Twitch did not return moderation action logs");
-                return;
-            }
-
-            GqlModerationActionLogPage page;
-            const auto edges = logs.value("edges").toArray();
-            page.actions.reserve(edges.size());
-            for (const auto &edgeValue : edges)
-            {
-                const auto edge = edgeValue.toObject();
-                auto action = moderationActionFromNode(edge);
-                if (action.cursor.isEmpty())
-                {
-                    action.cursor = edge.value("cursor").toString();
-                }
-                page.nextCursor = action.cursor;
-                page.actions.push_back(std::move(action));
-            }
-            page.hasNextPage = logs.value("pageInfo")
-                                   .toObject()
-                                   .value("hasNextPage")
-                                   .toBool(!page.nextCursor.isEmpty());
-
-            successCallback(std::move(page));
+            auto page = parseModerationActionLogPage(result.parseJsonValue(), cursor);
+            if (!page) failureCallback("Twitch did not return a valid moderation action log");
+            else successCallback(std::move(*page));
         })
         .onError([failureCallback](const NetworkResult &result) {
             failureCallback("Network Error: " + result.formatError());

@@ -7,6 +7,7 @@
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
+#include "controllers/highlights/HighlightController.hpp"
 #include "controllers/moderationactions/ModerationAction.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
@@ -18,8 +19,10 @@
 #include "messages/Selection.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "mocks/EmoteController.hpp"
+#include "mocks/TwitchIrcServer.hpp"
 #include "providers/colors/ColorProvider.hpp"
 #include "providers/seventv/paints/LinearGradientPaint.hpp"
+#include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/Settings.hpp"
@@ -71,8 +74,14 @@ public:
         return &this->emotes;
     }
 
+    ITwitchIrcServer *getTwitch() override
+    {
+        return &this->twitch;
+    }
+
     AccountController accounts;
     mock::EmoteController emotes;
+    mock::MockTwitchIrcServer twitch;
     WindowManager windowManager;
 };
 
@@ -350,6 +359,269 @@ TEST(ModerationChrome, InlineActionsKeepCommandsAndFitSingleLine)
     }
 }
 
+class AutoModApplication : public MockApplication
+{
+public:
+    HighlightController *getHighlights() override
+    {
+        return &this->highlights;
+    }
+
+    IStreamerMode *getStreamerMode() override
+    {
+        return &this->streamer;
+    }
+
+    struct TestStreamerMode : DisabledStreamerMode {
+        bool isEnabled() const override
+        {
+            return this->enabled;
+        }
+
+        bool enabled = false;
+    } streamer;
+
+private:
+    HighlightController highlights{this->settings, &this->accounts};
+};
+
+TEST(ModerationChrome, AutoModActionsShareTheLastLineWhenTheyFit)
+{
+    AutoModApplication app;
+    app.settings.displaySevenTVPaints = false;
+    app.settings.hideModerationActions = false;
+    app.settings.clientDetectionIcon = false;
+    app.settings.chatFontFamily.setValue("Noctis Montserrat");
+    app.settings.automodHighlightColor.setValue("#ff404040");
+    TwitchChannel channel("fixture");
+    const eventsub::lib::payload::automod_message_hold::v2::Event event{
+        .broadcasterUserLogin = {"fixture"},
+        .userID = {"24"},
+        .userLogin = {"fixtureviewer"},
+        .userName = {"FixtureViewer"},
+        .messageID = {"fixture-held-42"},
+        .message = {.text = {"This held message wraps in a narrow chat split. END42"}},
+        .reason = std::string("automod"),
+    };
+    const auto previousLanguage = activeUiLanguage();
+    const auto resetLanguage = qScopeGuard([&] {
+        initializeUiLanguage(previousLanguage);
+    });
+    MessageColors colors;
+    colors.regularBg = QColor("#15151b");
+    colors.alternateBg = colors.regularBg;
+    colors.regularText = QColor("#e8e7ee");
+    for (const auto language : {"ru", "en"})
+    {
+        initializeUiLanguage(QString::fromLatin1(language));
+        const auto message = eventsub::makeAutomodHoldMessage(
+            &channel, QDateTime::currentDateTime(), event).first;
+        MessageLayout layout(message);
+        for (const auto scale : {1.F, 1.5F})
+        {
+            for (const int width : {1280, 560, 165, 112})
+            {
+                SCOPED_TRACE(::testing::Message() << language << ' ' << width << ' ' << scale);
+                layout.layout({.messageColors = colors,
+                               .flags = MessageElementFlag::Default,
+                               .width = width,
+                               .scale = scale,
+                               .imageScale = scale,
+                               .selectedChannel = nullptr,
+                               .message = *message}, false);
+                const MessageLayoutElement *allow = nullptr;
+                const MessageLayoutElement *deny = nullptr;
+                const MessageLayoutElement *bodyEnd = nullptr;
+                for (int y = 0; y < layout.getHeight(); ++y)
+                {
+                    for (int x = 0; x < width; ++x)
+                    {
+                        const auto *element = layout.getElementAt(QPointF(x, y));
+                        if (!element)
+                        {
+                            continue;
+                        }
+                        if (element->getLink().type == Link::AutoModAllow)
+                        {
+                            allow = element;
+                        }
+                        else if (element->getLink().type == Link::AutoModDeny)
+                        {
+                            deny = element;
+                        }
+                        else if (element->getText() == u"END42")
+                        {
+                            bodyEnd = element;
+                        }
+                    }
+                }
+                ASSERT_NE(bodyEnd, nullptr);
+                ASSERT_NE(allow, nullptr);
+                ASSERT_NE(deny, nullptr);
+                EXPECT_EQ(allow->getText(), uiText("Allow"));
+                EXPECT_EQ(deny->getText(), uiText("Deny"));
+                EXPECT_FALSE(allow->getRect().intersects(deny->getRect()));
+                EXPECT_LE(deny->getRect().right(), width - 13 * scale);
+                EXPECT_GE(deny->getRect().right(), width - 32 * scale);
+                for (const auto *button : {allow, deny})
+                {
+                    EXPECT_EQ(button->getLink().value, QStringLiteral("fixture-held-42"));
+                    EXPECT_GE(button->getLine(), bodyEnd->getLine());
+                    if (button->getLine() == bodyEnd->getLine())
+                    {
+                        EXPECT_LT(bodyEnd->getRect().right(), button->getRect().left());
+                    }
+                    else
+                    {
+                        EXPECT_GE(button->getRect().top(), bodyEnd->getRect().bottom());
+                    }
+                    EXPECT_GE(button->getRect().height(), 24 * scale);
+                    EXPECT_EQ(layout.getElementAt(button->getRect().topLeft() + QPointF(3, 3)), button);
+                    if (width >= 165)
+                    {
+                        EXPECT_FALSE(button->isElidedText());
+                    }
+                }
+                if (width >= 560)
+                {
+                    EXPECT_LT(allow->getRect().right(), deny->getRect().left());
+                    EXPECT_EQ(allow->getLine(), deny->getLine());
+                }
+                if (width == 1280)
+                {
+                    EXPECT_EQ(allow->getLine(), bodyEnd->getLine());
+                }
+                if (width == 112 && scale == 1.5F && activeUiLanguage() == u"ru")
+                {
+                    EXPECT_LE(allow->getRect().bottom(), deny->getRect().top());
+                }
+                const auto screenshot = qEnvironmentVariable("NOCTIS_AUTOMOD_ACTION_PREVIEW");
+                if (!screenshot.isEmpty() && activeUiLanguage() == u"ru" && scale == 1.5F)
+                {
+                    QImage image(width, layout.getHeight(), QImage::Format_ARGB32_Premultiplied);
+                    image.fill(colors.regularBg);
+                    QPainter painter(&image);
+                    layout.paint({.painter = painter,
+                                  .selection = Selection{},
+                                  .colorProvider = ColorProvider::instance(),
+                                  .messageColors = colors,
+                                  .preferences = {.enableAutomodHighlight = true},
+                                  .canvasWidth = width});
+                    painter.end();
+                    EXPECT_TRUE(image.save(screenshot + QString::number(width) + ".png"));
+                }
+            }
+        }
+
+        app.settings.hideModerationActions = true;
+        layout.layout({.messageColors = colors,
+                       .flags = MessageElementFlag::Default,
+                       .width = 560,
+                       .scale = 1,
+                       .imageScale = 1,
+                       .selectedChannel = nullptr,
+                       .message = *message}, false);
+        EXPECT_EQ(layout.getLineCount(), 0);
+        app.settings.hideModerationActions = false;
+    }
+}
+
+TEST(ModerationChrome, AutoModHighlightsReportedRangesAndRepeatedWords)
+{
+    namespace automod = eventsub::lib::automod;
+    AutoModApplication app;
+    app.settings.displaySevenTVPaints = false;
+    app.settings.hideModerationActions = false;
+    app.settings.clientDetectionIcon = false;
+    const auto previousLanguage = activeUiLanguage();
+    const auto resetLanguage = qScopeGuard([&] {
+        initializeUiLanguage(previousLanguage);
+    });
+    initializeUiLanguage(QStringLiteral("ru"));
+
+    TwitchChannel channel("fixture");
+    constexpr auto body = "😀 раз два три четыре ТРИ! трио";
+    eventsub::lib::payload::automod_message_hold::v2::Event event{
+        .broadcasterUserLogin = {"fixture"},
+        .userID = {"24"},
+        .userLogin = {"fixtureviewer"},
+        .userName = {"FixtureViewer"},
+        .messageID = {"fixture-held-42"},
+        .message = {.text = {body}},
+    };
+    MessageColors colors;
+    colors.regularBg = QColor("#15151b");
+    colors.alternateBg = colors.regularBg;
+    colors.regularText = QColor("#e8e7ee");
+    const auto check = [&](const QStringList &expectedMatches) {
+        const auto message = eventsub::makeAutomodHoldMessage(
+            &channel, QDateTime::currentDateTime(), event).first;
+        QStringList actualMatches;
+        bool bodyStarted = false;
+        for (const auto &element : message->elements)
+        {
+            if (bodyStarted)
+            {
+                const auto *text = dynamic_cast<const TextElement *>(element.get());
+                ASSERT_NE(text, nullptr);
+                if (text->color().type() == MessageColor::Custom)
+                {
+                    EXPECT_EQ(text->color().getColor(colors), QColor("#ff646e"));
+                    actualMatches.append(text->words().join(u' '));
+                }
+            }
+            bodyStarted |= dynamic_cast<const MentionElement *>(element.get()) != nullptr;
+        }
+        EXPECT_EQ(actualMatches, expectedMatches);
+
+        for (const int width : {850, 200})
+        {
+            MessageLayout layout(message);
+            layout.layout({.messageColors = colors,
+                           .flags = MessageElementFlag::Default,
+                           .width = width,
+                           .scale = 1.5F,
+                           .imageScale = 1.5F,
+                           .message = *message}, false);
+            QString copied;
+            layout.addSelectionText(copied, 0);
+            EXPECT_TRUE(copied.contains(QString::fromUtf8(body)))
+                << copied.toStdString();
+            const auto screenshot = qEnvironmentVariable("NOCTIS_AUTOMOD_MATCH_PREVIEW");
+            if (!screenshot.isEmpty() && width == 850 && !expectedMatches.isEmpty())
+            {
+                QImage image(width, layout.getHeight(), QImage::Format_ARGB32_Premultiplied);
+                image.fill(colors.regularBg);
+                QPainter painter(&image);
+                layout.paint({.painter = painter,
+                              .selection = Selection{},
+                              .colorProvider = ColorProvider::instance(),
+                              .messageColors = colors,
+                              .preferences = {.enableAutomodHighlight = true},
+                              .canvasWidth = width});
+                painter.end();
+                EXPECT_TRUE(image.save(screenshot + QString::number(expectedMatches.size()) + ".png"));
+            }
+        }
+    };
+
+    event.reason = automod::BlockedTermReason{
+        .termsFound = {{.boundary = {21, 23}}, {.boundary = {10, 12}}},
+    };
+    check({QStringLiteral("три"), QStringLiteral("ТРИ")});
+    app.settings.streamerModeHideBlockedTermText = true;
+    app.streamer.enabled = true;
+    check({});
+    app.streamer.enabled = false;
+    event.reason = automod::AutomodReason{
+        .category = {"swearing"}, .level = 1,
+        .boundaries = {{-1, 2}, {10, 12}, {11, 12}, {25, 40}},
+    };
+    check({QStringLiteral("три"), QStringLiteral("ТРИ")});
+    event.reason = std::string("automod");
+    check({});
+}
+
 TEST(ModerationChrome, HeaderIconsRenderAtSmallSizes)
 {
     const QStringList paths{
@@ -464,7 +736,8 @@ protected:
     }
 
     PaintedIndicator paint(MessagePtr message, float scale = 1.F,
-                           qreal dpr = 1., bool overlays = false)
+                           qreal dpr = 1., bool overlays = false,
+                           bool automodHighlight = false)
     {
         MessageColors colors;
         colors.regularBg = QColor(24, 25, 32);
@@ -478,7 +751,7 @@ protected:
         MessagePreferences preferences;
         preferences.fadeMessageHistory = overlays;
         preferences.separateMessages = overlays;
-        // Deliberately do not enable AutoMod or other highlight preferences.
+        preferences.enableAutomodHighlight = automodHighlight;
 
         MessageLayout layout(message);
         layout.layout(
@@ -611,11 +884,11 @@ TEST_F(PunishmentIndicatorTest, UsesTypedFlagsRatherThanSystemOrMessageText)
              false},
         Case{"held AutoMod text",
              {MessageFlag::AutoMod, MessageFlag::AutoModOffendingMessage},
-             true},
+             false},
         Case{"blocked-term hold",
              {MessageFlag::AutoMod, MessageFlag::AutoModBlockedTerm,
               MessageFlag::AutoModOffendingMessage},
-             true},
+             false},
         Case{"unban or untimeout",
              {MessageFlag::ModerationAction, MessageFlag::Untimeout},
              false},
@@ -633,6 +906,43 @@ TEST_F(PunishmentIndicatorTest, UsesTypedFlagsRatherThanSystemOrMessageText)
         EXPECT_EQ(!indicatorBounds(this->paint(indicatorMessage(test.flags)).image)
                        .isNull(),
                   test.stripe);
+    }
+}
+
+TEST_F(PunishmentIndicatorTest, AutoModHoldUsesOnlyATintedBackground)
+{
+    const auto highlight =
+        ColorProvider::instance().color(ColorType::AutomodHighlight);
+    const QColor previousColor = *highlight;
+    const auto restoreColor = qScopeGuard([&] {
+        *highlight = previousColor;
+    });
+    const auto held = indicatorMessage(
+        {MessageFlag::AutoMod, MessageFlag::AutoModOffendingMessage,
+         MessageFlag::AutoModOffendingMessageHeader});
+    const auto notice = makeAutoModHeldNotice(QDateTime::currentDateTime());
+    for (const auto &message : {MessagePtr(held), notice})
+    {
+        for (const auto scale : {1.F, 1.5F})
+        {
+            *highlight = QColor("#404040");
+            const auto painted = this->paint(message, scale, 1.5, false, true);
+            const int y = painted.image.height() / 2;
+            const auto color = painted.image.pixelColor(0, y);
+            EXPECT_GE(color.red() - color.blue(), 20);
+            EXPECT_GE(color.green() - color.blue(), 10);
+            EXPECT_EQ(painted.image.pixelColor(painted.image.width() - 1, y), color);
+            if (message == held)
+            {
+                EXPECT_TRUE(indicatorBounds(painted.image, scale).isNull());
+            }
+            EXPECT_EQ(this->paint(message, scale, 1.5).image.pixelColor(0, y),
+                      color);
+            *highlight = QColor("#392451");
+            EXPECT_EQ(this->paint(message, scale, 1.5, false, true)
+                          .image.pixelColor(0, y),
+                      *highlight);
+        }
     }
 }
 
@@ -748,6 +1058,34 @@ TEST_F(PunishmentIndicatorTest,
     EXPECT_FALSE(indicatorBounds(this->paint(deletion).image).isNull());
 }
 
+TEST_F(PunishmentIndicatorTest, TwitchPunishmentLiftsRenderPositiveNotice)
+{
+    namespace moderate = eventsub::lib::payload::channel_moderate::v2;
+    const auto now = QDateTime::currentDateTimeUtc();
+    const auto channel = std::make_shared<TwitchChannel>("lift_fixture");
+    moderate::Event event{};
+    event.moderatorUserLogin = {"fixturemod"};
+    event.moderatorUserName = {"FixtureMod"};
+    const auto checkLift = [&](const auto &action, Message::ChannelNotice type) {
+        eventsub::EventSubMessageBuilder builder(channel.get(), now);
+        eventsub::makeModerateMessage(builder, event, action);
+        const auto lift = builder.release();
+        EXPECT_EQ(lift->channelNotice, type);
+        EXPECT_TRUE(lift->flags.has(MessageFlag::Untimeout));
+        EXPECT_EQ(lift->timeoutUserID, "42");
+        const auto pixels = this->paint(lift).image;
+        EXPECT_FALSE(indicatorBounds(pixels).isNull());
+
+        auto restored = lift->clone();
+        restored->flags.set(MessageFlag::RecentMessage);
+        EXPECT_FALSE(indicatorBounds(this->paint(restored).image).isNull());
+    };
+    checkLift(moderate::Unban{{"42"}, {"user"}, {"User"}},
+              Message::ChannelNotice::ModerationUnban);
+    checkLift(moderate::Untimeout{{"42"}, {"user"}, {"User"}},
+              Message::ChannelNotice::ModerationUntimeout);
+}
+
 TEST_F(PunishmentIndicatorTest, RussianPunishmentsAndStackingKeepTheirMeaning)
 {
     const auto language = activeUiLanguage();
@@ -762,15 +1100,15 @@ TEST_F(PunishmentIndicatorTest, RussianPunishmentsAndStackingKeepTheirMeaning)
     auto timeout = MessageBuilder(timeoutMessage, "NickCase", "606", false,
                                   time).release();
     EXPECT_EQ(timeout->channelNotice, Message::ChannelNotice::ModerationTimeout);
-    EXPECT_TRUE(timeout->messageText.contains(
-        QStringLiteral("NickCase получил(а) мут на 10 мин 6 с.")));
+    EXPECT_EQ(timeout->messageText.trimmed(),
+              QStringLiteral("NickCase получил(а) мут на 10 мин 6 с"));
     EXPECT_FALSE(indicatorBounds(this->paint(timeout).image).isNull());
 
     auto ban = MessageBuilder(timeoutMessage, "NickCase", {}, false,
                               time).release();
     EXPECT_EQ(ban->channelNotice, Message::ChannelNotice::ModerationBan);
-    EXPECT_TRUE(ban->messageText.contains(
-        QStringLiteral("NickCase забанен(а) навсегда.")));
+    EXPECT_EQ(ban->messageText.trimmed(),
+              QStringLiteral("NickCase забанен(а) навсегда"));
     std::vector<MessagePtr> messages{timeout};
     addOrReplaceChannelTimeout(messages, ban, time,
         [&](auto index, const auto &, const auto &replacement) {
@@ -793,8 +1131,7 @@ TEST_F(PunishmentIndicatorTest, RussianPunishmentsAndStackingKeepTheirMeaning)
     EXPECT_TRUE(deletion->flags.has(MessageFlag::Deletion));
     EXPECT_EQ(deletion->messageText, QStringLiteral("Сообщение от nickcase удалено: Do not translate this"));
     auto clearChat = MessageBuilder::makeClearChatMessage(time, "ModCase", "channel", 2);
-    EXPECT_TRUE(clearChat->messageText.contains(QStringLiteral("ModCase очистил(а) чат.")));
-    EXPECT_TRUE(clearChat->messageText.contains(QStringLiteral("(×2)")));
+    EXPECT_EQ(clearChat->messageText.trimmed(), QStringLiteral("ModCase очистил(а) чат (×2)"));
 }
 
 }  // namespace

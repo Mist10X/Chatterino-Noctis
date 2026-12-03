@@ -12,9 +12,9 @@
 
 namespace chatterino::repeatcommand {
 
-inline constexpr int MaxMessages = 10;
+inline constexpr int MaxMessages = 20;
 // Privileged senders still share the account-level rolling-window budget.
-inline constexpr int PrivilegedSendSpacingMs = 65;
+inline constexpr int PrivilegedSendSpacingMs = 30;
 inline constexpr int IntervalMs = PrivilegedSendSpacingMs + 5;
 
 inline bool validTrigger(const QString &text)
@@ -35,10 +35,13 @@ inline std::optional<Invocation> parse(const QString &text)
     const auto fields = text.simplified().split(u' ');
     if (fields.size() != 2 || !validTrigger(fields.front()))
         return {};
-    static const QRegularExpression countPattern(QStringLiteral("\\A(?:[1-9]|10)\\z"));
+    static const QRegularExpression countPattern(QStringLiteral("\\A[1-9][0-9]?\\z"));
     if (!countPattern.match(fields.back()).hasMatch())
         return {};
-    return Invocation{fields.front().toCaseFolded(), fields.back().toInt()};
+    const int count = fields.back().toInt();
+    if (count > MaxMessages)
+        return {};
+    return Invocation{fields.front().toCaseFolded(), count};
 }
 
 inline bool matches(const QStringList &triggers, const Invocation &invocation)

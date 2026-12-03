@@ -5,6 +5,8 @@
 #include "PublicLogsChecks.hpp"
 #include "common/Channel.hpp"
 #include "messages/Message.hpp"
+#include "messages/MessageBuilder.hpp"
+#include "widgets/Scrollbar.hpp"
 #include "widgets/buttons/LabelButton.hpp"
 #include "widgets/dialogs/UserInfoPopup.hpp"
 #include "widgets/helper/ChannelView.hpp"
@@ -59,7 +61,20 @@ inline void runHistoryChecks(
     publiclogs::setMirrorsForTesting(server.bases(), 300);
     first.allowPublicHistory = true;
     first.autoFillHistory = false;
+    for (int i = 0; i < 38; ++i)
+    {
+        auto recent = MessageBuilder(systemMessage, QStringLiteral("Recent fixture message %1").arg(i)).release();
+        recent->id = QStringLiteral("fixture-recent-%1").arg(i);
+        recent->userID = first.userId;
+        recent->loginName = first.login;
+        recent->serverReceivedTime = original->serverReceivedTime.addSecs(i + 1);
+        first.messages->addMessage(recent, MessageContext::Repost);
+    }
     popup.setOfflinePreviewData(first);
+    const auto atLatest = [&] {
+        auto *view = popup.findChild<ChannelView *>();
+        return view && !view->getScrollBar().isHidden() && view->getScrollBar().isAtBottom();
+    };
 
     const auto find = [&](const QString &id) -> MessagePtr {
         if (const auto *view = popup.findChild<ChannelView *>())
@@ -88,9 +103,11 @@ inline void runHistoryChecks(
     QTimer::singleShot(100, &idle, &QEventLoop::quit);
     idle.exec();
     check("opening ordinary public card makes no history request", server.requests() == 0);
+    check("card opens at newest messages in a full history", waitUntil(atLatest, 500));
     load();
     check("manual history request imports older matching messages",
           waitUntil([&] { return bool(find("public-first")); }, 6000));
+    check("inserting older messages keeps the view at the latest when at the bottom", waitUntil(atLatest, 500));
     const auto imported = find("public-first");
     check("public history preserves explicit capitalization and Twitch ID",
           imported && imported->displayName == first.login.toUpper() &&

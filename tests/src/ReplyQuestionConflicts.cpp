@@ -99,7 +99,8 @@ TEST(RepeatCommand, StrictCountAndWholeCommand)
         EXPECT_TRUE(matches({QStringLiteral("!ТГ")}, *parsed));
         EXPECT_FALSE(matches({QStringLiteral("!тгр")}, *parsed));
     }
-    for (const auto *bad : {"!tg", "!tg0", "!tg 0", "!tg 11", "!tg 999999",
+    ASSERT_TRUE(parse(QStringLiteral("!тг 20")));
+    for (const auto *bad : {"!tg", "!tg0", "!tg 0", "!tg 21", "!tg 99", "!tg 999999",
                             "!tg -1", "!tg +5", "!tg 05", "!tg 5x", "!tg 5 6", "x !tg 5"})
         EXPECT_FALSE(parse(QString::fromUtf8(bad)));
     EXPECT_FALSE(validOutput(QStringLiteral("!tg 5")));
@@ -117,19 +118,19 @@ TEST(RepeatCommand, BatchIsBoundedAndStopsOnRejectedDispatch)
     Batch batch;
     int sent = 0;
     EXPECT_FALSE(batch.start(0, [] { return true; }));
-    EXPECT_FALSE(batch.start(11, [] { return true; }));
+    EXPECT_FALSE(batch.start(MaxMessages + 1, [] { return true; }));
     QEventLoop loop;
     QTimer::singleShot(5000, &loop, &QEventLoop::quit);
     QElapsedTimer spacing;
     spacing.start();
-    ASSERT_TRUE(batch.start(10, [&] {
+    ASSERT_TRUE(batch.start(MaxMessages, [&] {
         EXPECT_GE(spacing.restart(), IntervalMs - 1);
-        if (++sent == 10) loop.quit();
+        if (++sent == MaxMessages) loop.quit();
         return true;
     }));
     EXPECT_FALSE(batch.start(1, [] { return true; }));
     loop.exec();
-    EXPECT_EQ(sent, 10);
+    EXPECT_EQ(sent, MaxMessages);
     EXPECT_FALSE(batch.active());
     sent = 0;
     QEventLoop stopped;

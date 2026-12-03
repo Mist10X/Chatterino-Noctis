@@ -5,6 +5,7 @@
 #include "providers/links/ImagePreview.hpp"
 
 #include "Application.hpp"
+#include "common/network/PublicContentPath.hpp"
 #include "providers/links/LinkInfo.hpp"
 #include "providers/links/LinkResolver.hpp"
 #include "messages/Image.hpp"
@@ -37,6 +38,17 @@ QCache<QString, ImagePtr> &uploads()
 QCache<QString, ImagePtr> &originals()
 {
     static QCache<QString, ImagePtr> value(64);  // MiB, on-demand viewer only
+    return value;
+}
+
+bool loadsOriginalOnHover(const QString &host)
+{
+    return host == noctis::ImageClubHost || host == noctis::SnowrsImageHost;
+}
+
+QCache<QString, std::weak_ptr<Image>> &originalRequests()
+{
+    static QCache<QString, std::weak_ptr<Image>> value(96);
     return value;
 }
 
@@ -243,6 +255,30 @@ QString originalImageUrl(const QString &link, const QString &thumbnail)
         if (encoded.startsWith(prefix))
             target = QUrl::fromPercentEncoding(encoded.sliced(prefix.size()).toUtf8());
     }
+    const QUrl postUrl(link, QUrl::StrictMode);
+    if (loadsOriginalOnHover(postUrl.host()))
+    {
+        const QUrl media(target.isEmpty() ? thumbnail : target, QUrl::StrictMode);
+        if (!postUrl.isValid() || postUrl.scheme() != u"https" || !postUrl.userInfo().isEmpty() ||
+            postUrl.hasQuery() || postUrl.hasFragment() || (postUrl.port() != -1 && postUrl.port() != 443) ||
+            postUrl.host() != media.host() ||
+            noctis::publicContentPath(media, noctis::PublicContentKind::Original).isEmpty())
+            return {};
+        const auto mediaPath = media.path(QUrl::FullyEncoded);
+        const auto postPath = postUrl.path(QUrl::FullyEncoded);
+        auto expectedPost = QStringLiteral("/v") + mediaPath;
+        if (postUrl.host() == noctis::ImageClubHost)
+        {
+            // The media path above has already been checked as /media/<id>.<ext>.
+            const auto id = QStringView(mediaPath).sliced(7, mediaPath.indexOf(u'.', 7) - 7);
+            expectedPost = QStringLiteral("/i/") + id;
+        }
+        if (postPath != mediaPath && postPath != expectedPost &&
+            !(postUrl.host() == noctis::ImageClubHost && postPath == expectedPost + u'/'))
+            return {};
+        const auto original = QStringLiteral("https://") + media.host() + mediaPath;
+        return original == thumbnail ? QString{} : original;
+    }
     for (const auto &candidate : {target, link})
     {
         const QUrl url(candidate, QUrl::StrictMode);
@@ -262,6 +298,37 @@ QString originalImageUrl(const QString &link, const QString &thumbnail)
         }
     }
     return {};
+}
+
+ImagePtr viewerOriginal(const QString &link, const ImagePtr &thumbnail)
+{
+    if (wasDeleted(link))
+        return {};
+    if (auto local = cachedOriginal(link))
+        return local;
+    if (!thumbnail)
+        return {};
+    const auto url = originalImageUrl(link, thumbnail->url().string);
+    if (url.isEmpty())
+        return {};
+    if (!loadsOriginalOnHover(QUrl(link, QUrl::StrictMode).host()))
+        return Image::fromLinkOriginal({url});
+
+    auto &requests = originalRequests();
+    if (const auto *request = requests.object(url))
+    {
+        if (auto image = request->lock())
+            return image;
+    }
+    auto image = Image::fromLinkOriginal({url});
+    requests.insert(url, new std::weak_ptr<Image>(image));
+    return image;
+}
+
+ImagePtr hoverOriginal(const QString &link, const ImagePtr &thumbnail)
+{
+    return loadsOriginalOnHover(QUrl(link, QUrl::StrictMode).host())
+        ? viewerOriginal(link, thumbnail) : nullptr;
 }
 
 ImagePtr getOrRequest(LinkInfo &info)

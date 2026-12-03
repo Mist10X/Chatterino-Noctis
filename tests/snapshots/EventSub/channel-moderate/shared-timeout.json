@@ -177,21 +177,6 @@
                     "words": [
                         "testaccount_420"
                     ]
-                },
-                {
-                    "color": "System",
-                    "flags": "Text",
-                    "link": {
-                        "type": "None",
-                        "value": ""
-                    },
-                    "style": "ChatMedium",
-                    "tooltip": "",
-                    "trailingSpace": true,
-                    "type": "TextElement",
-                    "words": [
-                        "."
-                    ]
                 }
             ],
             "externalBadges": [
@@ -201,8 +186,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "nerixyz",
-            "messageText": "nerixyz timed out twitchdev for 10m in testaccount_420. ",
-            "searchText": "nerixyz timed out twitchdev for 10m in testaccount_420. ",
+            "messageText": "nerixyz timed out twitchdev for 10m in testaccount_420",
+            "searchText": "nerixyz timed out twitchdev for 10m in testaccount_420",
             "serverReceivedTime": "2025-02-22T17:54:04Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",

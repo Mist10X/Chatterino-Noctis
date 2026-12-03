@@ -10,7 +10,7 @@
 
 namespace chatterino::moderationchrome {
 
-enum class Kind { Timeout, Ban, Unban, CrossBan, CrossUnban, Pin, Delete, Custom };
+enum class Kind { Timeout, Ban, Unban, CrossBan, CrossUnban, Pin, Delete, Custom, AutoModAllow, AutoModDeny };
 
 inline QColor tone(Kind kind, bool light)
 {
@@ -19,9 +19,11 @@ inline QColor tone(Kind kind, bool light)
         case Kind::Ban:
         case Kind::CrossBan:
         case Kind::Delete:
+        case Kind::AutoModDeny:
             return light ? QColor("#a83f51") : QColor("#e6a0a9");
         case Kind::Unban:
         case Kind::CrossUnban:
+        case Kind::AutoModAllow:
             return light ? QColor("#277c61") : QColor("#8ac5ae");
         case Kind::Timeout:
             return light ? QColor("#805c2d") : QColor("#d8b98b");
@@ -45,7 +47,8 @@ inline QString durationLabel(QString number, QString unit)
 
 inline bool hasGlyph(Kind kind)
 {
-    return kind != Kind::Timeout && kind != Kind::Custom;
+    return kind != Kind::Timeout && kind != Kind::Custom &&
+           kind != Kind::AutoModAllow && kind != Kind::AutoModDeny;
 }
 
 inline void paintGlyph(QPainter &p, Kind kind, const QRectF &rect, QColor color)

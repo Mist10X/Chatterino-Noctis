@@ -503,6 +503,7 @@ QWidget *section(const QString &title, QWidget *body)
 /// Everything the window shows; `waiting` is set when a picture still loads.
 QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
 {
+    ChannelStats::requestCategoryNames(channelName, anonymous);
     const auto data = ChannelStats::get(channelName, anonymous);
     auto *content = new QWidget;
     content->setObjectName(QStringLiteral("content"));

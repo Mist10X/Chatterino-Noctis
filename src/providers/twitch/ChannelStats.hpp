@@ -91,6 +91,8 @@ public:
     /// A copy of the numbers so far (empty if the channel is not counted).
     static ChannelStatsData get(const QString &channelName, bool anonymous = false);
     static void requestHistory(const QString &channelName, bool anonymous = false);
+    /// Resolve missing titles for the visible statistics in one Helix batch.
+    static void requestCategoryNames(const QString &channelName, bool anonymous);
     /// Offline deterministic checks (only available in the test application).
     static QJsonArray fixtureChecks();
 };

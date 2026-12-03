@@ -13,6 +13,7 @@
 #include <QLayout>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -32,6 +33,7 @@ struct TooltipEntry {
     // link and screenshot dimensions remain independent of this setting.
     float previewScale = 0.F;
     bool linkPreview = false;
+    ImagePtr original;
 
     static TooltipEntry scaled(ImagePtr image, QString text, float scale);
 };
@@ -68,6 +70,7 @@ protected:
 private:
     void updateFont();
     void placeNearCursor();
+    void refreshOriginal();
     QRect linkPreviewArea(const QPoint &cursor) const;
     QSize linkPreviewLimit(const QPoint &cursor) const;
 
@@ -91,6 +94,8 @@ private:
     std::optional<QPoint> cursorPosition_;
     QPointer<BaseWidget> source_;
     bool hasLinkPreview_ = false;
+    ImagePtr original_;
+    QTimer originalTimer_;
 
     pajlada::Signals::SignalHolder connections_;
 };

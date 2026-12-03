@@ -2336,11 +2336,14 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
     this->updateID();
 
     this->queueLayout();
-    if (!this->isVisible() && !this->scrollBar_->isVisible())
+    if (this->context_ == Context::UserCard)
     {
-        // If we're not visible and the scrollbar is not (yet) visible,
-        // we need to make sure that it's at the bottom when this view is laid
-        // out later.
+        // When the card is opened or its history channel is rebuilt, start at
+        // the latest messages. An explicit history anchor is restored separately.
+        this->scrollBar_->scrollToBottom(false);
+    }
+    else if (!this->isVisible() && !this->scrollBar_->isVisible())
+    {
         this->scrollBar_->scrollToBottom();
     }
     this->queueUpdate();
@@ -3563,17 +3566,25 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
             pixels.scale(maxDips * dpr, Qt::KeepAspectRatio);
         }
         const auto *mode = getApp()->getStreamerMode();
+        const auto &url = picture->getLink().value;
         if (!getSettings()->linkInfoTooltip || !getSettings()->showImagePreviews ||
             (getSettings()->streamerModeHideLinkThumbnails && mode && mode->isEnabled()) ||
-            imagepreview::wasDeleted(picture->getLink().value) ||
-            pixels.width() <= picture->getRect().width() * dpr)
+            imagepreview::wasDeleted(url))
+        {
+            this->tooltipWidget_->hide();
+            return;
+        }
+        auto original = imagepreview::hoverOriginal(url, image);
+        if (!original && pixels.width() <= picture->getRect().width() * dpr)
         {
             this->tooltipWidget_->hide();
             return;
         }
         this->tooltipWidget_->setOne({.image = image, .text = {},
                                      .customWidth = pixels.width(),
-                                     .customHeight = pixels.height()});
+                                     .customHeight = pixels.height(),
+                                     .linkPreview = bool(original),
+                                     .original = std::move(original)});
         this->tooltipWidget_->showNearCursor(event->globalPosition().toPoint());
         return;
     }
@@ -5317,6 +5328,7 @@ void ChannelView::setLinkInfoTooltip(LinkInfo *info)
     }
 
     ImagePtr thumbnail;
+    ImagePtr original;
     const int thumbnailSize = getSettings()->thumbnailSize;
     if (thumbnailSize > 0 && !imagepreview::wasDeleted(info->originalUrl()))
     {
@@ -5330,6 +5342,10 @@ void ChannelView::setLinkInfoTooltip(LinkInfo *info)
         {
             thumbnail = Image::fromResourcePixmap(getResources().streamerMode);
         }
+        else
+        {
+            original = imagepreview::hoverOriginal(info->originalUrl(), thumbnail);
+        }
     }
 
     const auto thumbnailPixels = qRound(thumbnailSize * this->devicePixelRatioF());
@@ -5339,6 +5355,7 @@ void ChannelView::setLinkInfoTooltip(LinkInfo *info)
         .customWidth = thumbnailPixels,
         .customHeight = thumbnailPixels,
         .linkPreview = true,
+        .original = std::move(original),
     });
 
     if (info->isLoaded())

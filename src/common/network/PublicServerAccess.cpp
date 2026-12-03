@@ -221,12 +221,14 @@ public:
             }
             if (this->credential_)
             {
-                auto *logout = this->send(QStringLiteral("/client/logout"), *this->credential_, this->lastRoute_);
+                auto *logout = this->send(QStringLiteral("/client/logout"), &*this->credential_, this->lastRoute_);
                 QObject::connect(logout, &QNetworkReply::finished, logout, &QObject::deleteLater);
             }
             this->uid_ = uid;
             this->credential_.reset();
             this->status_ = QStringLiteral("request");
+            this->promptAllowed_.reset();
+            this->manualStatusRequested_ = false;
             this->requestCode_.clear();
             this->requestClicked_ = false;
             this->applicationRetryQueued_ = false;
@@ -240,6 +242,7 @@ public:
             return;
         }
         this->login_ = account->getUserName().toLatin1();
+        this->manualStatusRequested_ |= interactive;
         if (this->applicationRetryQueued_)
             return; // the explicit click remains pending; periodic status does not cancel it
         if (interactive)
@@ -259,6 +262,11 @@ public:
                 ? QStringLiteral("credential_unreadable")
                 : state == CredentialState::Missing && !interactive
                     ? QStringLiteral("request") : QStringLiteral("unavailable");
+            const auto &args = getApp()->getArgs();
+            if (!interactive && !args.uiSnapshot && !args.dontSaveSettings && !args.isolationReport)
+            {
+                this->query(false, false, 0);
+            }
             return;
         }
         this->credential_->generation = this->generation_;
@@ -270,13 +278,25 @@ public:
         return this->status_;
     }
 
+    bool shouldShowPrompt() const
+    {
+        return getSettings()->mist1xShareId &&
+               (this->uid_.isEmpty() || this->promptAllowed_.value_or(false));
+    }
+
+    bool shouldShowOutage() const
+    {
+        return showPublicServerOutage(this->shouldShowPrompt(), this->manualStatusRequested_);
+    }
+
     QString requestCode() const
     {
         return this->requestCode_;
     }
 
 private:
-    QNetworkReply *send(const QString &path, const PublicServerCredential &credential, int route)
+    QNetworkReply *send(const QString &path, const PublicServerCredential *credential, int route,
+                        bool automatic = false)
     {
         QNetworkRequest request(publicServerUrl(route, path));
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
@@ -284,12 +304,21 @@ private:
         request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
         request.setTransferTimeout(PublicStatusTimeoutMs);
-        request.setRawHeader("X-Noctis-Client", credential.id);
-        request.setRawHeader("X-Noctis-Key", credential.key);
-        request.setRawHeader("X-Noctis-Twitch", credential.twitchId);
+        if (credential)
+        {
+            request.setRawHeader("X-Noctis-Client", credential->id);
+            request.setRawHeader("X-Noctis-Key", credential->key);
+        }
+        else
+        {
+            request.setRawHeader("X-Noctis-Prompt-Only", "1");
+        }
+        request.setRawHeader("X-Noctis-Twitch", credential ? credential->twitchId : this->uid_);
         request.setRawHeader("X-Noctis-Version", MIST1X_VERSION);
         if (path == QStringLiteral("/client/start"))
             request.setRawHeader("X-Noctis-Login", this->login_);
+        if (automatic)
+            request.setRawHeader("X-Noctis-Automatic", "1");
         auto *reply = this->manager_.post(request, QByteArray{});
         // Qt's transfer timeout measures inactivity, not the whole operation.
         // The startup gate needs a known upper bound for both sequential routes.
@@ -306,11 +335,12 @@ private:
 
     void query(bool interactive, bool application, int route, bool automatic = false)
     {
+        const auto *credential = this->credential_ ? &*this->credential_ : nullptr;
         {
             QMutexLocker guard(&leaseMutex);
             // A previously registered installation may still be obtaining its
             // first lease when the tabs start requesting history.
-            leasePending = (!lease || leaseExpiry.hasExpired()) &&
+            leasePending = credential && (!lease || leaseExpiry.hasExpired()) &&
                 (this->status_ == QStringLiteral("request") ||
                  this->status_ == QStringLiteral("approved") ||
                  this->status_ == QStringLiteral("reconnecting") ||
@@ -318,7 +348,7 @@ private:
         }
         const auto generation = this->generation_;
         auto *reply = this->send(application ? QStringLiteral("/client/start") : QStringLiteral("/client/status"),
-                                 *this->credential_, route);
+                                 credential, route, automatic);
         this->reply_ = reply;
         QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, generation, interactive, application, route, automatic] {
             reply->deleteLater();
@@ -330,6 +360,9 @@ private:
             const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const auto result = QJsonDocument::fromJson(reply->readAll()).object();
             QString status = recognized ? result["status"].toString() : QString{};
+            if (recognized && code == 200 && reply->error() == QNetworkReply::NoError &&
+                !transientPublicStatus(status))
+                updatePublicServerPrompt(this->promptAllowed_, reply->rawHeader("X-Noctis-Suppress-Prompt"));
             if (recognized && code == 429 && status.isEmpty())
                 status = QStringLiteral("busy");
             if (recognized && (code == 401 || code == 403) && status.isEmpty())
@@ -345,6 +378,13 @@ private:
             }
             const bool clicked = interactive || this->requestClicked_;
             this->requestClicked_ = false;
+            if (!this->credential_)
+            {
+                this->timer_.setInterval(5 * 60 * 1000);
+                if (clicked)
+                    this->update(true);
+                return;
+            }
             if (recognized && applicationAlreadyProcessed(status))
                 rememberApplied(*this->credential_);
             if (!status.isEmpty())
@@ -357,7 +397,8 @@ private:
                 return;
             }
             if (!application && !clicked &&
-                shouldAutoApply(autoApplicationEnabled(), getSettings()->mist1xShareId,
+                shouldAutoApply(autoApplicationEnabled() && this->promptAllowed_.value_or(false),
+                                getSettings()->mist1xShareId,
                                 !this->uid_.isEmpty(),
                                 QFileInfo::exists(appliedMarker(*this->credential_)),
                                 status, this->status_))
@@ -461,6 +502,8 @@ private:
     bool applicationRetryQueued_ = false;
     int applicationRetries_ = 0;
     QString status_ = QStringLiteral("request");
+    std::optional<bool> promptAllowed_;
+    bool manualStatusRequested_ = false;
     QString requestCode_;
 };
 
@@ -472,6 +515,11 @@ void startPublicServerAccess()
 {
     if (!controller)
         controller = new PublicAccess(QCoreApplication::instance());
+}
+
+bool shouldShowPublicServerPrompt()
+{
+    return !controller || controller->shouldShowPrompt();
 }
 
 void requestPublicServerAccess()
@@ -525,7 +573,11 @@ QString publicServerStatus()
         return uiText("Noctis Server access is unavailable for this account.");
     if (status == QStringLiteral("unavailable") || status == QStringLiteral("busy") ||
         status == QStringLiteral("reconnecting") || status == QStringLiteral("approved"))
+    {
+        if (controller && !controller->shouldShowOutage())
+            return {};
         return uiText("Noctis Server is temporarily unavailable.");
+    }
     return uiText("Request access to Noctis Server. Approval is manual.");
 }
 

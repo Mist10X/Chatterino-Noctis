@@ -42,7 +42,9 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
+#include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "widgets/dialogs/ModerationWorkspaceDialog.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/TwitchNameHistory.hpp"
@@ -55,6 +57,7 @@
 #include "singletons/Theme.hpp"
 #include "singletons/WindowManager.hpp"
 #include "util/Clipboard.hpp"
+#include "util/FormatTime.hpp"
 #include "util/FormatTime.hpp"
 #include "util/Helpers.hpp"
 #include "util/IncognitoBrowser.hpp"
@@ -154,6 +157,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -1889,6 +1893,13 @@ bool checkMessageUserName(const QString &userName, MessagePtr message,
     return (isSubscription || isModAction || isSelectedUser);
 }
 
+bool isUsercardChatMessage(const MessagePtr &message, const QString &userId, const QString &login)
+{
+    return message && !message->flags.has(MessageFlag::System) &&
+           (!userId.isEmpty() ? message->userID == userId
+                              : message->loginName.compare(login, Qt::CaseInsensitive) == 0);
+}
+
 bool messageHasTwitchBadge(const Message &message, QStringView badge)
 {
     const auto badgeName = badge.toString();
@@ -3386,6 +3397,40 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         auto *stripLayout = new QHBoxLayout(strip);
         stripLayout->setContentsMargins(10, 5, 10, 5);
         auto *timeout = new TimeoutWidget(this->ui_.localModerationHost);
+        auto *punishments = new QToolButton(this->ui_.localModerationHost);
+        punishments->setText(uiText("Punishment history (Twitch)"));
+        punishments->setObjectName("UsercardPunishmentHistory");
+        punishments->setProperty("usercardQuickAction", true);
+        punishments->setCursor(Qt::PointingHandCursor);
+        punishments->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        this->ui_.punishmentHistory = punishments;
+        this->ui_.localModerationHost->layout()->addWidget(punishments);
+        punishments->hide();
+
+        const auto canShowHistory = [this] {
+            auto *channel = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
+            return !this->offlinePreview_ && channel && !this->userId_.isEmpty() &&
+                   this->showLocalModerationPanel() && canOpenModerationWorkspace(*channel);
+        };
+        QObject::connect(punishments, &QToolButton::clicked, this, [this, canShowHistory] {
+            if (!canShowHistory())
+                return;
+            auto channel = std::dynamic_pointer_cast<TwitchChannel>(this->underlyingChannel_);
+            auto *parent = this->split_ ? static_cast<QWidget *>(this->split_) :
+                static_cast<QWidget *>(&getApp()->getWindows()->getMainWindow());
+            showModerationWorkspaceDialog(parent, std::move(channel), this->userId_, this->userName_);
+        });
+        const auto updateHistoryButton = [this, punishments, canShowHistory] {
+            const bool show = canShowHistory();
+            if (punishments->isHidden() == show)
+            {
+                punishments->setVisible(show);
+                this->scheduleExpandedBadgeFit();
+            }
+        };
+        std::ignore = this->userStateChanged_.connect(updateHistoryButton);
+        if (auto *module = ModeratorAutoReplies::existing())
+            this->signalHolder_.managedConnect(module->changed, updateHistoryButton);
         timeout->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         stripLayout->addWidget(timeout, 1, Qt::AlignVCenter);
         this->ui_.timeoutWidget = timeout;
@@ -4222,8 +4267,12 @@ void UserInfoPopup::updateQuickActionLayout()
     if (!this->ui_.quickActions || !this->ui_.profileScroll)
         return;
     const auto scale = std::max(0.75F, this->scale());
-    const auto iconOnly = this->ui_.profileScroll->viewport()->width() < int(250 * scale);
     const auto font = getApp()->getFonts()->getFont(FontStyle::ChatMedium, scale);
+    if (auto *history = this->ui_.punishmentHistory)
+    {
+        history->setFont(font);
+        history->setFixedHeight(int(30 * scale));
+    }
     const bool light = this->theme->isLightTheme();
     const QColor color(light ? "#67557e" : "#b4a4d5");
     const auto iconSize = std::max(12, int(15 * scale));
@@ -4236,8 +4285,6 @@ void UserInfoPopup::updateQuickActionLayout()
         auto *button = buttons[i];
         button->setFont(font);
         button->setFixedHeight(int(30 * scale));
-        button->setToolButtonStyle(iconOnly ? Qt::ToolButtonIconOnly :
-                                             Qt::ToolButtonTextBesideIcon);
         button->setIconSize(QSize(iconSize, iconSize));
         if (button->property("quickIconKey").toString() == key)
             continue;
@@ -4273,6 +4320,54 @@ void UserInfoPopup::updateQuickActionLayout()
         p.end();
         button->setIcon(QIcon(pixmap));
         button->setProperty("quickIconKey", key);
+    }
+
+    const auto requiredWidth = [](QToolButton *button, Qt::ToolButtonStyle display) {
+        button->setToolButtonStyle(display);
+        return button->sizeHint().width();
+    };
+    const auto visible = std::ranges::count_if(buttons, [](const auto *button) {
+        return !button->isHidden();
+    });
+    const auto *layout = this->ui_.quickActions->layout();
+    const auto margins = layout->contentsMargins();
+    const int available = this->ui_.profileScroll->viewport()->width() -
+        margins.left() - margins.right() - layout->spacing() * std::max(0, int(visible) - 1);
+    std::array display{Qt::ToolButtonTextBesideIcon, Qt::ToolButtonTextBesideIcon,
+                       Qt::ToolButtonTextBesideIcon};
+    std::array<int, 3> widths{};
+    int total = 0;
+    for (size_t i = 0; i < buttons.size(); ++i)
+    {
+        if (buttons[i]->isHidden())
+            continue;
+        widths[i] = requiredWidth(buttons[i], display[i]);
+        total += widths[i];
+    }
+
+    // Keep the full profile label, even when the smaller neighboring actions
+    // need to become icons to fit the user's chosen column width.
+    const auto compact = [&](size_t i, Qt::ToolButtonStyle style) {
+        if (total <= available || buttons[i]->isHidden())
+            return;
+        total -= widths[i];
+        display[i] = style;
+        widths[i] = requiredWidth(buttons[i], style);
+        total += widths[i];
+    };
+    compact(2, Qt::ToolButtonIconOnly);
+    compact(0, Qt::ToolButtonIconOnly);
+    compact(1, Qt::ToolButtonTextOnly);
+    if (total > available && !buttons[1]->isHidden())
+    {
+        buttons[1]->setFont(getApp()->getFonts()->getFont(FontStyle::UiTabs, scale));
+        widths[1] = requiredWidth(buttons[1], display[1]);
+    }
+    for (size_t i = 0; i < buttons.size(); ++i)
+    {
+        auto *button = buttons[i];
+        button->setMinimumWidth(widths[i]);
+        button->setToolTip(display[i] == Qt::ToolButtonIconOnly ? button->accessibleName() : QString{});
     }
 }
 
@@ -5363,39 +5458,30 @@ void UserInfoPopup::refreshTargetModerationStatus()
         ? this->userId_ == channel->roomId()
         : this->userName_.compare(this->underlyingChannel_->getName(), Qt::CaseInsensitive) == 0;
 
-    for (const auto &message : this->underlyingChannel_->getMessageSnapshot())
+    this->isMod_ = false;
+    const auto messages = this->underlyingChannel_->getMessageSnapshot();
+    const auto latest = std::find_if(messages.rbegin(), messages.rend(), [this](const auto &message) {
+        return isUsercardChatMessage(message, this->userId_, this->userName_);
+    });
+    if (latest != messages.rend())
     {
-        this->updateTargetModerationStatusFromMessage(message);
-
-        if (this->isMod_ && this->isBroadcaster_)
-        {
-            break;
-        }
+        this->updateTargetModerationStatusFromMessage(*latest);
     }
 }
 
 bool UserInfoPopup::updateTargetModerationStatusFromMessage(
     const MessagePtr &message)
 {
-    if (message == nullptr || (this->userName_.isEmpty() && this->userId_.isEmpty()))
+    if ((this->userName_.isEmpty() && this->userId_.isEmpty()) ||
+        !isUsercardChatMessage(message, this->userId_, this->userName_))
     {
         return false;
     }
 
-    if (!this->userId_.isEmpty()
-            ? message->userID != this->userId_
-            : message->loginName.compare(this->userName_, Qt::CaseInsensitive) != 0)
-    {
-        return false;
-    }
-
-    bool changed = false;
-    if (!this->isMod_ && (messageHasTwitchBadge(*message, u"moderator") ||
-                          messageHasTwitchBadge(*message, u"lead_moderator")))
-    {
-        this->isMod_ = true;
-        changed = true;
-    }
+    const bool moderator = messageHasTwitchBadge(*message, u"moderator") ||
+                           messageHasTwitchBadge(*message, u"lead_moderator");
+    bool changed = this->isMod_ != moderator;
+    this->isMod_ = moderator;
     if (!this->isBroadcaster_ &&
         (messageHasTwitchBadge(*message, u"broadcaster") ||
          (this->underlyingChannel_ &&
@@ -5411,8 +5497,11 @@ bool UserInfoPopup::updateTargetModerationStatusFromMessage(
 
 bool UserInfoPopup::showLocalModerationPanel() const
 {
-    return (!this->split_ || this->split_->getModerationMode()) &&
-           this->shouldShowModerationActions(false);
+    if (this->split_ && !this->split_->getModerationMode())
+        return false;
+    if (const auto *channel = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()))
+        return channel->hasModRights() && (!this->userName_.isEmpty() || !this->userId_.isEmpty());
+    return this->shouldShowModerationActions(false);
 }
 
 void UserInfoPopup::refreshUsercardModerationCounts()
@@ -5471,22 +5560,16 @@ void UserInfoPopup::refreshUsercardModerationCounts()
                 self->ui_.timeoutWidget->setPunishmentStatus(uiText("Banned"), true);
                 return;
             }
-            if (status.timeoutExpiresAt.isValid())
+            if (status.timeoutExpiresAt > QDateTime::currentDateTimeUtc())
             {
-                const auto local = status.timeoutExpiresAt.toLocalTime();
-                self->ui_.timeoutWidget->setPunishmentStatus(
-                    uiText("Timeout until %1").arg(local.toString(
-                        local.date() == QDate::currentDate() ? "HH:mm" : "dd.MM HH:mm")), true);
-                const auto delay = std::clamp<qint64>(
-                    QDateTime::currentDateTimeUtc().msecsTo(status.timeoutExpiresAt) + 250,
-                    250, 24LL * 60 * 60 * 1000);
-                QTimer::singleShot(int(delay), self, [self, valid] {
-                    if (valid())
-                    {
-                        self->moderationCountsKey_.clear();
-                        self->refreshUsercardModerationCounts();
-                    }
-                });
+                self->ui_.timeoutWidget->startPunishmentCountdown(
+                    status.timeoutExpiresAt, [self, valid] {
+                        if (valid())
+                        {
+                            self->moderationCountsKey_.clear();
+                            self->refreshUsercardModerationCounts();
+                        }
+                    });
                 return;
             }
             self->ui_.timeoutWidget->setPunishmentStatus(uiText("Not banned"));
@@ -6707,12 +6790,11 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
     }
     QString anchor;
     qreal anchorOffset = 0;
-    if (preserveAnchor && this->usercardMessagesChannel_)
+    const auto &position = this->ui_.latestMessages->getScrollBar();
+    if (preserveAnchor && this->usercardMessagesChannel_ && !position.isHidden() && !position.isAtBottom())
     {
-        const auto before =
-            this->usercardMessagesChannel_->getMessageSnapshot();
-        const auto desired = std::max(
-            0., this->ui_.latestMessages->getScrollBar().getDesiredValue());
+        const auto before = this->usercardMessagesChannel_->getMessageSnapshot();
+        const auto desired = std::max(0., position.getDesiredValue() - position.getMinimum());
         const auto index = size_t(desired);
         for (auto i = std::min(index, before.size()); i < before.size(); ++i)
         {
@@ -7044,7 +7126,7 @@ void UserInfoPopup::maybeLoadMoreUsercardMessagesFromScroll()
     }
 
     auto &scrollbar = this->ui_.latestMessages->getScrollBar();
-    if (scrollbar.getDesiredValue() >
+    if (scrollbar.isAtBottom() || scrollbar.getDesiredValue() >
         scrollbar.getMinimum() + usercardMessagePreloadDistance(scrollbar))
     {
         return;
@@ -7242,13 +7324,41 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
         });
 }
 
+bool UserInfoPopup::applyResolvedTwitchIdentity(const HelixUser &user)
+{
+    if (user.id.isEmpty() || (!this->userId_.isEmpty() && this->userId_ != user.id))
+    {
+        return false;
+    }
+
+    const bool loginChanged = this->userName_ != user.login;
+    if (this->userId_ != user.id || loginChanged)
+    {
+        // A name-only card can resolve its UID without a login change.
+        // Discard roles inferred by name before using the verified identity.
+        this->userId_ = user.id;
+        this->userName_ = user.login;
+        if (loginChanged)
+        {
+            this->ui_.nameLabel->setText(user.login);
+        }
+        this->isMod_ = false;
+        this->refreshTargetModerationStatus();
+        this->userStateChanged_.invoke();
+        if (loginChanged)
+        {
+            this->refreshSeventvPaint();
+        }
+    }
+    return true;
+}
+
 void UserInfoPopup::updateUserData()
 {
     this->ui_.userlogsLabel->setVisible(true);
 
     std::weak_ptr<bool> hack = this->lifetimeHack_;
     const auto requestGeneration = ++this->userDataRequestGeneration_;
-    const auto expectedUserId = this->userId_;
     const auto isCurrentRequest = [this, hack, requestGeneration] {
         return hack.lock() &&
                requestGeneration == this->userDataRequestGeneration_;
@@ -7326,39 +7436,25 @@ void UserInfoPopup::updateUserData()
         this->seventvUserLookupFinished_ = true;
         this->refreshSevenTVUserButtonVisibility();
     };
-    const auto onUserFetched = [this, isCurrentRequest, expectedUserId,
+    const auto onUserFetched = [this, isCurrentRequest,
                                 onUserFetchFailed,
                                 currentUser](const HelixUser &user) {
         if (!isCurrentRequest())
         {
             return;
         }
-        if (user.id.isEmpty() ||
-            (!expectedUserId.isEmpty() && user.id != expectedUserId))
+        if (!this->applyResolvedTwitchIdentity(user))
         {
             onUserFetchFailed();
             return;
         }
 
-        this->userId_ = user.id;
         this->refreshUsercardModerationCounts();
         this->ui_.rolesPage->setTarget(user.id, user.login);
         this->historyProfileDisplayName_ = user.displayName;
         this->refreshFollowingStatus(false);
         this->updateUsercardFollowButton();
 
-        // Resolve the current canonical login of this ID. It can differ from
-        // the saved message's login; never switch to that login's new owner.
-        if (this->userName_ != user.login)
-        {
-            this->userName_ = user.login;
-            this->ui_.nameLabel->setText(user.login);
-
-            this->refreshTargetModerationStatus();
-            this->userStateChanged_.invoke();
-            // opened by ID: the paint is looked up by login, known only now
-            this->refreshSeventvPaint();
-        }
         // Upgrade a provisional name-only buffer to a strict UID-filtered one.
         this->updateLatestMessages();
         this->refreshPublicHistoryColors();
@@ -9513,8 +9609,14 @@ UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost)
     this->punishmentStatus_ = new QLabel(this->localActionsGroup_);
     this->punishmentStatus_->setObjectName("UsercardPunishmentStatus");
     this->punishmentStatus_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    this->punishmentStatus_->setWordWrap(true);
     headerRow->addWidget(this->punishmentStatus_);
     this->punishmentStatus_->hide();
+    this->punishmentCountdownTimer_ = new QTimer(this);
+    this->punishmentCountdownTimer_->setSingleShot(true);
+    this->punishmentCountdownTimer_->setTimerType(Qt::PreciseTimer);
+    connect(this->punishmentCountdownTimer_, &QTimer::timeout, this,
+            &TimeoutWidget::updatePunishmentCountdown);
     localLayout->addLayout(headerRow);
     this->punishmentCounts_ = new QLabel(this->localActionsGroup_);
     this->punishmentCounts_->setObjectName("UsercardModerationCounts");
@@ -9651,10 +9753,51 @@ void UserInfoPopup::TimeoutWidget::setPunishmentCounts(const QString &text)
 
 void UserInfoPopup::TimeoutWidget::setPunishmentStatus(const QString &text, bool banned)
 {
-    this->punishmentStatus_->setText(text);
-    this->punishmentStatus_->setStyleSheet(banned
-        ? QStringLiteral("color: #e99ba6;") : QString{});
+    this->punishmentCountdownTimer_->stop();
+    this->punishmentExpiresAt_ = {};
+    this->punishmentExpired_ = {};
+    this->displayPunishmentStatus(text, banned);
+}
+
+void UserInfoPopup::TimeoutWidget::displayPunishmentStatus(const QString &text,
+                                                          bool restricted)
+{
+    const auto style = restricted ? QStringLiteral("color: #e99ba6;") : QString{};
+    if (this->punishmentStatus_->styleSheet() != style)
+        this->punishmentStatus_->setStyleSheet(style);
+    if (this->punishmentStatus_->text() != text)
+        this->punishmentStatus_->setText(text);
     this->punishmentStatus_->setVisible(!text.isEmpty());
+}
+
+void UserInfoPopup::TimeoutWidget::startPunishmentCountdown(
+    const QDateTime &expiresAt, std::function<void()> expired)
+{
+    this->punishmentExpiresAt_ = expiresAt;
+    this->punishmentExpired_ = std::move(expired);
+    this->updatePunishmentCountdown();
+}
+
+void UserInfoPopup::TimeoutWidget::updatePunishmentCountdown()
+{
+    const auto remaining = QDateTime::currentDateTimeUtc().msecsTo(
+        this->punishmentExpiresAt_);
+    if (remaining <= 0)
+    {
+        auto expired = std::move(this->punishmentExpired_);
+        this->setPunishmentStatus({});
+        if (expired)
+            expired();
+        return;
+    }
+
+    // Keep seconds visible through the last partial second, and read the
+    // actual expiry on every tick so a delayed update cannot extend a mute.
+    const auto seconds = std::min<qint64>((remaining - 1) / 1000 + 1,
+                                         std::numeric_limits<int>::max());
+    this->displayPunishmentStatus(
+        uiText("Timeout · %1").arg(formatUiTime(int(seconds))), true);
+    this->punishmentCountdownTimer_->start(int((remaining - 1) % 1000 + 1));
 }
 
 void UserInfoPopup::TimeoutWidget::setActionsEnabled(bool localEnabled, bool crossEnabled)
@@ -9799,6 +9942,15 @@ void UserInfoPopup::previewModerationStrip(bool countsLoaded)
     this->ui_.timeoutWidget->setVisible(true);
     this->setModerationStripVisible(true);
     this->scheduleExpandedBadgeFit();
+}
+
+void UserInfoPopup::previewModerationTimeout(const QDateTime &expiresAt)
+{
+    if (!this->offlinePreview_ || !this->ui_.timeoutWidget)
+        return;
+    this->ui_.timeoutWidget->startPunishmentCountdown(expiresAt, [this] {
+        this->ui_.timeoutWidget->setPunishmentStatus(uiText("Not banned"));
+    });
 }
 
 void UserInfoPopup::setModerationStripVisible(bool visible)

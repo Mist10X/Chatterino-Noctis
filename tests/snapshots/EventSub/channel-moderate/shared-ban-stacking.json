@@ -220,7 +220,7 @@
                     },
                     "style": "ChatMedium",
                     "tooltip": "",
-                    "trailingSpace": false,
+                    "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
                         "testaccount_420"
@@ -238,7 +238,6 @@
                     "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
-                        ".",
                         "(3",
                         "times)"
                     ]
@@ -251,8 +250,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "nerixyz banned twitchdev in testaccount_420. (3 times) ",
-            "searchText": "nerixyz banned twitchdev in testaccount_420. (3 times) ",
+            "messageText": "nerixyz banned twitchdev in testaccount_420 (3 times) ",
+            "searchText": "nerixyz banned twitchdev in testaccount_420 (3 times) ",
             "serverReceivedTime": "2025-02-22T17:54:06Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",

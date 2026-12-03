@@ -7,14 +7,24 @@
 
 using namespace chatterino::noctis;
 
-TEST(PublicContentPath, OriginalOnlyAllowsExactOlriteRead)
+TEST(PublicContentPath, OriginalsOnlyAllowExactFilePaths)
 {
     EXPECT_EQ(publicContentPath(QUrl("https://olrite.lol/api/files/abcdef012345"),PublicContentKind::Original),
               "/public/content/preview/read/olrite.lol/api/files/abcdef012345");
+    EXPECT_EQ(publicContentPath(QUrl("https://image-club.abrdns.com/media/0123456789.png"), PublicContentKind::Original),
+              "/public/content/preview/read/image-club.abrdns.com/media/0123456789.png");
+    EXPECT_EQ(publicContentPath(QUrl("https://image.snowrs.com/FixtureAbC_.png"), PublicContentKind::Original),
+              "/public/content/preview/read/image.snowrs.com/FixtureAbC_.png");
     for (const auto *url : {"https://olrite.lol/api/delete/abcdef012345",
                            "https://olrite.lol/api/files/abcdef012345?token=x",
                            "https://olrite.lol/api/files/abcdef012345/extra",
-                           "https://example.com/api/files/abcdef012345"})
+                           "https://example.com/api/files/abcdef012345",
+                           "https://image-club.abrdns.com/media/0123456789.png#file",
+                           "https://image-club.abrdns.com/i/0123456789",
+                           "https://image.snowrs.com/v/FixtureAbC_.png",
+                           "https://image.snowrs.com/FixtureAbC_.png?key=fixture",
+                           "https://image.snowrs.com:84/FixtureAbC_.png",
+                           "https://image.snowrs.com.example.org/FixtureAbC_.png"})
         EXPECT_TRUE(publicContentPath(QUrl(QString::fromLatin1(url)), PublicContentKind::Original).isEmpty());
 }
 
@@ -75,6 +85,24 @@ TEST(PublicContentPath, AutomaticServerApplicationRequiresConsentAndNewAccount)
     EXPECT_FALSE(shouldAutoApply(true, true, true, false, request, QStringLiteral("credential_unreadable")));
     EXPECT_FALSE(shouldAutoApply(true, true, true, false, request, QStringLiteral("pending")));
     EXPECT_FALSE(shouldAutoApply(true, true, true, false, request, QStringLiteral("blocked")));
+}
+
+TEST(PublicContentPath, ServerOutageDoesNotRestoreAnUnconfirmedOrHiddenPrompt)
+{
+    std::optional<bool> allowed;
+    updatePublicServerPrompt(allowed, {});
+    EXPECT_FALSE(allowed.has_value());
+    EXPECT_FALSE(showPublicServerOutage(allowed.value_or(false), false));
+
+    updatePublicServerPrompt(allowed, "1");
+    updatePublicServerPrompt(allowed, {});
+    EXPECT_EQ(allowed, std::optional<bool>(false));
+    EXPECT_FALSE(showPublicServerOutage(allowed.value_or(false), false));
+    EXPECT_TRUE(showPublicServerOutage(allowed.value_or(false), true));
+
+    updatePublicServerPrompt(allowed, "0");
+    EXPECT_EQ(allowed, std::optional<bool>(true));
+    EXPECT_TRUE(showPublicServerOutage(allowed.value_or(false), false));
 }
 
 TEST(PublicContentPath, HistoryRetriesRateLimitsWithinBoundedDelay)

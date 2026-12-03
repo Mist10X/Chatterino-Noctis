@@ -83,11 +83,7 @@ void handleModerateMessage(
     assert(text.endsWith(' '));
     removeLastQS(text);
 
-    if (action.reason.view().empty())
-    {
-        builder.emplaceSystemTextAndUpdate(".", text);
-    }
-    else
+    if (!action.reason.view().empty())
     {
         builder.emplaceSystemTextAndUpdate(":", text);
         builder.emplaceSystemTextAndUpdate(action.reason.qt(), text);
@@ -131,11 +127,7 @@ void handleModerateMessage(
         builder->channelName = event.sourceBroadcasterUserLogin->qt();
     }
 
-    if (action.reason.view().empty())
-    {
-        builder.emplaceSystemTextAndUpdate(".", text);
-    }
-    else
+    if (!action.reason.view().empty())
     {
         builder.emplaceSystemTextAndUpdate(":", text);
         builder.emplaceSystemTextAndUpdate(action.reason.qt(), text);

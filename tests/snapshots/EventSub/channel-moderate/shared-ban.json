@@ -153,21 +153,6 @@
                     "words": [
                         "테스트계정420"
                     ]
-                },
-                {
-                    "color": "System",
-                    "flags": "Text",
-                    "link": {
-                        "type": "None",
-                        "value": ""
-                    },
-                    "style": "ChatMedium",
-                    "tooltip": "",
-                    "trailingSpace": true,
-                    "type": "TextElement",
-                    "words": [
-                        "."
-                    ]
                 }
             ],
             "externalBadges": [
@@ -177,8 +162,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "nerixyz",
-            "messageText": "nerixyz banned twitchdev in testaccount_420. ",
-            "searchText": "nerixyz banned twitchdev in testaccount_420. ",
+            "messageText": "nerixyz banned twitchdev in testaccount_420",
+            "searchText": "nerixyz banned twitchdev in testaccount_420",
             "serverReceivedTime": "2024-05-14T12:31:47Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",

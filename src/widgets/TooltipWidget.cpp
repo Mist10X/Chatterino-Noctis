@@ -76,6 +76,10 @@ TooltipWidget::TooltipWidget(BaseWidget *parent)
                                       });
     this->updateFont();
 
+    this->originalTimer_.setInterval(100);
+    connect(&this->originalTimer_, &QTimer::timeout, this,
+            &TooltipWidget::refreshOriginal);
+
     auto *windows = getApp()->getWindows();
     this->connections_.managedConnect(windows->gifRepaintRequested, [this] {
         if (!this->isVisible())
@@ -142,6 +146,9 @@ void TooltipWidget::set(const std::vector<TooltipEntry> &entries,
 
     this->setVisibleEntries(entries.size());
     this->hasLinkPreview_ = entries.size() == 1 && entries.front().linkPreview;
+    this->original_ = this->hasLinkPreview_ ? entries.front().original : nullptr;
+    this->originalTimer_.stop();
+    const bool originalReady = this->original_ && this->original_->pixmapOrLoad().has_value();
     const auto limit = this->hasLinkPreview_
         ? this->linkPreviewLimit(this->cursorPosition_.value_or(QCursor::pos()))
         : QSize{};
@@ -153,13 +160,36 @@ void TooltipWidget::set(const std::vector<TooltipEntry> &entries,
             const auto &entry = entries[i];
             entryWidget->setContentLimit(limit);
             entryWidget->setPreviewScale(entry.previewScale);
-            entryWidget->setImage(entry.image);
+            entryWidget->setImage(originalReady ? this->original_ : entry.image);
             entryWidget->setText(entry.text);
-            entryWidget->setImageScale(entry.customWidth, entry.customHeight);
+            entryWidget->setImageScale(originalReady ? 0 : entry.customWidth,
+                                       originalReady ? 0 : entry.customHeight);
         }
     }
     this->currentLayout()->activate();
     this->adjustSize();
+    if (!originalReady && this->original_ && !this->original_->isEmpty() &&
+        this->isVisible())
+        this->originalTimer_.start();
+}
+
+void TooltipWidget::refreshOriginal()
+{
+    if (!this->original_ || this->original_->isEmpty())
+    {
+        this->originalTimer_.stop();
+        return;
+    }
+    if (!this->original_->pixmapOrLoad())
+        return;
+
+    this->originalTimer_.stop();
+    auto *entry = this->entryAt(0);
+    entry->setImage(this->original_);
+    entry->setImageScale(0, 0);
+    this->currentLayout()->activate();
+    this->adjustSize();
+    this->placeNearCursor();
 }
 
 void TooltipWidget::setVisibleEntries(int n)
@@ -352,6 +382,8 @@ void TooltipWidget::setWordWrap(bool wrap)
 
 void TooltipWidget::clearEntries()
 {
+    this->originalTimer_.stop();
+    this->original_.reset();
     this->setVisibleEntries(0);
 }
 
@@ -421,6 +453,8 @@ void TooltipWidget::hideEvent(QHideEvent *)
 
 void TooltipWidget::showEvent(QShowEvent *)
 {
+    if (this->original_ && !this->original_->isEmpty() && !this->original_->pixmapOrLoad())
+        this->originalTimer_.start();
     this->adjustSize();
     this->placeNearCursor();
 }

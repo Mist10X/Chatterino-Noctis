@@ -20,6 +20,7 @@ namespace chatterino::moderator {
 namespace {
 constexpr int MAX_ENVELOPE = 96 * 1024;
 constexpr int MAX_SOURCE = 16 * 1024;
+constexpr int MAX_ACCESS_IDS = 500;
 constexpr qint64 MAX_AGE = 91LL * 24 * 60 * 60;
 
 bool verifySignature(const QByteArray &key, const QByteArray &data,
@@ -50,6 +51,12 @@ bool validUserId(const QString &id)
 {
     static const QRegularExpression re(QStringLiteral("\\A[1-9][0-9]{0,19}\\z"));
     return re.match(id).hasMatch();
+}
+
+bool Policy::allowsAccount(const QString &id) const
+{
+    return validUserId(id) && !revoked.contains(id) &&
+           (openAccess || allowed.contains(id));
 }
 
 bool validChannel(const QString &login)
@@ -110,13 +117,34 @@ std::optional<Policy> verifyPolicy(const QByteArray &envelope,
         !payload.value("allowed_twitch_ids").isArray())
         return {};
     const auto ids = payload.value("allowed_twitch_ids").toArray();
-    if (ids.size() > 500)
+    if (ids.size() > MAX_ACCESS_IDS)
         return {};
     for (const auto &id : ids)
     {
         if (!id.isString() || !validUserId(id.toString()))
             return {};
         p.allowed.insert(id.toString());
+    }
+    const auto accessMode = payload.value("access_mode");
+    const auto revoked = payload.value("revoked_twitch_ids");
+    if (!accessMode.isUndefined() || !revoked.isUndefined())
+    {
+        if (accessMode.toString() != u"open" || !revoked.isArray())
+            return {};
+        const auto revokedIds = revoked.toArray();
+        if (revokedIds.size() > MAX_ACCESS_IDS)
+            return {};
+        for (const auto &id : revokedIds)
+        {
+            const auto uid = id.toString();
+            // The older host uses the allowed list alone. A contradictory
+            // manifest could revoke an account only on updated clients.
+            if (!validUserId(uid) || p.allowed.contains(uid) ||
+                p.revoked.contains(uid))
+                return {};
+            p.revoked.insert(uid);
+        }
+        p.openAccess = true;
     }
     return p;
 }
@@ -126,8 +154,7 @@ bool permitted(const Policy *policy, const QString &account, const QString &role
                bool fresh, bool currentModerator)
 {
     return policy && fresh && policy->expires > QDateTime::currentDateTimeUtc() &&
-        validUserId(account) && account == roleAccount &&
-        policy->allowed.contains(account) && currentModerator &&
+        account == roleAccount && policy->allowsAccount(account) && currentModerator &&
         validChannel(channel) && moderated.contains(channel);
 }
 

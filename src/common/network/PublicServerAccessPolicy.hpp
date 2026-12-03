@@ -1,9 +1,11 @@
 #pragma once
 
+#include <QByteArrayView>
 #include <QJsonObject>
 #include <QString>
 
 #include <algorithm>
+#include <optional>
 
 namespace chatterino::noctis {
 
@@ -14,6 +16,20 @@ inline bool transientPublicStatus(const QString &status)
 {
     return status.isEmpty() || status == QStringLiteral("unavailable") ||
            status == QStringLiteral("busy");
+}
+
+inline void updatePublicServerPrompt(std::optional<bool> &allowed,
+                                     QByteArrayView suppressHeader)
+{
+    if (suppressHeader == "1")
+        allowed = false;
+    else if (suppressHeader == "0")
+        allowed = true;
+}
+
+inline bool showPublicServerOutage(bool promptAllowed, bool manualRequest)
+{
+    return promptAllowed || manualRequest;
 }
 
 inline bool applicationAlreadyProcessed(const QString &status)

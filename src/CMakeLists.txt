@@ -637,6 +637,9 @@ set(SOURCE_FILES
         providers/twitch/PublicChatLogs.hpp
         providers/twitch/ModerationActionLogs.cpp
         providers/twitch/ModerationActionLogs.hpp
+        providers/twitch/ModerationWorkspaceData.hpp
+        widgets/dialogs/ModerationWorkspaceDialog.hpp
+        widgets/dialogs/ModerationWorkspaceDialog.cpp
         providers/twitch/PubSubClient.cpp
         providers/twitch/PubSubClient.hpp
         providers/twitch/PubSubManager.cpp

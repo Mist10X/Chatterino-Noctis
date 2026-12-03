@@ -74,6 +74,28 @@ def sign(pem, payload, private_dir):
                    "-in", str(message))
 
 
+def validate_twitch_ids(ids, field):
+    if (not isinstance(ids, list) or len(ids) > 500 or
+            not all(isinstance(uid, str) and re.fullmatch(r"[1-9][0-9]{0,19}", uid)
+                    for uid in ids)):
+        raise ValueError(f"{field} must contain at most 500 numeric Twitch IDs")
+
+
+def access_fields(spec):
+    ids = spec["allowed_twitch_ids"]
+    validate_twitch_ids(ids, "allowed_twitch_ids")
+    fields = {"allowed_twitch_ids": sorted(set(ids))}
+    if "access_mode" not in spec and "revoked_twitch_ids" not in spec:
+        return fields
+    if spec.get("access_mode") != "open" or "revoked_twitch_ids" not in spec:
+        raise ValueError("An open access policy requires both access_mode and revoked_twitch_ids")
+    revoked = spec["revoked_twitch_ids"]
+    validate_twitch_ids(revoked, "revoked_twitch_ids")
+    if len(set(revoked)) != len(revoked) or set(revoked).intersection(ids):
+        raise ValueError("Revoked IDs must be unique and absent from the legacy allowlist")
+    return dict(fields, access_mode="open", revoked_twitch_ids=sorted(revoked))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init-key", action="store_true")
@@ -93,11 +115,9 @@ def main():
         return
     if not args.spec or not args.output:
         parser.error("--spec and --output required")
-    pem = dpapi(key_file.read_bytes(), False)
     spec = json.loads(args.spec.read_text(encoding="utf-8"))
-    ids = spec["allowed_twitch_ids"]
-    if len(ids) > 500 or not all(isinstance(i, str) and re.fullmatch(r"[1-9][0-9]{0,19}", i) for i in ids):
-        raise ValueError("allowed_twitch_ids must contain Twitch numeric IDs")
+    access = access_fields(spec)
+    pem = dpapi(key_file.read_bytes(), False)
     source_file = args.spec.parent / spec["engine"]
     source = source_file.read_text(encoding="utf-8")
     if len(source.encode("utf-8")) > 16384:
@@ -105,9 +125,10 @@ def main():
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     payload = dict(schema=1, revision=spec["revision"], module_version=spec["module_version"],
                    issued_at=now.isoformat(), expires_at=(now+dt.timedelta(days=90)).isoformat(),
-                   allowed_twitch_ids=sorted(set(ids)), engine=source,
+                   engine=source,
                    min_cooldown_seconds=spec["min_cooldown_seconds"],
                    max_rules=spec["max_rules"])
+    payload.update(access)
     if "min_channel_cooldown_seconds" in spec:
         floor = spec["min_channel_cooldown_seconds"]
         if type(floor) is not int or not 0 <= floor <= 300:
@@ -117,7 +138,8 @@ def main():
     signed = dict(payload=b64(raw), signature=b64(sign(pem, raw, args.key_dir)))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(signed, indent=2)+"\n", encoding="utf-8")
-    print("Signed revision", spec["revision"], "for", len(ids), "Twitch IDs.")
+    print("Signed open access revision" if "access_mode" in access else "Signed legacy revision",
+          spec["revision"])
 
 
 if __name__ == "__main__":

@@ -180,7 +180,8 @@ void openModeratorHelp(QDialog &parent, const QFont &font)
     add(uiText("Full match"), uiText("The whole message must equal the question. Letter case and repeated spaces are ignored, punctuation is not. Example: !playlist matches !playlist, but not please !playlist."));
     add(uiText("Contains phrase"), uiText("The question must occur as one continuous phrase inside the message. Example: what game matches hey what game is this. A fragment may also occur inside another word, so avoid very short triggers."));
     add(uiText("All words"), uiText("All the words on one line must be present as separate, whole words, in any order. Case and punctuation are ignored. Example: long watching movie matches How long have you been watching this movie? but not How long have you been watching?"));
-    add(uiText("Repeat commands"), uiText("Configure !tg and a plain message. Send !tg 5 from your own moderator account to request five messages (1–10). Only one batch runs at a time, through normal Twitch limits."));
+    add(uiText("Repeat commands"), uiText("Configure !tg and a plain message. Send !tg 5 from your own moderator account to request five messages (1–%1). Only one batch runs at a time, through normal Twitch limits.")
+                                       .arg(repeatcommand::MaxMessages));
     add(uiText("Question variants"), uiText("Write each alternative on a separate line. Any one matching line is enough; words from different lines are not mixed. Only one reply is selected: full match first, then the shortest matching phrase, then the most specific word set. Identical variants or reordered identical word sets are marked as conflicts."));
     add(uiText("Reply variables"), uiText("{game} — current category name.\n{game_time} — time in the current uninterrupted category segment.\n{game_since} — local time when that segment began.\n{game_total} — total time in this category during the current stream, including earlier visits.\n{timer} — elapsed time of the channel's manual timer."));
     add(uiText("Manual timer"), uiText("Choose the channel and start the timer now, a specified number of minutes ago, or from a specific date and time. It survives restarting Noctis. Use it for activities such as watching a movie without changing category. Stop it when the activity ends."));
@@ -224,6 +225,7 @@ struct ModeratorAutoReplies::Impl {
     std::unique_ptr<moderator::Matcher> matcher;
     qint64 highestRevision = 0;
     QByteArray highestDigest;
+    bool openModeAccepted = false;
     QElapsedTimer policyRequest, policyFresh, roleRequest, roleFresh;
     bool fetchingPolicy = false, fetchingRoles = false;
     QString account, roleAccount;
@@ -261,12 +263,15 @@ struct ModeratorAutoReplies::Impl {
         return policy && matcher && matcher->valid() &&
             fresh(policyFresh, MODULE_FRESH_MS) &&
             policy->expires > QDateTime::currentDateTimeUtc() &&
-            moderator::validUserId(account) && account == currentId() &&
-            policy->allowed.contains(account);
+            account == currentId() && policy->allowsAccount(account);
     }
     bool rolesValid() const
     {
         return granted() && roleAccount == account && fresh(roleFresh, ROLE_FRESH_MS);
+    }
+    bool hasChannelAccess() const
+    {
+        return rolesValid() && !roles.isEmpty();
     }
     QSet<QString> includeOwnChannel(QSet<QString> confirmed) const
     {
@@ -287,21 +292,16 @@ struct ModeratorAutoReplies::Impl {
     {
         const auto status = channel.accessStreamStatus();
         const auto now = QDateTime::currentSecsSinceEpoch();
-        moderator::CategoryState category;
+        categorytracker::State category;
         const auto uid = channel.roomId();
         if (status->live && moderator::hasCategoryTokens(reply) && moderator::validUserId(uid))
         {
-            // Load the existing account history even if access was confirmed
-            // after Twitch delivered its first poll in this process.
-            auto saved = this->categoryStates.find(uid);
-            if (saved == this->categoryStates.end())
-            {
-                auto fromDisk = getApp()->isTest() ? moderator::CategoryState{}
-                    : moderator::readCategory(this->categoryDirectory().filePath(uid + ".json"));
-                saved = this->categoryStates.insert(uid, std::move(fromDisk));
-            }
-            category = moderator::categoryForReply(*saved, categorytracker::states().value(uid),
-                status->streamId, status->gameId, now);
+            const auto observed = categorytracker::latest(uid);
+            auto saved = this->categoryStates.value(uid);
+            if (!observed.matches(status->streamId, status->gameId, now) &&
+                saved.stream.isEmpty() && !getApp()->isTest())
+                saved = moderator::readCategory(this->categoryDirectory().filePath(uid + ".json"));
+            category = moderator::categoryForReply(saved, observed, status->streamId, status->gameId, now);
         }
         return moderator::expandReply(reply, status->live, status->streamId,
             status->gameId, status->game, category, this->manualTimers.value(channel.getName()), now);
@@ -432,7 +432,10 @@ struct ModeratorAutoReplies::Impl {
                 s.fetchingPolicy = false;
                 const auto p = moderator::verifyPolicy(result.getData(), moderator::ownerPublicKey(),
                                                         QDateTime::currentDateTimeUtc());
-                if (!p || p->revision < s.highestRevision ||
+                // Once the owner activates the open policy, a legacy list
+                // cannot supersede its revocations in this client session.
+                if (!p || (s.openModeAccepted && !p->openAccess) ||
+                    p->revision < s.highestRevision ||
                     (p->revision == s.highestRevision && p->digest != s.highestDigest))
                 {
                     s.policy.reset(); s.matcher.reset(); s.policyFresh.invalidate();
@@ -450,6 +453,7 @@ struct ModeratorAutoReplies::Impl {
                 }
                 s.highestRevision = p->revision;
                 s.highestDigest = p->digest;
+                s.openModeAccepted = p->openAccess;
                 s.policy = p;
                 s.policyFresh.start();
                 if (!s.granted()) s.invalidateRoles();
@@ -518,7 +522,7 @@ struct ModeratorAutoReplies::Impl {
             fetchModule();
         if (granted() && !fresh(roleRequest, ROLE_REFRESH_MS))
             fetchRoles();
-        if (granted()) moderatorextension::start();
+        if (hasChannelAccess()) moderatorextension::start();
         // Expiry must also remove UI while a request is stalled.
         if (policy && (!fresh(policyFresh, MODULE_FRESH_MS) ||
                        policy->expires <= QDateTime::currentDateTimeUtc()))
@@ -599,6 +603,7 @@ void ModeratorAutoReplies::reloadFixtureRules()
 }
 #endif
 bool ModeratorAutoReplies::hasGrant() const { return impl_->granted(); }
+bool ModeratorAutoReplies::hasChannelAccess() const { return impl_->hasChannelAccess(); }
 bool ModeratorAutoReplies::canAutomoderate(TwitchChannel &channel) const
 {
     return impl_->permittedChannel(channel);
@@ -754,7 +759,7 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
 
 void ModeratorAutoReplies::open(QWidget *parent)
 {
-    if (!hasGrant()) return;
+    if (!hasChannelAccess()) return;
     if (automationdialog::raiseExisting("NoctisAutoReplyEditor")) return;
     moderatorextension::UiLease moduleUi;
     const auto &bundle=moderatorextension::active();

@@ -19,6 +19,8 @@
 #include <QPushButton>
 #include <QTabWidget>
 
+#include "controllers/twitch/LiveController.hpp"
+#include "widgets/dialogs/ModerationWorkspaceDialog.hpp"
 #include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/ModeratorModule.hpp"
 #include <QThread>
@@ -73,6 +75,7 @@
 #include <QDebug>
 #include <QApplication>
 #include <QDialog>
+#include <QEventLoop>
 #include <QTabBar>
 #include <QTimer>
 #include <QDir>
@@ -105,6 +108,11 @@ public:
     {
         module.configureFixture(policy, roleAccount, channels, ruleChannel,
                                 senderMask, reply, allWords, cooldownSeconds);
+    }
+
+    static void reloadRules(ModeratorAutoReplies &module)
+    {
+        module.reloadFixtureRules();
     }
 };
 }
@@ -1105,6 +1113,176 @@ TEST(IrcMessageHandler, RecentMessagesDoNotUpdateCurrentUserState)
 }
 
 #ifdef CHATTERINO_HAVE_PLUGINS
+TEST(IrcMessageHandler, ModerationWorkspaceRequiresActiveModsGrantAndChannelRole)
+{
+    struct LiveControllerFixture final : ITwitchLiveController {
+        void add(const std::shared_ptr<TwitchChannel> &) override {}
+    };
+    struct WorkspaceApplication final : MockApplication {
+        using MockApplication::MockApplication;
+        ITwitchLiveController *getTwitchLiveController() override
+        {
+            return &liveController;
+        }
+        LiveControllerFixture liveController;
+    };
+    WorkspaceApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    app.settings.enablePinnedMessages = false;
+    auto &accounts = app.accounts.twitch;
+    accounts.accounts.append(
+        std::make_shared<TwitchAccount>("workspacefixture", "", "", "730501"));
+    accounts.accounts.append(
+        std::make_shared<TwitchAccount>("otherfixture", "", "", "730502"));
+    accounts.load();
+    accounts.currentUsername = "workspacefixture";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(), "730501");
+
+    auto channel = std::make_shared<TwitchChannel>("testroom");
+    TwitchChannelTestAccess::setRoomId(*channel, "730503");
+    TwitchChannelTestAccess::setMod(*channel, true);
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    QWidget parent;
+    const auto windows = [&] {
+        return parent.findChildren<QDialog *>("NoctisModerationWorkspaceDialog",
+                                              Qt::FindDirectChildrenOnly);
+    };
+    EXPECT_FALSE(canOpenModerationWorkspace(*channel));
+    showModerationWorkspaceDialog(&parent, channel);
+    EXPECT_TRUE(windows().isEmpty());
+
+    moderator::Policy policy;
+    policy.revision = 1;
+    policy.version = "1.0.0";
+    policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
+    policy.openAccess = true;
+    policy.source = "return function() return 1 end";
+    auto configure = [&](const QString &account, const QStringList &rooms) {
+        ModeratorAutoRepliesTestAccess::configure(*module, policy, account, rooms, "testroom");
+    };
+    configure("730501", {"otherroom"});
+    EXPECT_FALSE(canOpenModerationWorkspace(*channel));
+    configure("730502", {"testroom"});
+    EXPECT_FALSE(module->hasChannelAccess());
+    EXPECT_FALSE(canOpenModerationWorkspace(*channel));
+    configure("730501", {"testroom"});
+    TwitchChannelTestAccess::setMod(*channel, false);
+    EXPECT_FALSE(canOpenModerationWorkspace(*channel));
+    TwitchChannelTestAccess::setMod(*channel, true);
+    ASSERT_TRUE(canOpenModerationWorkspace(*channel));
+
+    showModerationWorkspaceDialog(&parent, channel);
+    ASSERT_EQ(windows().size(), 1);
+    EXPECT_TRUE(windows().front()->isVisible());
+    EXPECT_TRUE(windows().front()->windowTitle().contains("test", Qt::CaseInsensitive));
+    showModerationWorkspaceDialog(&parent, channel);
+    EXPECT_EQ(windows().size(), 1);
+
+    // Revoke synchronously before the queued journal request can run.
+    const QPointer<QDialog> revoked(windows().front());
+    policy.revoked.insert("730501");
+    ++policy.revision;
+    configure("730501", {"testroom"});
+    EXPECT_FALSE(module->hasChannelAccess());
+    EXPECT_FALSE(canOpenModerationWorkspace(*channel));
+    EXPECT_FALSE(revoked && revoked->isVisible());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_TRUE(windows().isEmpty());
+
+    policy.revoked.remove("730501");
+    ++policy.revision;
+    configure("730501", {"testroom"});
+    EXPECT_TRUE(module->hasChannelAccess());
+    showModerationWorkspaceDialog(&parent, channel, "730504", "viewer");
+    ASSERT_EQ(windows().size(), 1);
+    const QPointer<QDialog> oldAccount(windows().front());
+    EXPECT_EQ(oldAccount->property("moderationWorkspaceTarget").toString(), "730504");
+    accounts.currentUsername = "otherfixture";
+    EXPECT_FALSE(canOpenModerationWorkspace(*channel));
+    configure("730502", {"testroom"});
+    TwitchChannelTestAccess::setMod(*channel, true);
+    EXPECT_TRUE(canOpenModerationWorkspace(*channel));
+    EXPECT_FALSE(oldAccount && oldAccount->isVisible());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_TRUE(windows().isEmpty());
+}
+
+TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    app.settings.enablePinnedMessages = false;
+    auto &accounts = app.accounts.twitch;
+    accounts.accounts.append(
+        std::make_shared<TwitchAccount>("fixturemod", "", "", "730601"));
+    accounts.load();
+    accounts.currentUsername = "fixturemod";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(), "730601");
+
+    auto channel = std::make_shared<TwitchChannel>("repeattest");
+    TwitchChannelTestAccess::setRoomId(*channel, "730602");
+    TwitchChannelTestAccess::setMod(*channel, true);
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision = 1;
+    policy.version = "1.0.0";
+    policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
+    policy.openAccess = true;
+    policy.source = "return function() return nil end";
+    ModeratorAutoRepliesTestAccess::configure(*module, policy, "730601",
+                                              {"repeattest"}, "repeattest");
+
+    const QJsonObject command{{"channel", "repeattest"}, {"triggers", QJsonArray{"!tg"}},
+        {"reply", "fixture answer"}, {"repeatCommand", true}};
+    QFile rules(QDir(app.getPaths().settingsDirectory).filePath("moderator-auto-replies-730601.json"));
+    ASSERT_TRUE(rules.open(QIODevice::WriteOnly));
+    ASSERT_GT(rules.write(QJsonDocument(QJsonObject{{"enabled", true},
+        {"rules", QJsonArray{command}}}).toJson()), 0);
+    rules.close();
+    ModeratorAutoRepliesTestAccess::reloadRules(*module);
+    ASSERT_TRUE(module->canAutomoderate(*channel));
+
+    int sends = 0;
+    bool loseRole = false;
+    QEventLoop firstBatch;
+    pajlada::Signals::ScopedConnection connection(channel->sendMessageSignal.connect(
+        [&](const QString &text, bool &sent) {
+            EXPECT_EQ(text, "fixture answer");
+            sent = true;
+            if (++sends == 20)
+                firstBatch.quit();
+            if (loseRole)
+                TwitchChannelTestAccess::setMod(*channel, false);
+        }));
+    const auto incoming = [&](const QByteArray &id, int count) {
+        const auto data = "@id=" + id + ";tmi-sent-ts=1790452460376;room-id=730602;"
+            "user-id=730601;display-name=fixturemod;badges=moderator/1;"
+            "badge-info=;flags=;user-type=mod;mod=1;emotes= :fixturemod!fixturemod@fixturemod.tmi.twitch.tv "
+            "PRIVMSG #repeattest :!tg " + QByteArray::number(count);
+        std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
+        auto *priv = dynamic_cast<Communi::IrcPrivateMessage *>(message.get());
+        ASSERT_NE(priv, nullptr);
+        VectorMessageSink sink(channel->sinkTraits());
+        IrcMessageHandler::parsePrivMessageInto(priv, sink, channel.get(), true);
+    };
+    incoming("repeat-oversize", 21);
+    incoming("repeat-max", 20);
+    incoming("repeat-while-active", 1);
+    EXPECT_EQ(sends, 0); // The triggering message consumes the first send slot.
+    QTimer::singleShot(5000, &firstBatch, &QEventLoop::quit);
+    firstBatch.exec();
+    ASSERT_EQ(sends, 20);
+
+    loseRole = true;
+    incoming("repeat-max", 20); // Replaying the same message cannot start another series.
+    incoming("repeat-role-loss", 5);
+    QEventLoop drain;
+    QTimer::singleShot(400, &drain, &QEventLoop::quit);
+    drain.exec();
+    EXPECT_EQ(sends, 21);
+    EXPECT_FALSE(module->canAutomoderate(*channel));
+}
+
 TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));

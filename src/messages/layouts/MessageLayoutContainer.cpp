@@ -818,6 +818,12 @@ bool MessageLayoutContainer::fitsInLine(qreal width) const
     return width <= this->remainingWidth();
 }
 
+bool MessageLayoutContainer::canFitInlineTrailingAction(qreal width) const
+{
+    // Bidi reordering relays out text runs and would undo the right alignment.
+    return !this->lineContainsRTL_ && !this->isRTL() && this->fitsInLine(width);
+}
+
 size_t MessageLayoutContainer::getLineCount() const
 {
     return this->lines_.size();

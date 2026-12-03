@@ -190,7 +190,7 @@
                     },
                     "style": "ChatMedium",
                     "tooltip": "",
-                    "trailingSpace": false,
+                    "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
                         "uint128"
@@ -208,7 +208,6 @@
                     "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
-                        ".",
                         "(2",
                         "times)"
                     ]
@@ -221,8 +220,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "nerixyz banned uint128. (2 times) ",
-            "searchText": "nerixyz banned uint128. (2 times) ",
+            "messageText": "nerixyz banned uint128 (2 times) ",
+            "searchText": "nerixyz banned uint128 (2 times) ",
             "serverReceivedTime": "2025-02-22T17:53:50Z",
             "timeoutUser": "uint128",
             "timeoutUserID": "489584266",
@@ -315,21 +314,6 @@
                     "words": [
                         "uint128"
                     ]
-                },
-                {
-                    "color": "System",
-                    "flags": "Text",
-                    "link": {
-                        "type": "None",
-                        "value": ""
-                    },
-                    "style": "ChatMedium",
-                    "tooltip": "",
-                    "trailingSpace": true,
-                    "type": "TextElement",
-                    "words": [
-                        "."
-                    ]
                 }
             ],
             "externalBadges": [
@@ -339,8 +323,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "nerixyz",
-            "messageText": "nerixyz banned uint128. ",
-            "searchText": "nerixyz banned uint128. ",
+            "messageText": "nerixyz banned uint128",
+            "searchText": "nerixyz banned uint128",
             "serverReceivedTime": "2025-02-22T17:54:50Z",
             "timeoutUser": "uint128",
             "timeoutUserID": "489584266",

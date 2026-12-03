@@ -111,6 +111,7 @@ struct MessageLayoutContainer {
     bool atStartOfLine() const;
 
     bool fitsInLine(qreal width) const;
+    bool canFitInlineTrailingAction(qreal width) const;
 
     qreal remainingWidth() const;
 

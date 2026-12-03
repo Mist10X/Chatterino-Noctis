@@ -26,6 +26,10 @@
 #include "widgets/helper/HighlightToast.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "OwnTimeoutChecks.hpp"
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+#    include "EmotePickerSizingChecks.hpp"
+#    include "UsercardModerationChecks.hpp"
+#endif
 #include "PredictionDemo.hpp"
 #include "LinkPreviewChecks.hpp"
 #include "PublicLogsChecks.hpp"
@@ -103,6 +107,15 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include "util/WidgetHelpers.hpp"
+#include "widgets/dialogs/WhatsNewDialog.hpp"
+#include <QDialog>
+#include "widgets/dialogs/ModerationWorkspaceDialog.hpp"
+
+#include <QHeaderView>
+#include <QItemSelectionModel>
+#include <QPlainTextEdit>
+#include <QTableWidget>
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
@@ -1175,6 +1188,9 @@ int main(int argc, char **argv)
          QStringLiteral("Show the moderation strip as for a moderator")},
         {{QStringLiteral("toast-demo")},
          QStringLiteral("Render two highlight cards on a plain widget")},
+        {{QStringLiteral("whats-new-sizing-check")},
+         QStringLiteral("Check update notes sizing and placement with a fixture release note")},
+        {{QStringLiteral("moderation-workspace-check")}, QStringLiteral("Check the Mods moderation workspace without network access")},
         {{QStringLiteral("stats-demo")},
          QStringLiteral("Check stream statistics and render an offline fixture")},
         {{QStringLiteral("own-timeout-checks")},
@@ -1223,6 +1239,9 @@ int main(int argc, char **argv)
         {{QStringLiteral("service-health-checks")}, QStringLiteral("Check service indicator with a local endpoint")},
         {{QStringLiteral("badge-picker-check")}, QStringLiteral("Render and check the badge picker hover preview")},
         {{QStringLiteral("emote-picker-check")}, QStringLiteral("Check the emote picker title, search and motion")},
+        {{QStringLiteral("emote-picker-size-check")}, QStringLiteral("Check the emote picker initial and retained sizes")},
+        {{QStringLiteral("usercard-timeout-countdown-check")}, QStringLiteral("Check the usercard moderation countdown")},
+        {{QStringLiteral("usercard-quick-actions-fit-check")}, QStringLiteral("Check quick actions at narrow and minimum card widths")},
         {{QStringLiteral("roles-checks")},
          QStringLiteral("Exercise the actual role page and provider against a "
                         "process-owned synthetic local server")},
@@ -1260,6 +1279,49 @@ int main(int argc, char **argv)
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
     installMenuStyle();
     noctistooltip::install();
+    if (parser.isSet(QStringLiteral("whats-new-sizing-check")))
+    {
+        widgets::installInitialDialogSizing(qapp);
+        QWidget parent;
+        parent.setScreen(screen);
+        const auto area = parent.screen()->availableGeometry();
+        parent.setGeometry(QRect(area.topLeft() + QPoint(25, 30), area.size() / 2));
+        parent.show();
+        QApplication::processEvents();
+        showWhatsNewDialog(&parent, QStringLiteral("2.1.6"));
+        QApplication::processEvents();
+        auto *dialog = parent.findChild<QDialog *>(QStringLiteral("NoctisWhatsNew"));
+        auto *scroll = dialog ? dialog->findChild<QScrollArea *>() : nullptr;
+        if (!dialog || !scroll)
+            return 25;
+
+        QJsonArray checks;
+        const auto check = [&checks](const char *name, bool ok) {
+            checks.append(QJsonObject{{"name", QString::fromLatin1(name)}, {"ok", ok}});
+            return ok;
+        };
+        const auto frame = dialog->frameGeometry();
+        const auto centeredOnParent = qAbs(frame.center().x() - parent.frameGeometry().center().x()) < 36 ||
+            qAbs(frame.left() - area.left()) < 36;
+        const auto bounded = check("dialog is compact and inside the work area",
+                                   area.contains(frame) && frame.height() < area.height() * 0.83);
+        const auto placed = check("dialog opens over the parent toward its edge of the screen",
+                                  frame.intersects(parent.frameGeometry()) && centeredOnParent);
+        const bool longNotes = scenario == u"long";
+        const auto scrollOk = check("only the long notes need scrolling",
+                                   (scroll->verticalScrollBar()->maximum() > 0) == longNotes);
+        const auto visible = check("both actions fit below the notes",
+            std::ranges::all_of(dialog->findChildren<QPushButton *>(), [dialog](const auto *button) {
+                return button->isVisible() && dialog->rect().contains(QRect(button->mapTo(dialog, QPoint{}), button->size()));
+            }));
+        QFile report(parser.value(QStringLiteral("report")));
+        if (!report.open(QIODevice::WriteOnly))
+            return 26;
+        report.write(QJsonDocument(QJsonObject{{"checks", checks}, {"height", frame.height()},
+                                               {"screenHeight", area.height()}}).toJson());
+        dialog->grab().save(parser.value(QStringLiteral("screenshot")));
+        return bounded && placed && scrollOk && visible ? 0 : 1;
+    }
     if (parser.isSet(QStringLiteral("noctis-tooltip-checks")))
         return preview::checkNoctisTooltips(parser.value(QStringLiteral("report")),
                                             parser.value(QStringLiteral("screenshot")));
@@ -1321,6 +1383,10 @@ int main(int argc, char **argv)
     }
     if (parser.isSet(QStringLiteral("emote-picker-check")))
         return EmotePickerPreviewCheck::run(parser.value(QStringLiteral("screenshot"))) ? 0 : 43;
+    if (parser.isSet(QStringLiteral("emote-picker-size-check")))
+        return emotePickerSizing::run(parser.value(QStringLiteral("scale")).toFloat(),
+                                      parser.value(QStringLiteral("report")),
+                                      parser.value(QStringLiteral("screenshot"))) ? 0 : 43;
     if (parser.isSet(QStringLiteral("badge-picker-check")))
     {
         NetworkManager::init();
@@ -1528,6 +1594,159 @@ int main(int argc, char **argv)
         }
         splitOwner.reset();
         return failed == 0 ? 0 : 33;
+    }
+#endif
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+    if (parser.isSet(QStringLiteral("moderation-workspace-check")))
+    {
+        widgets::installInitialDialogSizing(qapp);
+        std::unique_ptr<QDialog> dialog(makeModerationWorkspacePreview(nullptr));
+        dialog->setAttribute(Qt::WA_DeleteOnClose, false);
+        dialog->setAttribute(Qt::WA_DontShowOnScreen);
+        dialog->show();
+        owntimeout::pump(750);
+        auto *tabs = dialog->findChild<QTabWidget *>();
+        bool ok = tabs && tabs->count() == 3;
+        QJsonArray checks;
+        const auto report = [&](QString name, bool pass) {
+            checks.push_back(QJsonObject{{"name", name}, {"ok", pass}}); ok &= pass;
+        };
+        report("Workspace retains its test label", dialog->windowTitle() == uiText("Moderation workspace (test)"));
+        report("Journal starts compact and remains resizable",
+               dialog->height() <= 530 && dialog->maximumHeight() > dialog->height());
+        if (tabs)
+        {
+            for (int i = 0; i < tabs->count(); ++i)
+            {
+                tabs->setCurrentIndex(i);
+                owntimeout::pump(80);
+                auto *table = tabs->widget(i)->findChild<QTableWidget *>();
+                const auto tab = tabs->tabText(i);
+                report(tab + " fixture rows", table && table->rowCount() > 0);
+                bool columnsReachable = table && table->horizontalScrollBar()->maximum() == 0;
+                if (table && !columnsReachable && dialog->width() < 720)
+                {
+                    auto *last = table->item(0, table->columnCount() - 1);
+                    table->scrollToItem(last);
+                    columnsReachable = last && table->viewport()->rect().intersects(table->visualItemRect(last));
+                    table->horizontalScrollBar()->setValue(0);
+                }
+                report(tab + " columns fit or are reachable on a narrow screen", columnsReachable);
+                if (i == 0)
+                {
+                    report("The previous message header fits its column",
+                        table && table->columnWidth(4) >= table->horizontalHeader()->sectionSizeHint(4));
+                    report("Action journal follows advancing and empty pages, deduplicating actions",
+                        table && table->rowCount() == 4 &&
+                            table->item(1, 1)->text() == uiText("Untimeout"));
+                    report("Action journal shows the localized VIP role action",
+                        table && table->rowCount() == 4 &&
+                            table->item(2, 1)->text() == uiText("VIP granted"));
+                    report("Last chat column matches only original chat before the action",
+                        table && table->rowCount() == 4 &&
+                            table->horizontalHeaderItem(4)->text() == uiText("Previous message") &&
+                            table->item(0, 4)->text() == QStringLiteral("Earlier chat message from ExampleUser") &&
+                            table->item(1, 4)->text() == QStringLiteral("Earlier chat recovered from page six") &&
+                            table->item(2, 4)->text() == uiText("No earlier chat message found."));
+                }
+                bool fit = true;
+                for (auto *button : tabs->widget(i)->findChildren<QPushButton *>())
+                {
+                    fit &= button->width() >= button->minimumSizeHint().width();
+                    if (i > 0 && (button->text() == uiText("Allow") || button->text() == uiText("Deny") ||
+                        button->text() == uiText("Approve unban") || button->text() == uiText("Deny request")))
+                        report(tab + " fixture action disabled " + button->text(), !button->isEnabled());
+                }
+                report(tab + " button labels fit", fit);
+                const auto path = parser.value(QStringLiteral("screenshot"));
+                if (!path.isEmpty()) dialog->grab().save(path + QStringLiteral(".%1.png").arg(i));
+            }
+        }
+        {
+            const auto previousScale = app.settings.uiScale.getValue();
+            app.settings.uiScale.setValue(1.5F);
+            std::unique_ptr<QDialog> compact(makeModerationWorkspacePreview(nullptr));
+            compact->setAttribute(Qt::WA_DeleteOnClose, false);
+            compact->setAttribute(Qt::WA_DontShowOnScreen);
+            compact->show();
+            compact->resize(compact->minimumSize());
+            owntimeout::pump(480);
+            QLabel *prompt = nullptr;
+            QLabel *status = nullptr;
+            for (auto *label : compact->findChildren<QLabel *>())
+            {
+                if (label->property("moderationJournalPrompt").toBool())
+                    prompt = label;
+                if (label->property("moderationJournalStatus").toBool())
+                    status = label;
+            }
+            const auto readable = [&](const QLabel *label) {
+                return label && label->isVisible() &&
+                    compact->rect().contains(label->mapTo(compact.get(), label->rect().bottomRight())) &&
+                    label->height() >= label->heightForWidth(label->width());
+            };
+            const auto aboveStatus = [&](const QWidget *widget) {
+                return widget && status &&
+                    widget->mapTo(compact.get(), widget->rect().bottomLeft()).y() <
+                        status->mapTo(compact.get(), QPoint{}).y();
+            };
+            auto *tabs = compact->findChild<QTabWidget *>();
+            auto *table = tabs ? tabs->widget(0)->findChild<QTableWidget *>() : nullptr;
+            const auto belowTable = [&](const QWidget *widget) {
+                return widget && table &&
+                    widget->mapTo(compact.get(), QPoint{}).y() >
+                        table->mapTo(compact.get(), table->rect().bottomLeft()).y();
+            };
+            const auto path = parser.value(QStringLiteral("screenshot"));
+            report("At the compact size the journal hint and status are both readable",
+                readable(prompt) && readable(status) && belowTable(prompt) && aboveStatus(prompt));
+            bool twitchButtonFits = false;
+            for (const auto *button : compact->findChildren<QPushButton *>())
+                if (button->text() == uiText("Twitch Mod View"))
+                    twitchButtonFits = button->isVisible() && button->width() >= button->sizeHint().width();
+            report("Twitch moderation button fits at the compact size", twitchButtonFits);
+            if (!path.isEmpty())
+                compact->grab().save(path + QStringLiteral(".compact.png"));
+
+            if (table && table->rowCount() != 0)
+                table->setCurrentCell(0, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            owntimeout::pump(45);
+            auto *detail = compact->findChild<QPlainTextEdit *>("ModerationWorkspaceJournalDetail");
+            report("Selected chat text has separate space above the journal status",
+                readable(status) && detail && detail->isVisible() && belowTable(detail) && aboveStatus(detail) &&
+                    detail->viewport()->height() >= detail->fontMetrics().lineSpacing() &&
+                    detail->toPlainText() == QStringLiteral("Earlier chat message from ExampleUser") &&
+                    prompt && !prompt->isVisible());
+            if (!path.isEmpty())
+                compact->grab().save(path + QStringLiteral(".compact-selected.png"));
+            app.settings.uiScale.setValue(previousScale);
+        }
+        bool linkLabeled = false;
+        for (auto *button : dialog->findChildren<QPushButton *>())
+            linkLabeled |= button->text() == uiText("Twitch Mod View");
+        report("Twitch link is labeled as an external moderation view", linkLabeled);
+        report("Journal batches independent senders without exceeding three in flight",
+               dialog->property("ModerationWorkspaceFixturePeakRequests").toInt() == 3 &&
+               dialog->property("ModerationWorkspaceFixturePeakBatch").toInt() == 2);
+        if (tabs)
+            tabs->setCurrentIndex(0);
+        auto *journal = tabs ? tabs->widget(0)->findChild<QTableWidget *>() : nullptr;
+        QPushButton *refresh = nullptr;
+        if (tabs)
+            for (auto *button : tabs->widget(0)->findChildren<QPushButton *>())
+                if (button->text() == uiText("Refresh"))
+                    refresh = button;
+        const auto priorOperations = dialog->property("ModerationWorkspaceFixtureContextOperations").toInt();
+        if (refresh)
+            refresh->click();
+        owntimeout::pump(520);
+        report("Refreshing reuses verified predecessors without replaying older pages",
+               refresh && journal && journal->rowCount() == 4 &&
+               journal->item(1, 4)->text() == QStringLiteral("Earlier chat recovered from page six") &&
+               dialog->property("ModerationWorkspaceFixtureContextOperations").toInt() - priorOperations == 2);
+        QFile output(parser.value(QStringLiteral("report")));
+        if (output.open(QIODevice::WriteOnly)) output.write(QJsonDocument(QJsonObject{{"checks", checks}, {"ok", ok}}).toJson());
+        return ok ? 0 : 55;
     }
 #endif
     if (parser.isSet(QStringLiteral("stats-demo")))
@@ -1793,6 +2012,26 @@ int main(int argc, char **argv)
     const auto report = parser.value(QStringLiteral("report"));
     QJsonArray checks;
     bool checksPassed = true;
+    const bool checkCountdown = parser.isSet(QStringLiteral("usercard-timeout-countdown-check"));
+    const bool checkQuickActions = parser.isSet(QStringLiteral("usercard-quick-actions-fit-check"));
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+    if (checkCountdown || checkQuickActions)
+    {
+        QTimer::singleShot(240, &popup, [&] {
+            const auto screenshot = parser.value(QStringLiteral("screenshot"));
+            checks = checkCountdown ? usercardmoderation::checkCountdown(popup, screenshot)
+                                    : usercardmoderation::checkQuickActionsFit(popup, screenshot);
+            checksPassed = std::ranges::all_of(checks, [](const auto &row) {
+                return row.toObject().value("ok").toBool();
+            });
+            if (!report.isEmpty())
+            {
+                checksPassed &= writeReport(report, app, current, popup, checks);
+            }
+            qapp.exit(checksPassed ? 0 : 30);
+        });
+    }
+#endif
     if (parser.isSet(QStringLiteral("scripted-checks")) && !historyChecks)
     {
         QTimer::singleShot(400, &popup, [&] {
@@ -2702,7 +2941,7 @@ int main(int argc, char **argv)
         });
     }
 #endif
-    if (!report.isEmpty() && !historyChecks &&
+    if (!report.isEmpty() && !historyChecks && !checkCountdown && !checkQuickActions &&
         !parser.isSet(QStringLiteral("scripted-checks")))
     {
         QTimer::singleShot(650, &popup, [&] {

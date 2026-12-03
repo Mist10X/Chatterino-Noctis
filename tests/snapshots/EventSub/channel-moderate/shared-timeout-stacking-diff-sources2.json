@@ -226,7 +226,7 @@
                     },
                     "style": "ChatMedium",
                     "tooltip": "",
-                    "trailingSpace": false,
+                    "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
                         "testaccount_420"
@@ -244,7 +244,6 @@
                     "trailingSpace": true,
                     "type": "TextElement",
                     "words": [
-                        ".",
                         "(2",
                         "times)"
                     ]
@@ -257,8 +256,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "nerixyz timed out twitchdev for 10m in testaccount_420. (2 times) ",
-            "searchText": "nerixyz timed out twitchdev for 10m in testaccount_420. (2 times) ",
+            "messageText": "nerixyz timed out twitchdev for 10m in testaccount_420 (2 times) ",
+            "searchText": "nerixyz timed out twitchdev for 10m in testaccount_420 (2 times) ",
             "serverReceivedTime": "2025-02-22T17:54:05Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",
@@ -406,21 +405,6 @@
                     "words": [
                         "forsen"
                     ]
-                },
-                {
-                    "color": "System",
-                    "flags": "Text",
-                    "link": {
-                        "type": "None",
-                        "value": ""
-                    },
-                    "style": "ChatMedium",
-                    "tooltip": "",
-                    "trailingSpace": true,
-                    "type": "TextElement",
-                    "words": [
-                        "."
-                    ]
                 }
             ],
             "externalBadges": [
@@ -430,8 +414,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "nerixyz",
-            "messageText": "nerixyz timed out twitchdev for 10m in forsen. ",
-            "searchText": "nerixyz timed out twitchdev for 10m in forsen. ",
+            "messageText": "nerixyz timed out twitchdev for 10m in forsen",
+            "searchText": "nerixyz timed out twitchdev for 10m in forsen",
             "serverReceivedTime": "2025-02-22T17:54:06Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",

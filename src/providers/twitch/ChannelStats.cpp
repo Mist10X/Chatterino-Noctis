@@ -16,6 +16,8 @@
 #include "providers/ffz/FfzEmotes.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
 #include "providers/twitch/CategoryTracker.hpp"
+#include "providers/twitch/TwitchCategoryNames.hpp"
+#include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/TwitchEmotes.hpp"
 #include "singletons/Paths.hpp"
@@ -170,7 +172,7 @@ SavedStream decodeStream(const QByteArray &bytes)
         const auto id = row.value("id").toString();
         if (!id.isEmpty())
         {
-            stream.categories.push_back({id, row.value("name").toString(),
+            stream.categories.push_back({id, twitchCategoryName(id, row.value("name").toString()),
                                          std::max<qint64>(0, row.value("seconds").toInteger())});
         }
     }
@@ -235,11 +237,11 @@ QList<ChannelStatsData::Category> categoryTotals(const categorytracker::State &s
         return {};
     }
     auto seconds = state.completed;
-    seconds[state.category] += state.seen - state.since;
+    seconds[state.category] = state.categorySeconds(state.seen);
     QList<ChannelStatsData::Category> result;
     for (auto it = seconds.cbegin(); it != seconds.cend(); ++it)
     {
-        result.push_back({it.key(), state.names.value(it.key()), it.value()});
+        result.push_back({it.key(), twitchCategoryName(it.key(), state.names.value(it.key())), it.value()});
     }
     std::ranges::sort(result, [](const auto &left, const auto &right) {
         return left.seconds == right.seconds ? left.id < right.id : left.seconds > right.seconds;
@@ -1365,6 +1367,47 @@ void ChannelStats::requestHistory(const QString &channelName, bool anonymous)
                   entry.data.historyUntil.toMSecsSinceEpoch(), 0, 0, false);
 }
 
+void ChannelStats::requestCategoryNames(const QString &channelName, bool anonymous)
+{
+    auto it = tracked().find(statsKey(channelName, anonymous));
+    if (it == tracked().end())
+        return;
+    auto &entry = it->second;
+    QStringList missing;
+    static QHash<QString, qint64> retryAfter;
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    bool changed = false;
+    for (auto &row : entry.data.categories)
+    {
+        if (!row.name.isEmpty())
+            continue;
+        row.name = twitchCategoryName(row.id);
+        if (!row.name.isEmpty())
+            changed = true;
+        else if (!getApp()->isTest() && categorytracker::validUid(row.id) &&
+                 missing.size() < 100 && retryAfter.value(row.id) <= now)
+        {
+            missing.append(row.id);
+            retryAfter.insert(row.id, now + 5 * 60);
+        }
+    }
+    if (changed)
+        saveStream(it->first, entry);
+    if (!missing.isEmpty())
+    {
+        getHelix()->fetchGames(missing, {}, [](const std::vector<HelixGame> &games) {
+            for (const auto &game : games)
+            {
+                if (!game.name.isEmpty())
+                {
+                    twitchCategoryName(game.id, game.name);
+                    retryAfter.remove(game.id);
+                }
+            }
+        }, [] {});
+    }
+}
+
 ChannelStatsData ChannelStats::get(const QString &channelName, bool anonymous)
 {
     auto it = tracked().find(statsKey(channelName, anonymous));
@@ -1420,6 +1463,28 @@ QJsonArray ChannelStats::fixtureChecks()
           ended.categories.last().seconds == 30);
     check("old category state is ignored for a different Twitch stream",
           categoryTotals(categories, "new-stream", ended.start, ended.end).isEmpty());
+    // Older moderator files recorded IDs and durations for previous games.
+    // Only the most recent game had a name.
+    const auto legacyStart = now.addSecs(-(7200 + 540 + 1080));
+    categorytracker::State legacy;
+    legacy.observe(ended.id, "123456789", "Trust Your Gut", legacyStart.toSecsSinceEpoch(),
+                   now.addSecs(-1080).toSecsSinceEpoch());
+    legacy.seen = now.toSecsSinceEpoch();
+    legacy.completed.insert("509658", 7200);
+    auto legacyRows = categoryTotals(legacy, ended.id, legacyStart, now);
+    check("legacy category ID is named offline and nine minutes remain unobserved",
+          legacyRows.size() == 2 && legacyRows[0].name == "Just Chatting" &&
+          legacyRows[0].seconds == 7200 && legacyRows[1].name == "Trust Your Gut" &&
+          legacyStart.secsTo(now) - legacyRows[0].seconds - legacyRows[1].seconds == 540);
+    const auto lookupFixture = QStringLiteral("stats_fixture_category_names");
+    auto &lookupRows = tracked()[lookupFixture].data.categories;
+    lookupRows = {{"9876500123", {}, 123}};
+    // The title can arrive from either a clip or the asynchronous Helix batch.
+    twitchCategoryName("9876500123", "Recovered title");
+    ChannelStats::requestCategoryNames(lookupFixture, false);
+    check("resolving a missing title leaves the recorded duration intact",
+          lookupRows.front().name == "Recovered title" && lookupRows.front().seconds == 123);
+    tracked().erase(lookupFixture);
     const auto saved = decodeStream(encodeStream(ended));
     check("stream state preserves exact interval, provenance and dismissal on disk",
           canRestore(saved, now) && saved.id == ended.id && saved.start == ended.start &&

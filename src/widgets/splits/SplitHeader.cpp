@@ -8,6 +8,7 @@
 #include "widgets/helper/MenuStyle.hpp"
 
 #include "Application.hpp"
+#include "widgets/dialogs/ModerationWorkspaceDialog.hpp"
 #include "common/network/NetworkCommon.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
@@ -1472,6 +1473,15 @@ std::unique_ptr<QMenu> SplitHeader::createMainMenu()
 
         if (twitchChannel && twitchChannel->hasModRights())
         {
+            if (canOpenModerationWorkspace(*twitchChannel))
+            {
+                menu->addAction(uiText("Moderation workspace (test)"), this->split_,
+                    [parent = this->split_,
+                     room = std::dynamic_pointer_cast<TwitchChannel>(selected)] {
+                        if (parent->getSelectedChannel().get() == room.get())
+                            showModerationWorkspaceDialog(parent, room);
+                    });
+            }
             menu->addAction(
                 uiText("Open &reward queue"),
                 h->getDisplaySequence(HotkeyCategory::Split, "openRewardQueue"),

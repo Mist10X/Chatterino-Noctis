@@ -16,6 +16,8 @@ namespace chatterino::noctis {
 // credential-bearing URLs never become public content relay requests.
 constexpr auto PublicContentAttribute = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 48);
 enum class PublicContentKind { History=1, Resolve, Thumbnail, Original };
+inline constexpr auto ImageClubHost = u"image-club.abrdns.com";
+inline constexpr auto SnowrsImageHost = u"image.snowrs.com";
 
 inline bool publicPreviewTarget(const QUrl &url)
 {
@@ -110,11 +112,20 @@ inline QString publicContentPath(const QUrl &url, PublicContentKind kind)
     if(kind==PublicContentKind::History)return publicHistoryPath(url);
     if(kind==PublicContentKind::Original)
     {
-        static const QRegularExpression original(QStringLiteral(R"(\A/api/files/[A-Fa-f0-9]{8,64}\z)"));
-        if(url.isValid() && url.scheme()==u"https" && url.host()==u"olrite.lol" &&
-           url.userInfo().isEmpty() && !url.hasFragment() && !url.hasQuery() &&
-           (url.port()==-1 || url.port()==443) && original.match(url.path(QUrl::FullyEncoded)).hasMatch())
-            return QStringLiteral("/public/content/preview/read/olrite.lol")+url.path(QUrl::FullyEncoded);
+        if (!url.isValid() || url.scheme() != u"https" || !url.userInfo().isEmpty() ||
+            url.hasFragment() || url.hasQuery() || (url.port() != -1 && url.port() != 443))
+            return {};
+        static const QRegularExpression olrite(QStringLiteral(R"(\A/api/files/[A-Fa-f0-9]{8,64}\z)"));
+        static const QRegularExpression imageClub(QStringLiteral(R"(\A/media/[0-9A-Fa-f]{10,64}\.(?:png|jpe?g|gif|webp|avif|bmp)\z)"));
+        static const QRegularExpression snowrs(
+            QStringLiteral(R"(\A/[A-Za-z0-9_-]{8,64}\.(?:png|jpe?g|gif|webp|avif|bmp)\z)"),
+            QRegularExpression::CaseInsensitiveOption);
+        const auto host = url.host();
+        const auto path = url.path(QUrl::FullyEncoded);
+        if ((host == u"olrite.lol" && olrite.match(path).hasMatch()) ||
+            (host == ImageClubHost && imageClub.match(path).hasMatch()) ||
+            (host == SnowrsImageHost && snowrs.match(path).hasMatch()))
+            return QStringLiteral("/public/content/preview/read/") + host + path;
         return {};
     }
     if(kind!=PublicContentKind::Resolve && kind!=PublicContentKind::Thumbnail)return {};

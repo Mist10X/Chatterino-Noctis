@@ -288,9 +288,10 @@ void Window::addCustomTitlebarButtons()
     }
     serverAccess->setPixmap(serverPixmap);
     const auto refreshServerAccess = [serverAccess] {
-        const auto connected = noctis::publicServerCredential().has_value();
-        if (serverAccess->isHidden() != connected)
-            serverAccess->setVisible(!connected);
+        const auto show = noctis::shouldShowPublicServerPrompt() &&
+                          !noctis::publicServerCredential().has_value();
+        if (serverAccess->isHidden() == show)
+            serverAccess->setVisible(show);
         const auto status = noctis::publicServerStatus();
         if (serverAccess->toolTip() != status)
             serverAccess->setToolTip(status);
@@ -318,10 +319,9 @@ void Window::addCustomTitlebarButtons()
     autoReplies->setText(uiText("Auto-replies"));
     autoReplies->setAccessibleName(autoReplies->text());
     autoReplies->setObjectName("ModeratorAutoRepliesButton");
-    autoReplies->setVisible(moderator.hasGrant());
+    autoReplies->setVisible(moderator.hasChannelAccess());
     this->signalHolder_.managedConnect(moderator.changed, [this, autoReplies] {
-        autoReplies->setVisible(ModeratorAutoReplies::instance().hasGrant());
-        this->onAccountSelected();
+        autoReplies->setVisible(ModeratorAutoReplies::instance().hasChannelAccess());
     });
 
     this->userLabel_ = this->addTitleBarLabel([this] {
@@ -888,12 +888,6 @@ void Window::onAccountSelected()
     auto user = getApp()->getAccounts()->twitch.getCurrent();
 
     QString windowTitle = Version::instance().fullVersion();
-    if (this->type_ == WindowType::Main)
-    {
-        const auto *module = ModeratorAutoReplies::existing();
-        if (module && module->hasGrant())
-            windowTitle += QStringLiteral(" (Mods)");
-    }
 
 #if defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
     if (user->isAnon())

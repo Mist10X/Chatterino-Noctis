@@ -827,21 +827,22 @@ int main(int argc, char **argv)
         main->show();
         qt.processEvents();
         auto *button = dynamic_cast<LabelButton *>(main->findChild<QWidget *>("ModeratorAutoRepliesButton"));
-        check(button && button->isHidden() && !main->windowTitle().contains(" (Mods)"),
-              "ordinary signed-in user has no button or Mods caption");
+        const auto normalTitle = main->windowTitle();
+        check(button && button->isHidden() && !normalTitle.contains(" (Mods)"),
+              "ordinary signed-in user has the standard title and no auto-reply button");
         main->grab().save(output+"/ordinary.png");
         auto &module = ModeratorAutoReplies::instance();
         moderator::Policy policy;
         policy.revision = 1;
         policy.version = "1.0.0";
         policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
-        policy.allowed = {"1000"};
+        policy.openAccess = true;
         policy.minimumCooldown = 0;
         policy.source = "return function(text,rules) return nil end";
         ModeratorAutoRepliesTestAccess::configure(module, policy, "1000", {"example", "another"});
         qt.processEvents();
-        check(button && button->isVisible() && main->windowTitle().endsWith(" (Mods)"),
-              "approved account has moderator button and Mods caption");
+        check(button && button->isVisible() && main->windowTitle() == normalTitle,
+              "verified moderator has the auto-reply button and the standard title");
         main->grab().save(output+"/approved.png");
         QTimer::singleShot(0, [&] {
             auto *dialog = automationdialog::current();
@@ -1072,11 +1073,16 @@ int main(int argc, char **argv)
             dialog->reject();
         });
         if (button) Q_EMIT button->leftClicked();
-        policy.allowed.clear();
+        policy.revoked.insert("1000");
         ModeratorAutoRepliesTestAccess::configure(module, policy, "1000", {"example"});
         qt.processEvents();
-        check(button && button->isHidden() && !main->windowTitle().contains(" (Mods)"),
-              "revocation hides both button and caption immediately");
+        check(button && button->isHidden() && main->windowTitle() == normalTitle,
+              "revocation hides only the auto-reply button");
+        policy.revoked.clear();
+        ModeratorAutoRepliesTestAccess::configure(module, policy, "1000", {"example"});
+        qt.processEvents();
+        check(button && button->isVisible() && main->windowTitle() == normalTitle,
+              "restoration shows only the auto-reply button");
         main.reset();
         delete &module;
         QFile report(output+"/ui-results.json");

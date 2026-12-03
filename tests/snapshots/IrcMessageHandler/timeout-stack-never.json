@@ -65,7 +65,7 @@
                         "timed",
                         "out",
                         "for",
-                        "10m."
+                        "10m"
                     ]
                 }
             ],
@@ -76,8 +76,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "twitchdev has been timed out for 10m. ",
-            "searchText": "twitchdev has been timed out for 10m. ",
+            "messageText": "twitchdev has been timed out for 10m ",
+            "searchText": "twitchdev has been timed out for 10m ",
             "serverReceivedTime": "2025-01-15T19:22:44Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",
@@ -271,7 +271,7 @@
                         "timed",
                         "out",
                         "for",
-                        "10m."
+                        "10m"
                     ]
                 }
             ],
@@ -282,8 +282,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "twitchdev has been timed out for 10m. ",
-            "searchText": "twitchdev has been timed out for 10m. ",
+            "messageText": "twitchdev has been timed out for 10m ",
+            "searchText": "twitchdev has been timed out for 10m ",
             "serverReceivedTime": "2025-01-15T19:22:47Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",
@@ -358,7 +358,7 @@
                         "timed",
                         "out",
                         "for",
-                        "10m."
+                        "10m"
                     ]
                 }
             ],
@@ -369,8 +369,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "twitchdev has been timed out for 10m. ",
-            "searchText": "twitchdev has been timed out for 10m. ",
+            "messageText": "twitchdev has been timed out for 10m ",
+            "searchText": "twitchdev has been timed out for 10m ",
             "serverReceivedTime": "2025-01-15T19:22:47Z",
             "timeoutUser": "twitchdev",
             "timeoutUserID": "141981764",

@@ -12,6 +12,7 @@
 #include "messages/Image.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
+#include "providers/twitch/TwitchCategoryNames.hpp"
 #include "singletons/WindowManager.hpp"
 
 #include <QCoreApplication>
@@ -43,12 +44,6 @@ QHash<QString, std::shared_ptr<const ClipPreviewInfo>> &cache()
 QSet<QString> &asked()
 {
     static QSet<QString> value;
-    return value;
-}
-
-QHash<QString, QString> &gameNames()
-{
-    static QHash<QString, QString> value;
     return value;
 }
 
@@ -178,9 +173,9 @@ void request(const QString &slug)
                 info.thumbnail = Image::fromUrl({thumbnail});
             }
             const auto gameId = clip.value("game_id").toString();
-            if (gameId.isEmpty() || gameNames().contains(gameId))
+            info.gameName = twitchCategoryName(gameId);
+            if (gameId.isEmpty() || !info.gameName.isEmpty())
             {
-                info.gameName = gameNames().value(gameId);
                 store(std::move(info));
                 return;
             }
@@ -188,8 +183,7 @@ void request(const QString &slug)
             getHelix()->getGameById(
                 gameId,
                 [shared, gameId](const HelixGame &game) {
-                    gameNames().insert(gameId, game.name);
-                    shared->gameName = game.name;
+                    shared->gameName = twitchCategoryName(gameId, game.name);
                     store(*shared);
                 },
                 [shared] {

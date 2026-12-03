@@ -44,8 +44,10 @@
 #include <QGraphicsOpacityEffect>
 #include <QPropertyAnimation>
 #include <QCursor>
+#include <QGuiApplication>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QScreen>
 #include <QStringBuilder>
 #include <QTabWidget>
 #include <QTimer>
@@ -59,6 +61,35 @@ namespace {
 
 using namespace chatterino;
 using namespace Qt::Literals;
+
+QRect initialEmotePopupBounds(QRect saved, const QWidget *parent, float scale)
+{
+    const auto *savedScreen =
+        saved.isValid() ? QGuiApplication::screenAt(saved.topLeft()) : nullptr;
+    const auto *screen = savedScreen ? savedScreen
+                                    : parent ? parent->screen() : QGuiApplication::primaryScreen();
+    auto compact = QSize(440, 480) * scale;
+    auto largestRestored = QSize(760, 700) * scale;
+    if (screen)
+    {
+        const auto work = screen->availableGeometry().size();
+        const QSize withinWorkArea(work.width() * 9 / 10, work.height() * 9 / 10);
+        compact = compact.boundedTo(withinWorkArea);
+        largestRestored = largestRestored.boundedTo(withinWorkArea);
+    }
+
+    // Keep a useful custom size, but reset legacy bounds saved from a large
+    // picker or when the available screen space has changed.
+    if (!saved.isValid() || saved.size() != saved.size().boundedTo(largestRestored))
+    {
+        saved.setSize(compact);
+    }
+    if (!savedScreen && screen)
+    {
+        saved.moveCenter(screen->availableGeometry().center());
+    }
+    return saved;
+}
 
 bool emojiHasShortCode(const EmojiPtr &emoji, const QString &shortCode)
 {
@@ -436,14 +467,11 @@ EmotePopup::EmotePopup(QWidget *parent)
     , search_(new QLineEdit())
     , notebook_(new Notebook(this))
 {
-    // this->setStayInScreenRect(true);
     this->setWindowRole(u"chatterino.emote-popup"_s);
-    auto bounds = getApp()->getWindows()->emotePopupBounds();
-    if (bounds.size().isEmpty())
-    {
-        bounds.setSize(QSize{300, 500} * this->scale());
-    }
-    this->setInitialBounds(bounds, widgets::BoundsChecking::DesiredPosition);
+    this->setInitialBounds(
+        initialEmotePopupBounds(getApp()->getWindows()->emotePopupBounds(),
+                                parent, this->scale()),
+        widgets::BoundsChecking::DesiredPosition);
 
     auto *layout = new QVBoxLayout();
     this->getLayoutContainer()->setLayout(layout);
@@ -1375,7 +1403,8 @@ std::optional<EmotePtr> EmotePopup::findEmote(const EmoteName &name)
 
 void EmotePopup::saveBounds() const
 {
-    if (isAppAboutToQuit())
+    if (isAppAboutToQuit() || this->isMinimized() || this->isMaximized() ||
+        this->isFullScreen())
     {
         return;
     }

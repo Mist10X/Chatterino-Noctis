@@ -65,7 +65,7 @@
                         "timed",
                         "out",
                         "for",
-                        "1s."
+                        "1s"
                     ]
                 }
             ],
@@ -76,8 +76,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "",
-            "messageText": "nerixyz has been timed out for 1s. ",
-            "searchText": "nerixyz has been timed out for 1s. ",
+            "messageText": "nerixyz has been timed out for 1s ",
+            "searchText": "nerixyz has been timed out for 1s ",
             "serverReceivedTime": "2024-10-22T20:24:18Z",
             "timeoutUser": "nerixyz",
             "timeoutUserID": "129546453",

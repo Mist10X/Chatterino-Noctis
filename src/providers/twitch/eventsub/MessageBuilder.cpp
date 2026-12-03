@@ -17,7 +17,11 @@
 #include "singletons/StreamerMode.hpp"
 #include "util/Helpers.hpp"
 
+#include <QRegularExpression>
+#include <QSet>
 #include <QStringBuilder>
+
+#include <algorithm>
 
 namespace {
 
@@ -67,6 +71,20 @@ QString stringifyAutomodReason(const std::string &reason,
     return uiText(QString::fromStdString(reason).replace(u'_', u' '));
 }
 
+QStringView automodMatch(QStringView message, lib::automod::Boundary boundary)
+{
+    // Twitch's inclusive offsets count Unicode code points, while QString
+    // indexes UTF-16 code units.
+    return codepointSlice(message, boundary.startPos,
+                          qsizetype(boundary.endPos) + 1);
+}
+
+bool shouldHideBlockedTermText()
+{
+    return getSettings()->streamerModeHideBlockedTermText &&
+           getApp()->getStreamerMode()->isEnabled();
+}
+
 QString stringifyAutomodReason(const lib::automod::BlockedTermReason &reason,
                                QStringView message)
 {
@@ -83,8 +101,7 @@ QString stringifyAutomodReason(const lib::automod::BlockedTermReason &reason,
         return uiText("matches %1 blocked terms").arg(reason.termsFound.size());
     }();
 
-    if (getSettings()->streamerModeHideBlockedTermText &&
-        getApp()->getStreamerMode()->isEnabled())
+    if (shouldHideBlockedTermText())
     {
         return msg;
     }
@@ -99,13 +116,110 @@ QString stringifyAutomodReason(const lib::automod::BlockedTermReason &reason,
         {
             msg.append(u"\", \"");
         }
-        msg.append(codepointSlice(message,
-                                  reason.termsFound[i].boundary.startPos,
-                                  reason.termsFound[i].boundary.endPos + 1));
+        msg.append(automodMatch(message, reason.termsFound[i].boundary));
     }
     msg.append(u'"');
 
     return msg;
+}
+
+void appendAutomodBody(EventSubMessageBuilder &builder,
+                       const lib::payload::automod_message_hold::v2::Event &event)
+{
+    const auto message = event.message.text.qt();
+    std::vector<QStringView> matches;
+    const auto addMatch = [&](lib::automod::Boundary boundary) {
+        const auto text = automodMatch(message, boundary);
+        if (!text.isEmpty())
+        {
+            matches.push_back(text);
+        }
+    };
+    if (const auto *reason =
+            std::get_if<lib::automod::AutomodReason>(&event.reason))
+    {
+        for (const auto &boundary : reason->boundaries)
+        {
+            addMatch(boundary);
+        }
+    }
+    else if (const auto *blocked =
+                 std::get_if<lib::automod::BlockedTermReason>(&event.reason);
+             blocked && !shouldHideBlockedTermText())
+    {
+        for (const auto &term : blocked->termsFound)
+        {
+            addMatch(term.boundary);
+        }
+    }
+    std::ranges::sort(matches, {}, &QStringView::data);
+
+    // Twitch may report one occurrence even though the same word appears
+    // elsewhere in the message. Keep the reported range and match repeats
+    // at word boundaries so, for example, "три" does not color "трио".
+    const QStringView body(message);
+    QSet<QString> searched;
+    std::vector<QStringView> repeats;
+    qsizetype reportedEnd = 0;
+    for (const auto match : matches)
+    {
+        const auto end = match.data() - body.data() + match.size();
+        if (end <= reportedEnd)
+        {
+            continue;
+        }
+        reportedEnd = end;
+        const auto term = match.toString();
+        const auto key = term.toCaseFolded();
+        if (searched.contains(key))
+        {
+            continue;
+        }
+        searched.insert(key);
+        const QRegularExpression expression(
+            QStringLiteral("(?<!\\w)") + QRegularExpression::escape(term) +
+                QStringLiteral("(?!\\w)"),
+            QRegularExpression::UseUnicodePropertiesOption |
+                QRegularExpression::CaseInsensitiveOption);
+        for (auto repeat : expression.globalMatch(message))
+        {
+            repeats.push_back(body.sliced(repeat.capturedStart(),
+                                          repeat.capturedLength()));
+        }
+    }
+    matches.insert(matches.end(), repeats.begin(), repeats.end());
+    std::ranges::sort(matches, {}, &QStringView::data);
+
+    const auto append = [&](QStringView text, const MessageColor &color) {
+        if (text.isEmpty())
+        {
+            return;
+        }
+        const bool trailingSpace = text.endsWith(u' ');
+        if (trailingSpace)
+        {
+            text.chop(1);
+        }
+        builder.emplace<TextElement>(text.toString(), MessageElementFlag::Text,
+                                     color)->setTrailingSpace(trailingSpace);
+    };
+
+    const MessageColor matchColor(QColor(255, 100, 110));
+    qsizetype cursor = 0;
+    for (const auto match : matches)
+    {
+        const auto start = match.data() - body.data();
+        const auto end = start + match.size();
+        if (end <= cursor)
+        {
+            continue;
+        }
+        const auto matchStart = std::max(cursor, start);
+        append(body.sliced(cursor, matchStart - cursor), MessageColor::Text);
+        append(body.sliced(matchStart, end - matchStart), matchColor);
+        cursor = end;
+    }
+    append(body.sliced(cursor), MessageColor::Text);
 }
 
 // XXX: this is a duplicate from messages/MessageBuilder.cpp
@@ -259,11 +373,7 @@ void makeModerateMessage(EventSubMessageBuilder &builder,
         }
     }
 
-    if (reasons.isEmpty())
-    {
-        builder.emplaceSystemTextAndUpdate(".", text);
-    }
-    else
+    if (!reasons.isEmpty())
     {
         builder.emplaceSystemTextAndUpdate(":", text);
         builder.emplaceSystemTextAndUpdate(reasons.join(", "), text);
@@ -294,8 +404,6 @@ void makeModerateMessage(
                            *event.sourceBroadcasterUserLogin, text, false);
     }
 
-    builder.emplaceSystemTextAndUpdate(".", text);
-
     builder.setMessageAndSearchText(text);
     builder->timeoutUser = action.userLogin.qt();
     builder->timeoutUserID = action.userID.qt();
@@ -322,8 +430,6 @@ void makeModerateMessage(
         builder.appendUser(*event.sourceBroadcasterUserName,
                            *event.sourceBroadcasterUserLogin, text, false);
     }
-
-    builder.emplaceSystemTextAndUpdate(".", text);
 
     builder.setMessageAndSearchText(text);
     builder->timeoutUser = action.userLogin.qt();
@@ -607,11 +713,7 @@ void makeModerateMessage(
     }
     builder.appendOrEmplaceSystemTextAndUpdate(uiText("the unban request from"), text);
     builder.appendUser(action.userName, action.userLogin, text, false);
-    if (action.moderatorMessage.isEmpty())
-    {
-        builder.emplaceSystemTextAndUpdate(".", text);
-    }
-    else
+    if (!action.moderatorMessage.isEmpty())
     {
         builder.emplaceSystemTextAndUpdate(":", text);
         builder.appendOrEmplaceSystemTextAndUpdate(action.moderatorMessage.qt(),
@@ -682,10 +784,7 @@ std::pair<MessagePtr, HighlightAlert> makeAutomodHoldMessage(
     builder.emplace<MentionElement>(
         displayName + ':', event.userLogin.qt(), MessageColor::Text,
         channel->getUserColor(event.userLogin.qt()));
-    // sender's message caught by AutoMod
-    // XXX: add the structured message here
-    builder.emplace<TextElement>(event.message.text.qt(),
-                                 MessageElementFlag::Text, MessageColor::Text);
+    appendAutomodBody(builder, event);
 
     builder.setMessageAndSearchText(
         u"AutoMod: " % header % uiText("Allow") % uiText(" Deny") % u" " % displayName % u": " %

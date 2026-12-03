@@ -24,6 +24,24 @@ struct State {
     bool uncertain = false;
     QHash<QString, qint64> completed;
     QHash<QString, QString> names;
+    qint64 visitStarted = 0;
+    qint64 previousVisitsSeconds = 0;
+
+    bool matches(const QString &streamId, const QString &categoryId, qint64 now) const
+    {
+        return stream == streamId && category == categoryId && since > 0 &&
+            seen >= since && now >= seen;
+    }
+
+    qint64 categorySeconds(qint64 cutoff) const
+    {
+        return completed.value(category) + std::max<qint64>(0, cutoff - since);
+    }
+
+    qint64 currentVisitSeconds(qint64 cutoff) const
+    {
+        return std::max<qint64>(0, categorySeconds(cutoff) - previousVisitsSeconds);
+    }
 
     void observe(const QString &streamId, const QString &id, const QString &title,
                  qint64 streamStart, qint64 now)
@@ -39,12 +57,18 @@ struct State {
             lowerBound = now - streamStart > 45;
             uncertain = lowerBound;
             since = lowerBound ? now : streamStart;
+            visitStarted = since;
         }
         else if (category != id || now - seen > 90)
         {
             completed[category] += std::max<qint64>(0, seen - since);
             lowerBound = now - seen > 90;
             uncertain = uncertain || lowerBound;
+            if (category != id)
+            {
+                visitStarted = now;
+                previousVisitsSeconds = completed.value(id);
+            }
             category = id;
             since = now;
         }
@@ -64,7 +88,8 @@ struct State {
             titles.insert(it.key(), it.value());
         return {{"stream", stream}, {"category", category}, {"name", name},
                 {"segmentVersion", 2}, {"since", since}, {"seen", seen}, {"workerSeen", workerSeen}, {"lower", lowerBound},
-                {"uncertain", uncertain}, {"completed", totals}, {"names", titles}};
+                {"uncertain", uncertain}, {"completed", totals}, {"names", titles},
+                {"visitStarted", visitStarted}, {"previousVisitsSeconds", previousVisitsSeconds}};
     }
 
     static State decode(const QJsonObject &obj)
@@ -95,6 +120,14 @@ struct State {
             state.lowerBound = true;
             state.completed.clear();
         }
+        // Older files saved only the most recent slice. After a gap they
+        // could not separate prior visits from slices of the current visit.
+        const auto start = obj.value("visitStarted").toInteger();
+        state.visitStarted = start > 0 && start <= state.since ? start : state.since;
+        const auto prior = state.completed.value(state.category);
+        state.previousVisitsSeconds = std::clamp(
+            obj.value("previousVisitsSeconds").toInteger(state.lowerBound ? 0 : prior),
+            qint64{0}, prior);
         return state;
     }
 };
@@ -111,7 +144,11 @@ inline State recoverLegacyHistory(State observed, State legacy)
     if (observed.stream != legacy.stream)
         return observed;
     if (legacy.seen > observed.seen)
-        std::swap(legacy, observed);
+    {
+        if (legacy.category != observed.category || legacy.since > observed.seen)
+            return observed;
+        legacy.seen = observed.seen;
+    }
     for (auto it = legacy.names.cbegin(); it != legacy.names.cend(); ++it)
         if (!observed.names.contains(it.key()))
             observed.names.insert(it.key(), it.value());
@@ -153,6 +190,21 @@ inline State recoverLegacyHistory(State observed, State legacy)
     for (auto it = prefix.cbegin(); it != prefix.cend(); ++it)
         if (it.value() > observed.completed.value(it.key()))
             observed.completed.insert(it.key(), it.value());
+    // A resumed observation in the same game can extend that visit, even
+    // when the gap remains excluded from the recorded duration.
+    if (legacy.category == observed.category && (continuous || observed.lowerBound))
+    {
+        if (legacy.visitStarted > 0 && legacy.visitStarted < observed.visitStarted)
+        {
+            observed.visitStarted = legacy.visitStarted;
+            observed.previousVisitsSeconds = legacy.previousVisitsSeconds;
+        }
+        else if (legacy.visitStarted == observed.visitStarted)
+            observed.previousVisitsSeconds = std::max(observed.previousVisitsSeconds,
+                                                    legacy.previousVisitsSeconds);
+    }
+    observed.previousVisitsSeconds = std::min(observed.previousVisitsSeconds,
+                                             observed.completed.value(observed.category));
     return observed;
 }
 

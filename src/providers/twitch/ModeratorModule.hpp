@@ -18,10 +18,14 @@ struct Policy {
     QString version;
     QDateTime expires;
     QSet<QString> allowed;
+    QSet<QString> revoked;
+    bool openAccess = false;
     QByteArray source;
     QByteArray digest;
     int minimumCooldown = 5;
     int maximumRules = 100;
+
+    bool allowsAccount(const QString &id) const;
 };
 
 QByteArray ownerPublicKey();

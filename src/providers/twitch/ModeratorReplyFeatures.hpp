@@ -128,12 +128,6 @@ struct CategoryState {
         return true;
     }
 
-    bool matches(const QString &streamId, const QString &categoryId, qint64 now) const
-    {
-        return stream == streamId && category == categoryId && since > 0 &&
-            seen >= since && now >= seen;
-    }
-
     QJsonObject encode() const
     {
         QJsonObject totals;
@@ -198,29 +192,23 @@ inline categorytracker::State asRoomObservation(const CategoryState &saved)
         .stream = saved.stream, .category = saved.category,
         .name = saved.name, .since = saved.since, .seen = saved.seen,
         .lowerBound = saved.uncertainSegment, .uncertain = saved.uncertainTotal,
-        .completed = saved.completed};
+        .completed = saved.completed,
+        .visitStarted = saved.since,
+        .previousVisitsSeconds = saved.uncertainSegment ? 0 : saved.completed.value(saved.category)};
     if (!saved.name.isEmpty())
         state.names.insert(saved.category, saved.name);
     return state;
 }
 
-// The room's public observations include polls made before Mods could verify
-// the account and channel. Keep the saved Mods state if it has better coverage.
-inline CategoryState categoryForReply(const CategoryState &saved,
+// Channel statistics and replies use the same recovered room history. The
+// old per-account record is only a fallback before the room has been observed.
+inline categorytracker::State categoryForReply(const CategoryState &saved,
     const categorytracker::State &observed, const QString &streamId,
     const QString &categoryId, qint64 now)
 {
-    if (observed.stream != streamId || observed.category != categoryId ||
-        observed.since <= 0 || observed.seen < observed.since ||
-        now < observed.seen)
-        return saved;
-    auto combined = observed;
-    if (saved.matches(streamId, categoryId, now))
-        combined = categorytracker::recoverLegacyHistory(observed, asRoomObservation(saved));
-    return {.stream = combined.stream, .category = combined.category,
-            .name = combined.name, .since = combined.since, .seen = combined.seen,
-            .uncertainSegment = combined.lowerBound, .uncertainTotal = combined.uncertain,
-            .completed = combined.completed};
+    if (observed.matches(streamId, categoryId, now))
+        return observed;
+    return asRoomObservation(saved);
 }
 
 inline bool hasCategoryTokens(QStringView reply)
@@ -243,7 +231,7 @@ inline QString categoryDuration(qint64 seconds)
 
 inline std::optional<QString> expandReply(QString reply, bool live,
     const QString &streamId, const QString &categoryId, const QString &name,
-    const CategoryState &state, qint64 timerStart, qint64 now)
+    const categorytracker::State &state, qint64 timerStart, qint64 now)
 {
     const bool usesGame = hasCategoryTokens(reply);
     const bool usesTimer = reply.contains("{timer}");
@@ -258,13 +246,10 @@ inline std::optional<QString> expandReply(QString reply, bool live,
     const bool known = live && state.matches(streamId, categoryId, now);
     const auto unknown = uiText("unknown");
     const auto game = !name.isEmpty() ? name : (known && !state.name.isEmpty() ? state.name : unknown);
-    const auto segmentStart = known ? state.since : now;
-    // Keep the last reading if the relevant observation stopped updating.
+    const auto segmentStart = known && state.visitStarted > 0 ? state.visitStarted : now;
     const auto cutoff = known && now - state.seen > 90 ? state.seen : now;
-    const auto playing = cutoff - segmentStart;
-    const auto completed = known ? state.completed.value(state.category) : 0;
-    const auto time = categoryDuration(playing);
-    const auto total = categoryDuration(playing + completed);
+    const auto time = categoryDuration(known ? state.currentVisitSeconds(cutoff) : 0);
+    const auto total = categoryDuration(known ? state.categorySeconds(cutoff) : 0);
     const auto since = QDateTime::fromSecsSinceEpoch(segmentStart).toLocalTime().toString("HH:mm");
     const std::array<std::pair<QStringView, QString>, 5> replacements{{
         {u"{game}", game}, {u"{game_time}", time}, {u"{game_since}", since},

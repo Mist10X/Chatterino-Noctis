@@ -1257,7 +1257,7 @@ MessageBuilder::MessageBuilder(TimeoutMessageTag, const QString &timeoutUser,
             {
                 removeFirstQS(remainder);
             }
-            else
+            else if (!remainder.isEmpty())
             {
                 assert(messageText.endsWith(' '));
                 removeLastQS(messageText);
@@ -1277,8 +1277,10 @@ MessageBuilder::MessageBuilder(TimeoutMessageTag, const QString &timeoutUser,
         appendUser(channel);
     }
 
+    const auto suffix = remainder.trimmed();
     this->emplaceSystemTextAndUpdate(
-        uiText("%1 (%2 times)").arg(remainder.trimmed()).arg(times),
+        suffix.isEmpty() ? uiText("(%1 times)").arg(times)
+                         : uiText("%1 (%2 times)").arg(suffix).arg(times),
         messageText);
 
     this->message().messageText = messageText;
@@ -1318,8 +1320,6 @@ MessageBuilder::MessageBuilder(TimeoutMessageTag, const QString &username,
         this->message().channelNotice = Message::ChannelNotice::ModerationBan;
         text.append(uiText("has been permanently banned"));
     }
-
-    text.append(".");
 
     if (multipleTimes)
     {
@@ -2156,7 +2156,7 @@ MessagePtrMut MessageBuilder::makeClearChatMessage(const QDateTime &now,
     if (actor.isEmpty())
     {
         builder.emplaceSystemTextAndUpdate(
-            uiText("Chat has been cleared by a moderator."), messageText);
+            uiText("Chat has been cleared by a moderator"), messageText);
     }
     else
     {
@@ -2164,7 +2164,7 @@ MessagePtrMut MessageBuilder::makeClearChatMessage(const QDateTime &now,
         builder.emplace<MentionElement>(actor, actor, MessageColor::System,
                                         MessageColor::System);
         messageText = actor + ' ';
-        builder.emplaceSystemTextAndUpdate(uiText("cleared the chat."), messageText);
+        builder.emplaceSystemTextAndUpdate(uiText("cleared the chat"), messageText);
         builder->timeoutUser = actor;
     }
 

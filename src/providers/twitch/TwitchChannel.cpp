@@ -3364,7 +3364,6 @@ MessagePtr TwitchChannel::buildCachedModerationMessage(const QJsonObject &record
         builder->flags.set(MessageFlag::SharedMessage);
         builder->channelName = source;
     }
-    builder.emplaceSystemTextAndUpdate(".", text);
     builder.setMessageAndSearchText(text);
     return builder.release();
 }

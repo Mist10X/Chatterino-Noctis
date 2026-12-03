@@ -6,6 +6,7 @@
 
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
+#include "controllers/highlights/HighlightPhrase.hpp"
 #include "messages/layouts/MessageLayoutContainer.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
@@ -20,14 +21,17 @@
 #include "singletons/Theme.hpp"
 #include "singletons/WindowManager.hpp"
 #include "util/DebugCount.hpp"
+#include "widgets/helper/ModerationChrome.hpp"
 
 #include <QApplication>
 #include <QDebug>
+#include <QFontMetricsF>
 #include <QPainter>
 #include <QtGlobal>
 #include <QThread>
 #include <QtMath>
 
+#include <algorithm>
 #include <optional>
 
 namespace chatterino {
@@ -37,6 +41,88 @@ namespace {
 constexpr int SCROLLBAR_PADDING = 20;
 constexpr int CLIENT_ICON_SIZE = 16;
 constexpr int ACTION_GAP = 6;
+
+class AutoModActionLayoutElement final : public TextLayoutElement
+{
+public:
+    AutoModActionLayoutElement(MessageElement &source, const QFont &font,
+                               float scale, QSizeF size, QString label)
+        : TextLayoutElement(source, label, size, {}, FontStyle::ChatMediumBold,
+                            MessageColor::Text, scale)
+        , font_(font)
+        , visibleLabel_(QFontMetricsF(font).elidedText(
+              label, Qt::ElideRight,
+              std::max(qreal(0), size.width() - 6 * scale)))
+    {
+        this->setLink(source.getLink());
+        this->setTrailingSpace(false);
+        this->setElidedText(this->visibleLabel_ != label);
+    }
+
+    void paint(QPainter &painter, const MessageColors &) override
+    {
+        using moderationchrome::Kind;
+        const auto kind = this->getLink().type == Link::AutoModAllow
+                              ? Kind::AutoModAllow : Kind::AutoModDeny;
+        moderationchrome::paintPill(painter, this->getRect(), kind,
+                                    this->visibleLabel_, this->font_, this->scale_,
+                                    getTheme()->isLightTheme());
+    }
+
+private:
+    QFont font_;
+    QString visibleLabel_;
+};
+
+void addAutoModActions(MessageLayoutContainer &container, MessageElement *allow,
+                       MessageElement *deny, qreal rightInset, float scale)
+{
+    const auto font =
+        getApp()->getFonts()->getFont(FontStyle::ChatMediumBold, scale);
+    const QFontMetricsF metrics(font);
+    const auto height = std::max(24.0 * scale, metrics.height() + 6 * scale);
+    const auto buttonWidth = [&](const QString &label) {
+        return metrics.horizontalAdvance(label) + 16 * scale;
+    };
+    const auto addButton = [&](MessageElement &source, const QString &label,
+                               qreal inset, bool trailingSpace) {
+        const auto width = std::min(buttonWidth(label), container.remainingWidth() - inset);
+        if (width > 0)
+        {
+            auto *button = new AutoModActionLayoutElement(
+                source, font, scale, QSizeF(width, height), label);
+            button->setTrailingSpace(trailingSpace);
+            container.addTrailingAction(button, inset);
+        }
+    };
+    const auto allowLabel = uiText("Allow");
+    const auto denyLabel = uiText("Deny");
+    const auto gap = std::max(qreal(ACTION_GAP * scale),
+                              metrics.horizontalAdvance(QLatin1Char(' ')));
+    const auto actionsWidth = (allow ? buttonWidth(allowLabel) : 0) +
+        (deny ? buttonWidth(denyLabel) : 0) + (allow && deny ? gap : 0) + rightInset;
+    if (!container.atStartOfLine() &&
+        !container.canFitInlineTrailingAction(actionsWidth + gap))
+    {
+        container.breakLine();
+    }
+    if (allow && deny && container.fitsInLine(actionsWidth))
+    {
+        addButton(*allow, allowLabel, rightInset + gap + buttonWidth(denyLabel), true);
+    }
+    else if (allow)
+    {
+        addButton(*allow, allowLabel, rightInset, false);
+        if (deny && !container.atStartOfLine())
+        {
+            container.breakLine();
+        }
+    }
+    if (deny)
+    {
+        addButton(*deny, denyLabel, rightInset, false);
+    }
+}
 
 using NoticeIcon = NoticeIconLayoutElement::Icon;
 
@@ -424,11 +510,15 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
                                  this->centerBadges_, messageFlags);
 
     // the notice's icon goes right after the time
-    // AutoMod frames the deleted text but adds an icon only to the notice.
+    // Held chat already includes the AutoMod badge.
     auto icon = this->message_->flags.has(MessageFlag::AutoModOffendingMessage)
                     ? std::nullopt
                     : noticeKind(*this->message_);
     LinkElement *postedLink = nullptr;
+    const bool heldAutoMod =
+        this->message_->flags.has(MessageFlag::AutoModOffendingMessageHeader);
+    MessageElement *autoModAllow = nullptr;
+    MessageElement *autoModDeny = nullptr;
 
     for (const auto &element : this->message_->elements)
     {
@@ -470,6 +560,21 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
             element->getFlags().has(MessageElementFlag::ChannelPointReward))
         {
             continue;
+        }
+
+        if (heldAutoMod)
+        {
+            const auto linkType = element->getLink().type;
+            if (linkType == Link::AutoModAllow || linkType == Link::AutoModDeny)
+            {
+                const auto flags = element->getFlags();
+                if (element->exhaustiveFlags ? ctx.flags.hasAll(flags) : ctx.flags.hasAny(flags))
+                {
+                    auto *&action = linkType == Link::AutoModAllow ? autoModAllow : autoModDeny;
+                    action = element.get();
+                }
+                continue;
+            }
         }
 
         if (icon && element->getFlags().hasAny(ctx.flags) &&
@@ -516,6 +621,15 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
                                    : ACTION_GAP;
             this->container_.addTrailingAction(action, inset * this->scale_);
         }
+    }
+
+    if (autoModAllow || autoModDeny)
+    {
+        const auto inset = hasClientIcon
+                               ? (CLIENT_ICON_SIZE + SCROLLBAR_PADDING)
+                               : ACTION_GAP;
+        addAutoModActions(this->container_, autoModAllow, autoModDeny,
+                          inset * this->scale_, this->scale_);
     }
 
     if (this->height_ != this->container_.getHeight())
@@ -688,8 +802,27 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
         return ctx.messageColors.regularBg;
     }();
 
-    if (this->message_->flags.has(MessageFlag::FirstMessage) &&
-        ctx.preferences.enableFirstMessageHighlight)
+    const bool autoModHold = this->message_->flags.hasAny(
+        MessageFlag::AutoModOffendingMessage, MessageFlag::AutoModOffendingMessageHeader) ||
+        this->message_->channelNotice == Message::ChannelNotice::AutoModHeld;
+    if (autoModHold)
+    {
+        auto tint = noticeColor(NoticeIcon::AutoModHeld);
+        tint.setAlpha(58);
+        if (ctx.preferences.enableAutomodHighlight)
+        {
+            const auto &configured =
+                *ctx.colorProvider.color(ColorType::AutomodHighlight);
+            // Older profiles may store the original default explicitly.
+            if (configured != HighlightPhrase::FALLBACK_AUTOMOD_HIGHLIGHT_COLOR)
+            {
+                tint = configured;
+            }
+        }
+        backgroundColor = blendColors(backgroundColor, tint);
+    }
+    else if (this->message_->flags.has(MessageFlag::FirstMessage) &&
+             ctx.preferences.enableFirstMessageHighlight)
     {
         backgroundColor = blendColors(
             backgroundColor,
@@ -755,19 +888,7 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
     else if (this->message_->flags.has(MessageFlag::AutoMod) ||
              this->message_->flags.has(MessageFlag::LowTrustUsers))
     {
-        if (ctx.preferences.enableAutomodHighlight &&
-            (this->message_->flags.has(MessageFlag::AutoModOffendingMessage) ||
-             this->message_->flags.has(
-                 MessageFlag::AutoModOffendingMessageHeader)))
-        {
-            backgroundColor = blendColors(
-                backgroundColor,
-                *ctx.colorProvider.color(ColorType::AutomodHighlight));
-        }
-        else
-        {
-            backgroundColor = QColor("#404040");
-        }
+        backgroundColor = QColor("#404040");
     }
     else if (this->message_->flags.has(MessageFlag::Debug))
     {
@@ -863,7 +984,7 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
     }
 
     if (const auto kind = noticeKind(*this->message_);
-        kind && this->container_.getLineCount() != 0)
+        kind && !autoModHold && this->container_.getLineCount() != 0)
     {
         // A soft rounded box around just the visible text, drawn under it.
         const qreal padX = 3.0 * this->scale_;
@@ -899,14 +1020,13 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
                 kind == NoticeIcon::EmoteRemoved;
             const bool connection = kind == NoticeIcon::ConnectionReady ||
                                     kind == NoticeIcon::ConnectionInterrupted;
-            const bool held = kind == NoticeIcon::AutoModHeld;
             const bool emoteEvent = this->message_->flags.hasAny(
                 MessageFlag::LiveUpdatesAdd, MessageFlag::LiveUpdatesRemove);
-            fill.setAlpha(held ? 48 : kind == NoticeIcon::Gift ? 10
+            fill.setAlpha(kind == NoticeIcon::Gift ? 10
                                 : emoteEvent ? 46 : (connection ? 30 : (channelEvent ? 18 : 26)));
-            edge.setAlpha(held ? 175 : kind == NoticeIcon::Gift ? 35
+            edge.setAlpha(kind == NoticeIcon::Gift ? 35
                                 : emoteEvent ? 145 : (connection ? 108 : (channelEvent ? 65 : 90)));
-            const qreal radius = ((connection || held) ? 5.0 : 4.0) * this->scale_;
+            const qreal radius = (connection ? 5.0 : 4.0) * this->scale_;
             painter.save();
             painter.setRenderHint(QPainter::Antialiasing);
             painter.setPen(QPen(edge, 1.0));

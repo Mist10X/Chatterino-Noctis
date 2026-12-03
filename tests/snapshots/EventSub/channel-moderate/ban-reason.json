@@ -3,7 +3,7 @@
         "action": "ban",
         "automod_terms": null,
         "ban": {
-            "reason": "my reason",
+            "reason": "my reason.",
             "user_id": "489584266",
             "user_login": "uint128",
             "user_name": "uint128"
@@ -149,7 +149,7 @@
                     "type": "TextElement",
                     "words": [
                         "my",
-                        "reason"
+                        "reason."
                     ]
                 }
             ],
@@ -160,8 +160,8 @@
             "id": "",
             "localizedName": "",
             "loginName": "nerixyz",
-            "messageText": "nerixyz banned uint128: my reason ",
-            "searchText": "nerixyz banned uint128: my reason ",
+            "messageText": "nerixyz banned uint128: my reason. ",
+            "searchText": "nerixyz banned uint128: my reason. ",
             "serverReceivedTime": "2024-05-14T12:31:47Z",
             "timeoutUser": "uint128",
             "timeoutUserID": "489584266",

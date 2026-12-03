@@ -31,6 +31,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScreen>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -226,9 +227,30 @@ QPushButton#done, QPushButton:focus { border-color: palette(link); }
     buttons->addWidget(done);
     layout->addLayout(buttons);
 
-    widgets::fitWindowToContent(dialog,
-                                parent ? parent->screen() : dialog->screen(),
-                                QSize(600, 0));
+    // Long notes scroll inside the dialog. The generic first-show fit would
+    // otherwise grow the window to the full height of the work area again.
+    dialog->setProperty("noctisInitialDialogSized", true);
+    const auto *owner = parent ? parent->window() : nullptr;
+    const auto *screen = owner ? owner->screen() : dialog->screen();
+    const auto area = screen ? screen->availableGeometry().adjusted(16, 16, -16, -16) : QRect{};
+    dialog->ensurePolished();
+    layout->activate();
+    const auto minimum = layout->totalMinimumSize();
+    const int widthLimit = area.isValid() ? area.width() : 640;
+    const int width = std::min(widthLimit, std::max(minimum.width(), qRound(620 * scale)));
+    const int heightLimit = area.isValid() ? std::min(720, area.height() * 3 / 4) : 720;
+    const int measured = layout->totalHeightForWidth(width);
+    const int contentHeight = measured < 0 ? layout->totalSizeHint().height() : measured;
+    dialog->resize(width, std::min(contentHeight, std::max(minimum.height(), heightLimit)));
+
+    if (area.isValid())
+    {
+        const auto ownerArea = owner && !owner->isMinimized() ? owner->frameGeometry().intersected(area) : QRect{};
+        auto frame = dialog->frameGeometry();
+        frame.moveCenter(ownerArea.isValid() ? ownerArea.center() : area.center());
+        dialog->move(std::clamp(frame.x(), area.left(), area.left() + std::max(0, area.width() - frame.width())),
+                     std::clamp(frame.y(), area.top(), area.top() + std::max(0, area.height() - frame.height())));
+    }
     dialog->show();
     dialog->raise();
     dialog->activateWindow();
@@ -291,6 +313,10 @@ void showNoctisServerIntro(QWidget *parent)
         return;
     }
 
+    if (!noctis::shouldShowPublicServerPrompt())
+    {
+        return;
+    }
     showNoctisServerAccess(parent);
     remember();
 #else

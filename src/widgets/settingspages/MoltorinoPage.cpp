@@ -702,10 +702,15 @@ MoltorinoPage::MoltorinoPage()
     relayIntro->setWordWrap(true);
     relayIntro->setObjectName("description");
     view->addWidget(relayIntro);
-    auto *relayStatus = new QLabel(noctis::publicServerStatus(), this);
+    auto *relayStatusRow = new QWidget(this);
+    auto *relayStatusLayout = new QVBoxLayout(relayStatusRow);
+    relayStatusLayout->setContentsMargins(0, 0, 0, 0);
+    auto *relayStatus = new QLabel(noctis::publicServerStatus(), relayStatusRow);
     relayStatus->setWordWrap(true);
     relayStatus->setObjectName("description");
-    view->addWidget(relayStatus);
+    relayStatusLayout->addWidget(relayStatus);
+    view->addWidget(relayStatusRow);
+    relayStatus->setVisible(!relayStatus->text().isEmpty());
     SettingWidget::checkbox(uiText("Automatically request Noctis Server access"),
                             s.noctisAutoServerApplication)
         ->setTooltip(uiText("Submit an application for the signed-in Twitch account when participation in the Noctis users list is enabled. Access still needs manual approval."))
@@ -714,9 +719,12 @@ MoltorinoPage::MoltorinoPage()
         noctis::requestPublicServerAccess();
     });
     auto *relayStatusTimer = new QTimer(relayStatus);
-    QObject::connect(relayStatusTimer, &QTimer::timeout, relayStatus, [relayStatus] {
-        if (relayStatus->isVisible())
-            relayStatus->setText(noctis::publicServerStatus());
+    QObject::connect(relayStatusTimer, &QTimer::timeout, relayStatus, [relayStatus, relayStatusRow] {
+        if (!relayStatusRow->isVisible())
+            return;
+        const auto status = noctis::publicServerStatus();
+        relayStatus->setText(status);
+        relayStatus->setVisible(!status.isEmpty());
     });
     relayStatusTimer->start(1000);
 #endif
@@ -1390,20 +1398,19 @@ MoltorinoPage::MoltorinoPage()
 
     routeSetting(*view, QStringLiteral("User cards"),
                  QStringLiteral("Buttons and actions"));
-    SettingWidget::checkbox(uiText("Hide mod actions on moderator usercards"),
+    SettingWidget::checkbox(uiText("Disable mod actions on protected usercards"),
                             s.hideModActionsOnModUsercards)
         ->setTooltip(
-            uiText("When you are a moderator, hide timeout and ban controls on "
-            "moderator and broadcaster usercards. Broadcasters still see "
-            "the full controls."))
+            uiText("When you are a moderator, disable timeouts and bans on "
+            "moderator and broadcaster usercards. Broadcasters keep "
+            "their moderation permissions."))
         ->addTo(*view);
 
     SettingWidget::checkbox(uiText("Show mod actions on mod usercards as lead mod"),
                             s.showModActionsOnModUsercardsAsLeadMod)
         ->setTooltip(
-            uiText("When mod actions are hidden on moderator usercards, show them "
-            "anyway if Twitch confirms you are a lead moderator. Broadcaster "
-            "usercards stay hidden."))
+            uiText("Allow moderation actions on moderator usercards if Twitch confirms "
+            "you are a lead moderator. Broadcaster controls stay disabled."))
         ->conditionallyEnabledBy(s.hideModActionsOnModUsercards)
         ->addTo(*view);
 

@@ -18,6 +18,7 @@ struct PublicServerCredential {
 void startPublicServerAccess();
 void requestPublicServerAccess();
 bool hasPublicServerRequest();
+bool shouldShowPublicServerPrompt();
 QString publicServerStatus();
 std::optional<PublicServerCredential> publicServerCredential();
 bool publicServerLeasePending();

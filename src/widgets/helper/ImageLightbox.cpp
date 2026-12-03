@@ -299,14 +299,8 @@ bool handleImageLightboxClick(QWidget *source,
     if (auto *old = parent->findChild<QWidget *>(QStringLiteral("NoctisImageLightbox"),
                                                Qt::FindDirectChildrenOnly))
         old->close();
-    auto original = imagepreview::cachedOriginal(preview->getLink().value);
-    if (!original)
-    {
-        const auto url = imagepreview::originalImageUrl(preview->getLink().value, image->url().string);
-        if (!url.isEmpty())
-            original = Image::fromLinkOriginal({url});
-    }
-    new ImageLightbox(parent, image, *pixmap, std::move(original));
+    new ImageLightbox(parent, image, *pixmap,
+                      imagepreview::viewerOriginal(preview->getLink().value, image));
     return true;
 }
 
