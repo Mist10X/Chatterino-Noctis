@@ -7,13 +7,13 @@
 #include "common/Common.hpp"
 #include "common/FlagsEnum.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
-#include "messages/LimitedQueue.hpp"
 #include "messages/MessageFlag.hpp"
 #include "messages/Selection.hpp"
 #include "util/ThreadGuard.hpp"
 #include "widgets/BaseWidget.hpp"
 #include "widgets/TooltipWidget.hpp"
 
+#include <boost/circular_buffer.hpp>
 #include <pajlada/signals/signal.hpp>
 #include <QColor>
 #include <QGestureEvent>
@@ -164,7 +164,8 @@ public:
 
     void performLayout(bool causedByScrollbar = false,
                        bool disableAnimation = false);
-    void layoutVisibleMessages(const std::vector<MessageLayoutPtr> &messages);
+    using MessageLayoutBuffer = boost::circular_buffer<MessageLayoutPtr>;
+    void layoutVisibleMessages(const MessageLayoutBuffer &messages);
 
     void setOverrideEmoteScale(std::optional<float> value);
     std::optional<float> getOverrideEmoteScale() const;
@@ -173,6 +174,14 @@ public:
     std::optional<float> getOverrideBadgeScale() const;
 
     void setCenterBadges(bool value);
+    void hideBanHistoryMarkers()
+    {
+        this->showBanHistoryMarkers_ = false;
+    }
+    bool showsBanHistoryMarkers() const
+    {
+        return this->showBanHistoryMarkers_;
+    }
 
     /// @brief The virtual channel used to display messages
     ///
@@ -237,7 +246,9 @@ public:
     /// #underlyingChannel().
     ChannelPtr effectiveSourceChannel() const;
 
-    std::vector<MessageLayoutPtr> &getMessagesSnapshot();
+    // GUI-thread access to the displayed rows. Mutating the view can
+    // invalidate references to individual entries.
+    const MessageLayoutBuffer &getMessagesSnapshot() const;
 
     void queueLayout(bool disableAnimation = false);
     void invalidateBuffers();
@@ -254,7 +265,8 @@ public:
      **/
     void showUserInfoPopup(const QString &userName, MessagePlatform platform,
                            const QString &alternativePopoutChannel = {},
-                           const QString &expectedUserId = {});
+                           const QString &expectedUserId = {},
+                           bool openBanHistory = false);
 
     /**
      * @brief This method is meant to be used when filtering out channels.
@@ -353,7 +365,7 @@ private:
     /// The scrollbar after @a count older messages came in at the start.
     void shiftForMessagesAtStart(size_t count);
 
-    void updateScrollbar(const std::vector<MessageLayoutPtr> &messages,
+    void updateScrollbar(const MessageLayoutBuffer &messages,
                          bool causedByScrollbar, bool disableAnimation);
     void updateScrollWidgetGeometries();
 
@@ -433,8 +445,8 @@ private:
     bool collapseMessages_{false};
     MessageLayoutPtr lastReadMessage_;
 
-    ThreadGuard snapshotGuard_;
-    std::vector<MessageLayoutPtr> snapshot_;
+    ThreadGuard messagesGuard_;
+    std::optional<MessageLayoutBuffer> pausedMessages_;
 
     /// @brief The backing (internal) channel
     ///
@@ -492,6 +504,7 @@ private:
     std::optional<float> overrideBadgeScale_;
     std::optional<bool> overrideSeparateMessages_;
     bool centerBadges_ = false;
+    bool showBanHistoryMarkers_ = true;
 
     int verticalOffset_ = 0;
 
@@ -527,8 +540,14 @@ private:
 
     const Context context_;
 
-    LimitedQueue<MessageLayoutPtr> messages_;
+    // Layouts belong to this widget and are only accessed on the GUI thread.
+    MessageLayoutBuffer messages_;
+    size_t messageLimit_;
     size_t defaultMessageLimit_;
+
+    void setMessageLayoutLimit(size_t limit);
+    void reserveMessageLayouts(size_t incoming);
+    bool appendMessageLayout(MessageLayoutPtr layout);
 
     pajlada::Signals::SignalHolder signalHolder_;
 

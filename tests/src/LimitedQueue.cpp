@@ -56,6 +56,21 @@ TEST(LimitedQueue, PushBack)
     SNAPSHOT_EQUALS(snapshot1, {1, 2}, "first snapshot same 3");
 }
 
+TEST(LimitedQueue, HistoryBatchRequiresTheSameTail)
+{
+    LimitedQueue<int> queue(4);
+    queue.pushBack(1);
+    queue.pushBack(2);
+    const auto anchor = *queue.last();
+    queue.pushBack(4);  // live message between the snapshot and the fill
+    EXPECT_FALSE(queue.pushBackIfLast(anchor, {3}));
+    EXPECT_TRUE(queue.insertAfter(anchor, 3));
+    EXPECT_EQ(queue.getSnapshot(), (std::vector<int>{1, 2, 3, 4}));
+
+    EXPECT_TRUE(queue.pushBackIfLast(4, {5, 6, 7}));
+    EXPECT_EQ(queue.getSnapshot(), (std::vector<int>{4, 5, 6, 7}));
+}
+
 TEST(LimitedQueue, PushFront)
 {
     LimitedQueue<int> queue(5);

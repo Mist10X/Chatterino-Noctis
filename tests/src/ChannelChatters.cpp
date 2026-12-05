@@ -82,6 +82,23 @@ TEST(ChannelChatters, getNonExistantUser)
     EXPECT_EQ(chatters.getUserColor("nonexistantuser"), QColor());
 }
 
+TEST(ChannelChatters, SharesKnownTwitchColorAcrossChannels)
+{
+    MockApplication app;
+    Channel first("source", Channel::Type::Twitch);
+    Channel second("destination", Channel::Type::Twitch);
+    Channel otherPlatform("other", Channel::Type::Kick);
+    ChannelChatters source(first);
+    ChannelChatters destination(second);
+    ChannelChatters other(otherPlatform);
+
+    source.setUserColor("FixtureTwitchLogin", QColor("#2488aa"));
+    EXPECT_EQ(destination.getUserColor("fixturetwitchlogin"), QColor("#2488aa"));
+    EXPECT_FALSE(other.getUserColor("fixturetwitchlogin").isValid());
+    destination.setUserColor("fixturetwitchlogin", {});
+    EXPECT_EQ(destination.getUserColor("fixturetwitchlogin"), QColor("#2488aa"));
+}
+
 // Ensure getting a user doesn't create an entry
 TEST(ChannelChatters, getDoesNotCreate)
 {

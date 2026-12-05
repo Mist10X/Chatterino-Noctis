@@ -515,7 +515,7 @@ public:
                 (override));
 
     MOCK_METHOD(void, getModeratedChannels,
-                (QString userID, ResultCallback<QSet<QString>> successCallback,
+                (QString userID, ResultCallback<HelixModeratedChannels> successCallback,
                  (FailureCallback<QString> failureCallback),
                  CancellationToken &&token),
                 (override));

@@ -58,6 +58,66 @@ public:
 
 }  // namespace
 
+TEST(ChannelViewTest, HistoryFillPreservesOrderAndDeduplicatesAcrossCapacity)
+{
+    MockApplication app;
+    Channel channel("fixture", Channel::Type::None);
+    channel.setMessageLimit(4);
+    const auto time = QDateTime::fromSecsSinceEpoch(1'700'000'000);
+    const auto make = [&](const char *id, int seconds) {
+        auto msg = std::make_shared<Message>();
+        msg->id = QString::fromLatin1(id);
+        msg->serverReceivedTime = time.addSecs(seconds);
+        return msg;
+    };
+    const auto a = make("a", 0), b = make("b", 1), c = make("c", 2);
+    const auto d = make("d", 3), e = make("e", 4), f = make("f", 4);
+    channel.addMessagesAtStart({a, b, c});
+    const std::vector<MessagePtr> page{b, d, d, e, f};
+    channel.fillInMissingMessages(page);
+    const std::vector<MessagePtr> expected{c, d, e, f};
+    EXPECT_EQ(channel.getMessageSnapshot(), expected);
+    channel.fillInMissingMessages({d, e, e, f});
+    EXPECT_EQ(channel.getMessageSnapshot(), expected);
+
+    // Restored and live rows can be out of timestamp order. Looking only at
+    // the final row would place the incoming message after the wrong day.
+    Channel mixed("other", Channel::Type::None);
+    const auto nextDay = make("next-day", 86400);
+    mixed.addMessagesAtStart({a, nextDay, b});
+    mixed.fillInMissingMessages({b, c});
+    EXPECT_EQ(mixed.getMessageSnapshot(),
+              (std::vector<MessagePtr>{a, c, nextDay, b}));
+}
+
+TEST(ChannelViewTest, TabAlertsOnlyForLiveMessages)
+{
+    MockApplication app;
+    ChannelView view(nullptr);
+    auto channel = std::make_shared<Channel>(QStringLiteral("fixture"),
+                                             Channel::Type::None);
+    view.setChannel(channel);
+    std::vector<HighlightState> alerts;
+    pajlada::Signals::ScopedConnection connection =
+        view.tabHighlightRequested.connect([&](const TabHighlight &alert) {
+            alerts.push_back(alert.state);
+        });
+    const MessageFlags highlight = {MessageFlag::Highlighted,
+                                    MessageFlag::ShowInMentions};
+    auto append = [&](MessageFlags flags, std::optional<MessageFlags> overrideFlags = {}) {
+        MessageBuilder builder;
+        builder->flags = flags;
+        channel->addMessage(builder.release(), MessageContext::Repost, overrideFlags);
+    };
+
+    append(highlight | MessageFlag::RecentMessage, highlight);
+    append(highlight, highlight | MessageFlag::DoNotTriggerNotification);
+    EXPECT_TRUE(alerts.empty());
+
+    append(highlight);
+    EXPECT_EQ(alerts, (std::vector{HighlightState::Highlighted}));
+}
+
 TEST(ChannelViewTest, RepetitionDetectionRespectsOriginalRestrictions)
 {
     MockApplication app;

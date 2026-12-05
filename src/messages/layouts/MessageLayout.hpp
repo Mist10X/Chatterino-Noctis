@@ -68,6 +68,7 @@ public:
     bool layout(const MessageLayoutContext &ctx, bool shouldInvalidateBuffer);
 
     MessagePaintResult paint(const MessagePaintContext &ctx);
+    void setBanHistoryMarker(qint64 count, bool reviewed = false);
     void invalidateBuffer();
     void deleteBuffer();
     void deleteCache();
@@ -96,6 +97,9 @@ private:
 
     const MessagePtr message_;
     MessageLayoutContainer container_;
+    std::unique_ptr<MessageLayoutElement> banHistoryMarker_;
+    qint64 banCount_ = 0;
+    bool banHistoryReviewed_ = false;
     std::unique_ptr<QPixmap> buffer_;
     bool bufferValid_ = false;
 

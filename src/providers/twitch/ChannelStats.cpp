@@ -35,6 +35,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QThreadPool>
@@ -116,6 +118,10 @@ struct Tracked {
     qint64 moderationLogUntil = 0;
     QString cachePath;
     QByteArray cachePending;
+    // Live and backfilled IDs may already appear later in the journal being
+    // replayed. Keep their order until we've checked the existing records.
+    QStringList pendingJournalOrder;
+    QHash<QString, QByteArray> pendingJournalRows;
     bool cacheLoading = false;
     bool checkedSavedStream = false;
     QDateTime lastSeenLive;
@@ -134,6 +140,27 @@ std::unordered_map<QString, Tracked> &tracked()
 QString statsKey(const QString &login, bool anonymous)
 {
     return anonymous ? login.toLower() + u":anonymous" : login.toLower();
+}
+
+Tracked *pendingEndNotice(const TwitchChannel &channel)
+{
+    const auto status = channel.accessStreamStatus();
+    if (status->live)
+    {
+        return nullptr;
+    }
+    const auto it = tracked().find(statsKey(channel.getName(), channel.isAnonymous()));
+    if (it == tracked().end() || it->second.channel.lock().get() != &channel)
+    {
+        return nullptr;
+    }
+    auto &entry = it->second;
+    if (!entry.data.streamEnded.isValid() || entry.data.endNoticeDismissed ||
+        (!status->streamId.isEmpty() && status->streamId != entry.streamId))
+    {
+        return nullptr;
+    }
+    return &entry;
 }
 
 QString streamFile(const QString &name, const QString &suffix)
@@ -202,6 +229,67 @@ SavedStream readSavedStream(const QString &name)
         ? decodeStream(file.readAll()) : SavedStream{};
 }
 
+// Replacements of one metadata file are ordered. While the disk is busy,
+// retain only the latest pending snapshot per stream instead of enqueueing
+// every periodic refresh. No filesystem call holds the queue lock.
+class StreamSnapshotWriter
+{
+public:
+    StreamSnapshotWriter()
+    {
+        this->pool_.setMaxThreadCount(1);
+        this->pool_.setObjectName(QStringLiteral("Twitch stream snapshot IO"));
+    }
+
+    void submit(QString path, QByteArray bytes)
+    {
+        const QMutexLocker lock(&this->mutex_);
+        this->pending_.insert(std::move(path), std::move(bytes));
+        if (!this->running_)
+        {
+            this->running_ = true;
+            this->pool_.start([this] { this->drain(); });
+        }
+    }
+
+private:
+    void drain()
+    {
+        while (true)
+        {
+            QString path;
+            QByteArray bytes;
+            {
+                const QMutexLocker lock(&this->mutex_);
+                if (this->pending_.isEmpty())
+                {
+                    this->running_ = false;
+                    return;
+                }
+                const auto pending = this->pending_.begin();
+                path = pending.key();
+                bytes = std::move(pending.value());
+                this->pending_.erase(pending);
+            }
+            if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+            {
+                continue;
+            }
+            QSaveFile file(path);
+            if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size())
+            {
+                file.commit();
+            }
+        }
+    }
+
+    QMutex mutex_;
+    QHash<QString, QByteArray> pending_;
+    bool running_ = false;
+    // Destroy the pool first, while in-flight operations still own valid state.
+    QThreadPool pool_;
+};
+
 void saveStream(const QString &name, const Tracked &entry)
 {
     if (getApp()->isTest())
@@ -209,18 +297,14 @@ void saveStream(const QString &name, const Tracked &entry)
         return;
     }
     const auto path = streamFile(name, QStringLiteral(".stream.json"));
-    if (path.isEmpty() || !QDir().mkpath(QFileInfo(path).absolutePath()))
+    if (path.isEmpty())
     {
         return;
     }
-    QSaveFile file(path);
-    const auto bytes = encodeStream({entry.streamId, entry.data.streamStarted,
+    static StreamSnapshotWriter writer;
+    writer.submit(path, encodeStream({entry.streamId, entry.data.streamStarted,
         entry.lastSeenLive, entry.data.streamEnded, entry.data.endWasObserved,
-        entry.data.endNoticeDismissed, entry.data.categories});
-    if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size())
-    {
-        file.commit();
-    }
+        entry.data.endNoticeDismissed, entry.data.categories}));
 }
 
 QList<ChannelStatsData::Category> categoryTotals(const categorytracker::State &state,
@@ -299,7 +383,17 @@ std::optional<Item> decodeItem(const QByteArray &line)
 
 void flushCache(Tracked &entry)
 {
-    if (entry.cachePath.isEmpty() || entry.cacheLoading || entry.cachePending.isEmpty())
+    if (entry.cachePath.isEmpty() || entry.cacheLoading)
+        return;
+    for (const auto &id : std::as_const(entry.pendingJournalOrder))
+    {
+        const auto row = entry.pendingJournalRows.constFind(id);
+        if (row != entry.pendingJournalRows.cend())
+            entry.cachePending.append(row.value());
+    }
+    entry.pendingJournalOrder.clear();
+    entry.pendingJournalRows.clear();
+    if (entry.cachePending.isEmpty())
         return;
     QFile file(entry.cachePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append))
@@ -351,7 +445,15 @@ void add(Tracked &entry, const Item &item, bool persist = true)
 
     ++data.messages;
     if (persist && !entry.cachePath.isEmpty() && !item.id.isEmpty())
-        entry.cachePending.append(encodeItem(item));
+    {
+        if (entry.cacheLoading)
+        {
+            entry.pendingJournalOrder.append(item.id);
+            entry.pendingJournalRows.insert(item.id, encodeItem(item));
+        }
+        else
+            entry.cachePending.append(encodeItem(item));
+    }
     auto &chatter = data.chatters[item.login];
     if (chatter.name.isEmpty() || !item.name.isEmpty())
     {
@@ -469,18 +571,25 @@ EmoteMaps emoteMapsOf(const std::shared_ptr<Channel> &channel)
     return maps;
 }
 
-void restoreCachedItems(const QString &name, int generation,
-                        const std::shared_ptr<std::vector<Item>> &items,
-                        size_t index)
+constexpr int JOURNAL_BATCH_LINES = 1500;
+
+struct JournalCursor {
+    QString path;
+    QByteArray header;
+    qint64 sinceMs;
+    qint64 offset;
+    qint64 end;
+    int remaining;
+};
+
+void applyJournalBatch(Tracked &entry, std::vector<Item> &items)
 {
-    auto *entry = find(name, generation);
-    if (entry == nullptr)
+    if (items.empty())
         return;
-    const auto maps = emoteMapsOf(entry->channel.lock());
-    const auto end = std::min(index + 1500, items->size());
-    for (; index < end; ++index)
+    const auto maps = emoteMapsOf(entry.channel.lock());
+    for (auto &item : items)
     {
-        auto &item = (*items)[index];
+        entry.pendingJournalRows.remove(item.id);
         QStringList unresolved;
         for (const auto &emoteName : item.cachedEmotes)
         {
@@ -499,17 +608,53 @@ void restoreCachedItems(const QString &name, int generation,
                 unresolved.append(emoteName);
         }
         item.cachedEmotes = std::move(unresolved);
-        add(*entry, item, false);
+        add(entry, item, false);
     }
-    if (index < items->size())
-    {
-        QTimer::singleShot(0, [name, generation, items, index] {
-            restoreCachedItems(name, generation, items, index);
+}
+
+void readJournalBatch(const QString &name, int generation, JournalCursor cursor)
+{
+    QThreadPool::globalInstance()->start([name, generation, cursor = std::move(cursor)]() mutable {
+        std::vector<Item> items;
+        QFile file(cursor.path);
+        bool more = false;
+        if (file.open(QIODevice::ReadOnly) && file.readLine() == cursor.header &&
+            file.seek(cursor.offset))
+        {
+            items.reserve(std::min(cursor.remaining, JOURNAL_BATCH_LINES));
+            for (int i = 0; i < JOURNAL_BATCH_LINES && cursor.offset < cursor.end && cursor.remaining > 0; ++i)
+            {
+                auto line = file.readLine();
+                if (line.isEmpty())
+                    break;
+                if (line.size() > cursor.end - cursor.offset)
+                    line.truncate(cursor.end - cursor.offset);
+                cursor.offset += line.size();
+                if (auto item = decodeItem(line); item && item->ms >= cursor.sinceMs)
+                {
+                    items.push_back(std::move(*item));
+                    --cursor.remaining;
+                }
+            }
+            more = cursor.offset < cursor.end && cursor.remaining > 0 && !file.atEnd() &&
+                   file.error() == QFileDevice::NoError;
+        }
+        // Only the GUI consumer schedules the next read. Overlap decoding
+        // with aggregation, with at most one batch waiting for the GUI.
+        postToThread([name, generation, cursor = std::move(cursor), items = std::move(items), more]() mutable {
+            auto *entry = find(name, generation);
+            if (!entry || isAppAboutToQuit())
+                return;
+            if (more)
+                readJournalBatch(name, generation, std::move(cursor));
+            applyJournalBatch(*entry, items);
+            if (!more)
+            {
+                entry->cacheLoading = false;
+                flushCache(*entry);
+            }
         });
-        return;
-    }
-    entry->cacheLoading = false;
-    flushCache(*entry);
+    });
 }
 
 void startCache(const QString &name, Tracked &entry)
@@ -520,35 +665,26 @@ void startCache(const QString &name, Tracked &entry)
         return;
     const auto header = QJsonDocument(QJsonArray{QStringLiteral("noctis-stats-v1"), entry.streamId})
                             .toJson(QJsonDocument::Compact) + '\n';
-    bool existing = false;
+    qint64 existingSize = -1;
     {
         QFile file(path);
-        if (file.open(QIODevice::ReadOnly))
-            existing = file.readLine() == header;
+        if (file.open(QIODevice::ReadOnly) && file.readLine() == header)
+            existingSize = file.size();
     }
-    if (!existing)
+    if (existingSize < 0)
     {
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly) || file.write(header) != header.size() || !file.commit())
             return;
     }
     entry.cachePath = path;
-    if (!existing)
+    if (existingSize <= header.size())
         return;
     entry.cacheLoading = true;
-    const auto sinceMs = entry.data.since.toMSecsSinceEpoch();
-    QThreadPool::globalInstance()->start([name, path, sinceMs, generation = entry.generation] {
-        auto items = std::make_shared<std::vector<Item>>();
-        QFile file(path);
-        if (file.open(QIODevice::ReadOnly))
-        {
-            file.readLine();
-            while (!file.atEnd() && items->size() <= MAX_EVENTS)
-                if (auto item = decodeItem(file.readLine()); item && item->ms >= sinceMs)
-                    items->push_back(std::move(*item));
-        }
-        postToThread([name, generation, items] { restoreCachedItems(name, generation, items, 0); });
-    });
+    // Include the extra record which marks the capped snapshot as incomplete.
+    readJournalBatch(name, entry.generation,
+                     {path, header, entry.data.since.toMSecsSinceEpoch(),
+                      header.size(), existingSize, MAX_EVENTS + 1});
 }
 
 void ensureCacheTimer()
@@ -1336,22 +1472,29 @@ bool ChannelStats::observeStreamStatus(const TwitchChannel &twitch)
     return false;
 }
 
-void ChannelStats::dismissEndNotice(const QString &channelName, bool anonymous)
+bool ChannelStats::hasEndNotice(const TwitchChannel &channel)
 {
-    const auto name = statsKey(channelName, anonymous);
-    auto it = tracked().find(name);
-    if (it != tracked().end() && it->second.data.streamEnded.isValid())
+#ifdef NOCTIS_PUBLIC_RELAY
+    // A restored interval can end at the last live observation, before the
+    // actual stream ended. Keep these stats available on demand only for now.
+    Q_UNUSED(channel);
+    return false;
+#else
+    return pendingEndNotice(channel) != nullptr;
+#endif
+}
+
+bool ChannelStats::dismissEndNotice(TwitchChannel &channel)
+{
+    auto *entry = pendingEndNotice(channel);
+    if (!entry)
     {
-        it->second.data.endNoticeDismissed = true;
-        saveStream(name, it->second);
-        if (const auto channel = it->second.channel.lock())
-        {
-            if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
-            {
-                twitch->streamStatusChanged.invoke();
-            }
-        }
+        return false;
     }
+    entry->data.endNoticeDismissed = true;
+    saveStream(statsKey(channel.getName(), channel.isAnonymous()), *entry);
+    channel.streamStatusChanged.invoke();
+    return true;
 }
 
 void ChannelStats::requestHistory(const QString &channelName, bool anonymous)
@@ -1499,6 +1642,23 @@ QJsonArray ChannelStats::fixtureChecks()
     check("offline startup can recover only the last confirmed live interval",
           canRestore(closedWhileLive, now) && !closedWhileLive.end.isValid() &&
           !canRestore(closedWhileLive, now.addDays(3)) && !canRestore(decodeStream("unreadable"), now));
+#ifdef NOCTIS_PUBLIC_RELAY
+    {
+        const auto channel = std::make_shared<TwitchChannel>("stats_fixture_offline_notice");
+        const auto name = channel->getName();
+        auto partial = closedWhileLive;
+        partial.end = partial.lastLive;
+        partial.dismissed = false;
+        const auto key = statsKey(name, channel->isAnonymous());
+        auto &entry = tracked()[key];
+        entry.channel = channel;
+        restart(key, entry, channel, partial);
+        check("Public keeps recovered stats without offering the stream-end notice",
+              pendingEndNotice(*channel) && !hasEndNotice(*channel) &&
+              get(name, channel->isAnonymous()).streamEnded == partial.end);
+        tracked().erase(key);
+    }
+#endif
     Tracked previousStream;
     restart(group->getName(), previousStream, group, saved);
     const Item beforeEnd{.id = "before", .login = "test", .ms = ended.end.addSecs(-1).toMSecsSinceEpoch()};
@@ -1564,12 +1724,34 @@ QJsonArray ChannelStats::fixtureChecks()
     flushCache(journal);
     const auto path = journal.cachePath;
     check("journal records written", !path.isEmpty() && QFileInfo(path).size() > 0 && journal.cachePending.isEmpty());
+    // Cross multiple read boundaries, including a batch with no usable rows.
+    {
+        QFile extra(path);
+        const bool opened = extra.open(QIODevice::WriteOnly | QIODevice::Append);
+        check("journal batch fixture can append", opened);
+        if (opened)
+        {
+            extra.write(QByteArray("bad\n").repeated(2 * JOURNAL_BATCH_LINES));
+            for (int i = 0; i < JOURNAL_BATCH_LINES; ++i)
+            {
+                auto row = item;
+                row.id = QStringLiteral("batch-%1").arg(i);
+                extra.write(encodeItem(row));
+            }
+            extra.write(encodeItem(second));
+        }
+    }
     ++journal.generation;
     journal.seen.clear();
     journal.data = {};
     journal.data.since = start;
     journal.data.sinceStreamStart = true;
+    const auto originalBytes = QFileInfo(path).size();
     startCache(name, journal);
+    auto live = item;
+    live.id = QStringLiteral("live-during-replay");
+    add(journal, live);
+    add(journal, second);
     QEventLoop loop;
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
@@ -1577,17 +1759,30 @@ QJsonArray ChannelStats::fixtureChecks()
             loop.quit();
     });
     poll.start(10);
-    QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
     loop.exec();
-    check("local cache reload restores exact count and minute buckets", !journal.cacheLoading && journal.data.messages == 2 && journal.data.perMinute.value(minute + 2) == 1);
+    const auto expected = JOURNAL_BATCH_LINES + 3;
+    check("local cache reload restores all batches, distinct IDs and minute buckets",
+          !journal.cacheLoading && journal.data.messages == expected &&
+          journal.data.perMinute.value(minute) == expected - 1 &&
+          journal.data.perMinute.value(minute + 2) == 1 &&
+          journal.data.chatters.value(item.login).messages == expected &&
+          journal.data.emotes.value(QStringLiteral("TestSmile")).uses == expected &&
+          journal.data.firstMessages == 1 && journal.cachePending.isEmpty());
     add(journal, second);
-    check("live/log overlap after restart is deduplicated", journal.data.messages == 2);
+    check("live/log overlap after restart is deduplicated", journal.data.messages == expected);
+    check("replay appends only the new live row even when an existing ID arrived during loading",
+          QFileInfo(path).size() == originalBytes + encodeItem(live).size());
+    startCache(name, journal);
     auto nextStream = QString::number(ms + 1);
     journal.streamId = nextStream;
     ++journal.generation;
+    journal.cacheLoading = false;
     journal.seen.clear();
     journal.data = {};
     startCache(name, journal);
+    QThreadPool::globalInstance()->waitForDone();
+    QCoreApplication::sendPostedEvents(QCoreApplication::instance(), QEvent::MetaCall);
     check("new stream does not reuse previous stream stats", !journal.cacheLoading && journal.data.messages == 0);
     journalOwner.reset();
     check("closed channel rejects old log callbacks", find(name, journal.generation) == nullptr);

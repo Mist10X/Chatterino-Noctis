@@ -4,6 +4,7 @@
 
 #include "messages/MessageSimilarity.hpp"
 
+#include "common/Channel.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "messages/Message.hpp"
 #include "mocks/BaseApplication.hpp"
@@ -63,6 +64,35 @@ TEST(MessageSimilarity, R9KUsesMessageTimestamps)
     auto beyondDelay = makeMessage(time.addSecs(6));
     setSimilarityFlags(beyondDelay, messages);
     EXPECT_FALSE(beyondDelay->flags.has(MessageFlag::Similar));
+}
+
+TEST(MessageSimilarity, ChannelUsesOnlyTheConfiguredTail)
+{
+    MockApplication app;
+    app.settings.similarityEnabled = true;
+    app.settings.hideSimilarMyself = true;
+    app.settings.hideSimilarMaxMessagesToCheck = 1;
+    app.settings.similarityPercentage = 0.9F;
+    Channel channel("fixture", Channel::Type::None);
+    const auto now = QDateTime::currentDateTimeUtc();
+    channel.addMessage(makeMessage(now), MessageContext::Repost);
+    auto other = std::make_shared<Message>();
+    other->messageText = "unrelated text";
+    other->loginName = "someone";
+    other->serverReceivedTime = now;
+    channel.addMessage(other, MessageContext::Repost);
+
+    auto next = makeMessage(now);
+    channel.applySimilarityFilters(next);
+    EXPECT_FALSE(next->flags.has(MessageFlag::Similar));
+    app.settings.hideSimilarMaxMessagesToCheck = 2;
+    channel.applySimilarityFilters(next);
+    EXPECT_TRUE(next->flags.has(MessageFlag::Similar));
+
+    app.settings.similarityEnabled = false;
+    auto disabled = makeMessage(now);
+    channel.applySimilarityFilters(disabled);
+    EXPECT_FALSE(disabled->flags.has(MessageFlag::Similar));
 }
 
 }  // namespace chatterino

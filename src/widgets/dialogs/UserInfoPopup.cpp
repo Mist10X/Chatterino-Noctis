@@ -15,6 +15,11 @@
 #include "common/network/NetworkProxy.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#    include "widgets/helper/PublicBanHistoryWidget.hpp"
+#    include "widgets/helper/PublicBanMarkers.hpp"
+#endif
 #include "common/QLogging.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/commands/builtin/Misc.hpp"
@@ -1456,6 +1461,31 @@ Label *addCopyableLabel(LayoutCreator<QHBoxLayout> box, const QString &tooltip,
     return label;
 };
 
+QString setTwitchUsercardName(Label &nameLabel, Label &localizedLabel,
+                              PixmapButton &localizedCopy, QStringView login,
+                              QStringView displayName)
+{
+    const auto name = twitchNameForList(login, displayName);
+    auto alias = displayName.trimmed();
+    const auto opening = alias.indexOf(u'(');
+    if (opening > 0 && alias.endsWith(u')') &&
+        alias.first(opening).trimmed().compare(name, Qt::CaseInsensitive) == 0)
+    {
+        alias = alias.sliced(opening + 1, alias.size() - opening - 2).trimmed();
+    }
+    if (name.isEmpty() || alias.compare(name, Qt::CaseInsensitive) == 0)
+    {
+        alias = {};
+    }
+    nameLabel.setText(name);
+    nameLabel.setProperty("copy-text", name);
+    localizedLabel.setText(alias.toString());
+    localizedLabel.setProperty("copy-text", alias.toString());
+    localizedLabel.setVisible(!alias.isEmpty());
+    localizedCopy.setVisible(!alias.isEmpty());
+    return name;
+}
+
 void createUsercardStatusRow(LayoutCreator<QVBoxLayout> &vbox, QWidget **rowOut,
                              QLabel **iconOut, Label **labelOut)
 {
@@ -2661,6 +2691,21 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     this->ui_.rolesPage = new UsercardRolesPage(this->ui_.contentTabs);
     this->ui_.rolesPage->setNetworkEnabled(!this->offlinePreview_);
     this->ui_.contentTabs->addTab(this->ui_.rolesPage, uiText("Roles"));
+#ifdef NOCTIS_PUBLIC_RELAY
+    auto *banPage = new PublicBanHistoryWidget(this->ui_.contentTabs);
+    this->ui_.banSummaryPage = banPage;
+    QObject::connect(banPage->moreButton(), &QToolButton::clicked, this,
+                     &UserInfoPopup::requestMorePublicBanHistory);
+    const auto banTab = this->ui_.contentTabs->addTab(banPage, uiText("Bans"));
+    this->ui_.contentTabs->setTabEnabled(banTab, false);
+    this->banSummaryTimer_ = new QTimer(this);
+    this->banSummaryTimer_->setInterval(1000);
+    QObject::connect(this->banSummaryTimer_, &QTimer::timeout, this, [this] {
+        this->refreshPublicBanCount();
+        this->refreshPublicBanSummary();
+    });
+    banPage->installEventFilter(this);
+#endif
     // Pages are switched from the header line, not by a tab bar.
     this->ui_.contentTabs->tabBar()->hide();
     QObject::connect(this->ui_.contentTabs, &QTabWidget::currentChanged, this,
@@ -2827,12 +2872,26 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                     addCopyableLabel(box, uiText("Копировать имя"), &nameCopyButton,
                                      new UsercardNameLabel);
                 nameCopyButton->hide();
+                this->ui_.nameLabel->setObjectName("UsercardPrimaryName");
                 this->ui_.nameLabel->setFontStyle(FontStyle::UiMediumBold);
                 this->ui_.nameLabel->setPadding(QMargins(0, 0, 1, 0));
                 this->ui_.nameLabel->setShouldElide(true);
                 box->setStretch(0, 1);
                 this->ui_.liveIndicator = new LiveIndicator;
+                this->ui_.liveIndicator->setObjectName("UsercardWatchLive");
                 this->ui_.liveIndicator->hide();
+                QObject::connect(this->ui_.liveIndicator, &QToolButton::clicked,
+                                 this, [this] {
+                    if (!this->isUserLive_ || this->isKick_ || this->isYouTube_ ||
+                        this->userName_.isEmpty())
+                        return;
+                    const auto url = QStringLiteral("https://www.twitch.tv/") +
+                                     this->userName_.toLower();
+                    if (getSettings()->openLinksIncognito && supportsIncognitoLinks())
+                        openLinkIncognito(url);
+                    else
+                        QDesktopServices::openUrl(QUrl(url));
+                });
                 // addCopyableLabel adds the copy button last -> add the indicator before that
                 box->insertWidget(box->count() - 1, this->ui_.liveIndicator);
                 box->insertItem(box->count() - 1,
@@ -2869,6 +2928,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                 this->ui_.localizedNameLabel =
                     addCopyableLabel(localizedBox, "Copy localized name",
                                      &this->ui_.localizedNameCopyButton);
+                this->ui_.localizedNameLabel->setObjectName("UsercardLocalizedName");
                 this->ui_.localizedNameLabel->setFontStyle(
                     FontStyle::UiMediumBold);
                 this->ui_.localizedNameLabel->setShouldElide(true);
@@ -3530,6 +3590,15 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         actionsLayout->addStretch(1);
         this->ui_.headingActions->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         headerLayout->addWidget(this->ui_.headingActions);
+#ifdef NOCTIS_PUBLIC_RELAY
+        this->ui_.bansToggle = new LabelButton(uiText("Bans"), this, QSize{2, 0});
+        this->ui_.bansToggle->setObjectName("UsercardBansToggle");
+        this->ui_.bansToggle->hide();
+        actionsLayout->addWidget(this->ui_.bansToggle);
+        QObject::connect(this->ui_.bansToggle, &Button::leftClicked, this, [this] {
+            this->ui_.contentTabs->setCurrentWidget(this->ui_.banSummaryPage);
+        });
+#endif
         this->ui_.rolesToggle =
             new LabelButton(uiText("Roles"), this, QSize{2, 0});
         this->ui_.rolesToggle->setObjectName("UsercardRolesToggle");
@@ -3600,6 +3669,11 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     this->updateUsercardStatusIcons();
     std::ignore = this->userStateChanged_.connect([this] {
         this->updatePublicHistoryButton();
+#ifdef NOCTIS_PUBLIC_RELAY
+        this->refreshPublicBanCount();
+        if (this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage)
+            this->refreshPublicBanSummary();
+#endif
     });
     this->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Policy::Ignored);
     // Ellipsize metadata instead of imposing the widest name/status on both
@@ -3735,6 +3809,9 @@ void UserInfoPopup::themeChangedEvent()
         const auto font =
             getApp()->getFonts()->getFont(FontStyle::UiMedium, this->scale());
         this->ui_.contentTabs->setFont(font);
+#ifdef NOCTIS_PUBLIC_RELAY
+        this->ui_.banSummaryPage->updateTheme(light, this->scale());
+#endif
         if (this->ui_.localModerationHost)
         {
             for (auto *label : this->ui_.localModerationHost->findChildren<QLabel *>())
@@ -3748,13 +3825,24 @@ void UserInfoPopup::themeChangedEvent()
             FontStyle::UiTabs, this->scale());
         this->ui_.messagesHeading->setFont(headerFont);
         this->ui_.headingChannelName->setFont(headerFont);
-        for (auto *button : {this->ui_.rolesToggle, this->ui_.messagesToggle,
+        for (auto *button : {this->ui_.bansToggle, this->ui_.rolesToggle, this->ui_.messagesToggle,
                              this->ui_.historyButton})
         {
             if (button)
                 button->setFont(headerFont);
         }
         this->ui_.actions->setFont(font);
+        if (this->ui_.liveIndicator)
+        {
+            this->ui_.liveIndicator->setFont(getApp()->getFonts()->getFont(
+                FontStyle::UiMediumBold, this->scale()));
+            this->ui_.liveIndicator->setStyleSheet(QStringLiteral(
+                "QToolButton { color: %1; background: transparent; border: 1px solid transparent;"
+                " border-radius: 5px; padding: 1px 3px; }"
+                "QToolButton:hover { background: %2; }"
+                "QToolButton:focus { border-color: %1; }")
+                .arg(light ? "#B03548" : "#FF8A96", light ? "#F5DCE0" : "#35212C"));
+        }
         this->ui_.rolesPage->setScale(this->scale());
         this->updateMessagesHeader();
         this->updateProfileBanner();
@@ -4007,6 +4095,13 @@ void UserInfoPopup::resizeEvent(QResizeEvent *event)
 void UserInfoPopup::showEvent(QShowEvent *event)
 {
     DraggablePopup::showEvent(event);
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (!this->offlinePreview_ && !this->isKick_ && !this->isYouTube_)
+    {
+        this->refreshPublicBanCount();
+        this->banSummaryTimer_->start();
+    }
+#endif
     this->updateCardSizeLimit();
     if (auto *window = this->windowHandle())
     {
@@ -4020,6 +4115,15 @@ void UserInfoPopup::showEvent(QShowEvent *event)
         this->getLayoutContainer()->layout()->activate();
     this->ensureExpandedBadgeFit();
     this->scheduleExpandedBadgeFit();
+}
+
+void UserInfoPopup::hideEvent(QHideEvent *event)
+{
+#ifdef NOCTIS_PUBLIC_RELAY
+    this->banSummaryTimer_->stop();
+    this->clearPublicBanCount();
+#endif
+    DraggablePopup::hideEvent(event);
 }
 
 void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
@@ -4425,6 +4529,23 @@ void UserInfoPopup::openWhisperConversation()
 
 bool UserInfoPopup::eventFilter(QObject *watched, QEvent *event)
 {
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (watched == this->ui_.banSummaryPage)
+    {
+        if (event->type() == QEvent::Hide)
+        {
+            this->clearPublicBanSummary();
+        }
+        else if (event->type() == QEvent::Show)
+        {
+            QTimer::singleShot(0, this, [this] {
+                if (!this->ui_.banSummaryPage->isVisible())
+                    return;
+                this->refreshPublicBanSummary();
+            });
+        }
+    }
+#endif
     if ((watched == this->ui_.messagesPage || watched == this->ui_.latestMessages) &&
         (event->type() == QEvent::Resize || event->type() == QEvent::Show))
         this->scheduleHistoryViewportFill();
@@ -4537,14 +4658,20 @@ void UserInfoPopup::updateMessagesHeader()
     }
     const bool onRoles =
         this->ui_.contentTabs->currentWidget() == this->ui_.rolesPage;
+#ifdef NOCTIS_PUBLIC_RELAY
+    const bool onBans =
+        this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage;
+#else
+    constexpr bool onBans = false;
+#endif
     const bool twitchRolesAvailable = !this->isKick_ && !this->isYouTube_;
     const bool light = this->theme && this->theme->isLightTheme();
     const QString muted = light ? "#6b6577" : "#a19dad";
     const QString channel = light ? "#3d2a6b" : "#ddd3f7";
-    if (onRoles)
+    if (onRoles || onBans)
     {
         this->ui_.messagesHeading->setText(
-            uiText("Roles on Twitch"));
+            onBans ? uiText("Bans") : uiText("Roles on Twitch"));
         this->ui_.headingAvatar->setChannel({});
         this->ui_.headingChannelName->hide();
     }
@@ -4558,15 +4685,23 @@ void UserInfoPopup::updateMessagesHeader()
     }
     if (this->ui_.messagesToggle)
     {
-        this->ui_.messagesToggle->setVisible(onRoles);
+        this->ui_.messagesToggle->setVisible(onRoles || onBans);
     }
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (this->ui_.bansToggle)
+    {
+        const auto banPage = this->ui_.contentTabs->indexOf(this->ui_.banSummaryPage);
+        this->ui_.bansToggle->setVisible(twitchRolesAvailable && !onBans &&
+                                        this->ui_.contentTabs->isTabEnabled(banPage));
+    }
+#endif
     if (this->ui_.rolesToggle)
     {
         this->ui_.rolesToggle->setVisible(twitchRolesAvailable && !onRoles);
     }
     if (this->ui_.historyButton)
     {
-        this->ui_.historyButton->setVisible(!onRoles);
+        this->ui_.historyButton->setVisible(!onRoles && !onBans);
     }
     this->ui_.messagesHeading->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(muted));
     this->updateMessagesHeadingLayout();
@@ -4592,9 +4727,17 @@ void UserInfoPopup::updateMessagesHeadingLayout()
     const int identity = showChannel ? channelMetrics.horizontalAdvance(this->headingChannel_) + iconWidth + 3 : 0;
     const auto headingMetrics = QFontMetrics(heading->font());
     const bool roles = this->ui_.contentTabs->currentWidget() == this->ui_.rolesPage;
-    const auto full = roles ? uiText("Roles on Twitch")
-                            : tr("Сообщения в чате");
-    const auto compact = roles ? uiText("Roles") : tr("Чат");
+#ifdef NOCTIS_PUBLIC_RELAY
+    const bool bans = this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage;
+#else
+    constexpr bool bans = false;
+#endif
+    const auto full = bans
+        ? (this->publicBanCount_
+               ? uiText("Total bans: %1").arg(localizeNumbers(*this->publicBanCount_))
+               : uiText("Bans"))
+        : roles ? uiText("Roles on Twitch") : tr("Сообщения в чате");
+    const auto compact = bans ? full : roles ? uiText("Roles") : tr("Чат");
     const int minimumTitle = showChannel ? identity : headingMetrics.horizontalAdvance(compact) + 3;
     const bool stack = actions > 0 && width < minimumTitle + actions + outer->spacing();
     const auto direction = stack ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
@@ -4840,6 +4983,9 @@ void UserInfoPopup::setOfflinePreviewData(const UserInfoPreviewData &data)
     {
         return;
     }
+#ifdef NOCTIS_PUBLIC_RELAY
+    this->clearPublicBanCount();
+#endif
     ++this->userDataRequestGeneration_;
     ++this->usercardMessagesRequestGeneration_;
     this->earnedBadges_.clear();
@@ -4848,7 +4994,7 @@ void UserInfoPopup::setOfflinePreviewData(const UserInfoPreviewData &data)
     this->earnedBadgesError_.clear();
     this->userId_ = data.userId;
     this->userName_ = data.login;
-    if (this->ui_.contentTabs->currentWidget() == this->ui_.rolesPage)
+    if (this->ui_.contentTabs->currentWidget() != this->ui_.messagesPage)
     {
         this->ui_.contentTabs->setCurrentWidget(this->ui_.messagesPage);
     }
@@ -4866,9 +5012,9 @@ void UserInfoPopup::setOfflinePreviewData(const UserInfoPreviewData &data)
     this->resetPublicHistory();
     this->underlyingChannel_ = data.messages;
     this->channel_ = data.messages;
-    this->ui_.nameLabel->setText(data.displayName.isEmpty() ? data.login
-                                                            : data.displayName);
-    this->ui_.nameLabel->setProperty("copy-text", data.login);
+    setTwitchUsercardName(*this->ui_.nameLabel, *this->ui_.localizedNameLabel,
+                         *this->ui_.localizedNameCopyButton, data.login,
+                         data.displayName);
     this->ui_.userIDLabel->setText(uiText(TEXT_USER_ID) % data.userId);
     this->ui_.userIDLabel->setProperty("copy-text", data.userId);
     this->ui_.createdDateLabel->setText(data.createdText);
@@ -4886,8 +5032,6 @@ void UserInfoPopup::setOfflinePreviewData(const UserInfoPreviewData &data)
     this->ui_.subageIcon->setVisible(true);
     this->updateUsercardStatusIcons();
     this->ui_.subGiftRow->hide();
-    this->ui_.localizedNameLabel->hide();
-    this->ui_.localizedNameCopyButton->hide();
     this->ui_.userColorRow->hide();
     this->ui_.seventvPaintRow->hide();
     this->ui_.nameHistoryButton->hide();
@@ -5740,6 +5884,13 @@ void UserInfoPopup::setData(const QString &name,
     {
         return;
     }
+#ifdef NOCTIS_PUBLIC_RELAY
+    const bool sameKnownTarget = !this->userId_.isEmpty() &&
+        (expectedUserId == this->userId_ ||
+         name == QStringLiteral("id:") + this->userId_);
+    if (!sameKnownTarget)
+        this->clearPublicBanCount();
+#endif
     this->moderationCountsKey_.clear();
     ++this->moderationCountsGeneration_;
     this->twitchLogCountKey_.clear();
@@ -5807,7 +5958,7 @@ void UserInfoPopup::setData(const QString &name,
         this->forceYouTube_ ||
         this->underlyingChannel_->getType() == Channel::Type::YouTube;
     this->forceYouTube_ = false;
-    if (this->ui_.contentTabs->currentWidget() == this->ui_.rolesPage)
+    if (this->ui_.contentTabs->currentWidget() != this->ui_.messagesPage)
     {
         this->ui_.contentTabs->setCurrentWidget(this->ui_.messagesPage);
     }
@@ -5823,6 +5974,20 @@ void UserInfoPopup::setData(const QString &name,
     this->ui_.contentTabs->setTabEnabled(
         this->ui_.contentTabs->indexOf(this->ui_.rolesPage),
         !this->isKick_ && !this->isYouTube_);
+#ifdef NOCTIS_PUBLIC_RELAY
+    const bool twitchCard = !this->isKick_ && !this->isYouTube_;
+    if (!twitchCard)
+    {
+        this->banSummaryTimer_->stop();
+        this->clearPublicBanCount();
+    }
+    else if (this->isVisible() && !this->banSummaryTimer_->isActive())
+    {
+        this->banSummaryTimer_->start();
+    }
+    this->ui_.contentTabs->setTabEnabled(
+        this->ui_.contentTabs->indexOf(this->ui_.banSummaryPage), twitchCard);
+#endif
     if (this->seventvAvatar_)
     {
         this->seventvAvatar_->stop();
@@ -5948,6 +6113,147 @@ void UserInfoPopup::setYouTubeContext()
 {
     this->forceYouTube_ = true;
 }
+
+#ifdef NOCTIS_PUBLIC_RELAY
+void UserInfoPopup::setPublicBanCount(std::optional<qint64> count)
+{
+    if (count == this->publicBanCount_)
+        return;
+    this->publicBanCount_ = count;
+    if (this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage)
+        this->updateMessagesHeadingLayout();
+}
+
+void UserInfoPopup::clearPublicBanCount()
+{
+    this->setPublicBanCount({});
+}
+
+void UserInfoPopup::showPublicBanHistory()
+{
+    this->ui_.contentTabs->setCurrentWidget(this->ui_.banSummaryPage);
+}
+
+void UserInfoPopup::refreshPublicBanCount()
+{
+    if (!this->ui_.banSummaryPage->isVisible() || this->offlinePreview_)
+        return;
+    auto &markers = publicBanMarkers();
+    this->setPublicBanCount(markers.updateSession() && !this->userName_.isEmpty()
+        ? markers.requestCount(this->userId_) : std::nullopt);
+}
+
+void UserInfoPopup::clearPublicBanSummary()
+{
+    ++this->banSummaryGeneration_;
+    this->banSummaryLease_.reset();
+    this->banSummaryUserId_.clear();
+    this->banHistoryCursor_.clear();
+    this->banHistoryLoaded_ = false;
+    this->banHistoryLoading_ = false;
+    this->banHistoryRestart_ = false;
+    this->ui_.banSummaryPage->clear();
+}
+
+void UserInfoPopup::refreshPublicBanSummary()
+{
+    if (!this->ui_.banSummaryPage->isVisible())
+        return;
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    const auto unavailable = [this](const QString &text) {
+        if (this->banSummaryLease_)
+            this->clearPublicBanSummary();
+        this->ui_.banSummaryPage->setAccessStatus(text);
+    };
+    if (!account || account->isAnon())
+    {
+        unavailable(uiText("Sign in to Twitch to view the ban database."));
+        return;
+    }
+
+    const auto lease = noctis::publicServerCredential();
+    if (!getSettings()->mist1xShareId || !lease ||
+        lease->twitchId != account->getUserId().toLatin1())
+    {
+        const auto status = lease ? QString{} : noctis::publicServerStatus();
+        unavailable(status.isEmpty()
+                        ? uiText("The ban database requires Noctis Server access.")
+                        : status);
+        return;
+    }
+    if (this->userId_.isEmpty() || this->userName_.isEmpty())
+    {
+        unavailable(uiText("Waiting for the Twitch profile…"));
+        return;
+    }
+    if (this->banSummaryLease_ == lease->generation &&
+        this->banSummaryUserId_ == this->userId_)
+    {
+        return;
+    }
+
+    this->clearPublicBanSummary();
+    this->banSummaryLease_ = lease->generation;
+    this->banSummaryUserId_ = this->userId_;
+    this->requestMorePublicBanHistory();
+}
+
+bool UserInfoPopup::isCurrentPublicBanHistory(size_t generation, const QString &accountId) const
+{
+    const auto current = getApp()->getAccounts()->twitch.getCurrent();
+    const auto lease = noctis::publicServerCredential();
+    return generation == this->banSummaryGeneration_ && current &&
+           current->getUserId() == accountId && getSettings()->mist1xShareId &&
+           this->userId_ == this->banSummaryUserId_ && lease &&
+           lease->generation == this->banSummaryLease_ &&
+           lease->twitchId == accountId.toLatin1() &&
+           this->ui_.banSummaryPage->isVisible() &&
+           this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage;
+}
+
+void UserInfoPopup::requestMorePublicBanHistory()
+{
+    const auto current = getApp()->getAccounts()->twitch.getCurrent();
+    const auto generation = this->banSummaryGeneration_;
+    if (!current || !this->isCurrentPublicBanHistory(generation, current->getUserId()) ||
+        this->banHistoryLoading_ || (this->banHistoryLoaded_ && this->banHistoryCursor_.isEmpty()))
+        return;
+
+    const auto accountId = current->getUserId();
+    const bool replacing = this->banHistoryRestart_;
+    const QString cursor = replacing ? QString{} : this->banHistoryCursor_;
+    this->banHistoryLoading_ = true;
+    this->ui_.banSummaryPage->setPageStatus(uiText("Loading ban history…"));
+    this->ui_.banSummaryPage->setMore({}, false);
+    noctis::requestPublicBanHistory(this->userId_, cursor, this,
+        [this, generation, accountId, replacing](std::optional<noctis::PublicBanHistoryPage> page) {
+            if (!this->isCurrentPublicBanHistory(generation, accountId))
+                return;
+
+            this->banHistoryLoading_ = false;
+            if (!page)
+            {
+                this->banHistoryRestart_ = this->banHistoryLoaded_;
+                this->ui_.banSummaryPage->setPageStatus(uiText("Couldn't load ban history."));
+                this->ui_.banSummaryPage->setMore(
+                    this->banHistoryRestart_ ? uiText("Reload ban history") : uiText("Retry"), true);
+                return;
+            }
+            const bool empty = (!this->banHistoryLoaded_ || replacing) && page->rows.isEmpty();
+            if (replacing)
+                this->ui_.banSummaryPage->clearRows();
+            this->banHistoryLoaded_ = true;
+            this->banHistoryRestart_ = false;
+            this->banHistoryCursor_ = std::move(page->nextCursor);
+            this->ui_.banSummaryPage->appendRows(page->rows);
+            if (!page->rows.isEmpty())
+                publicBanMarkers().markReviewed(this->userId_);
+            this->ui_.banSummaryPage->setPageStatus(empty ? uiText("No recorded bans.") : QString{});
+            this->ui_.banSummaryPage->setMore(
+                this->banHistoryCursor_.isEmpty() ? QString{} : uiText("Show more bans"), true);
+        });
+}
+#endif
 
 void UserInfoPopup::openUserChannelAction(const QString &userName,
                                           MessagePlatform platform,
@@ -6905,8 +7211,10 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
     if (!anchor.isEmpty())
     {
         const auto generation = this->usercardMessagesRequestGeneration_;
-        QTimer::singleShot(0, this, [this, anchor, anchorOffset, generation] {
-            if (generation == this->usercardMessagesRequestGeneration_)
+        QTimer::singleShot(0, this, [this, anchor, anchorOffset, generation,
+                                     source = std::weak_ptr<Channel>(channel)] {
+            if (generation == this->usercardMessagesRequestGeneration_ &&
+                source.lock() == this->usercardMessagesChannel_)
             {
                 const auto messages =
                     this->usercardMessagesChannel_->getMessageSnapshot();
@@ -7471,11 +7779,10 @@ void UserInfoPopup::updateUserData()
         this->updateAvatarUrl();
         this->updateNotes();
 
-        const auto label = twitchNameForList(user.login, user.displayName);
-        this->ui_.nameLabel->setText(label);
-        this->ui_.nameLabel->setProperty("copy-text", label);
-        this->ui_.localizedNameLabel->hide();
-        this->ui_.localizedNameCopyButton->hide();
+        const auto label = setTwitchUsercardName(
+            *this->ui_.nameLabel, *this->ui_.localizedNameLabel,
+            *this->ui_.localizedNameCopyButton, user.login, user.displayName);
+        this->scheduleExpandedBadgeFit();
 
         this->setWindowTitle(uiText(TEXT_TITLE).arg(
             label, this->underlyingChannel_->getName()));
@@ -10250,12 +10557,11 @@ void UserInfoPopup::updateLiveIndicatorDisplay()
         return;
     }
 
-    this->ui_.liveIndicator->setTextMode(
-        getSettings()->showUsercardLiveViewerCount);
-
-    if (this->isUserLive_)
+    if (this->isUserLive_ && !this->isKick_ && !this->isYouTube_ &&
+        !this->userName_.isEmpty())
     {
-        this->ui_.liveIndicator->setViewers(this->liveViewerCount_);
+        this->ui_.liveIndicator->setViewers(this->liveViewerCount_,
+                                            getSettings()->showUsercardLiveViewerCount);
         this->ui_.liveIndicator->show();
     }
     else

@@ -3833,28 +3833,29 @@ void Helix::getSharedChatSession(
 }
 
 void Helix::getModeratedChannels(QString userID,
-                                 ResultCallback<QSet<QString>> successCallback,
+                                 ResultCallback<HelixModeratedChannels> successCallback,
                                  FailureCallback<QString> failureCallback,
                                  CancellationToken &&token)
 {
     this->paginate(
         "moderation/channels", {{"first", "100"}, {"user_id", userID}},
-        [cb = std::move(successCallback), ids = QSet<QString>{}](
+        [cb = std::move(successCallback), channels = HelixModeratedChannels{}](
             const QJsonObject &page, HelixPaginationState state) mutable {
             const auto data = page["data"_L1].toArray();
             for (const auto user : data)
             {
-                auto login =
-                    user.toObject().value("broadcaster_login").toString();
-                if (!login.isEmpty())
+                const auto channel = user.toObject();
+                auto login = channel.value("broadcaster_login").toString();
+                auto id = channel.value("broadcaster_id").toString();
+                if (!login.isEmpty() && !id.isEmpty())
                 {
-                    ids.insert(std::move(login));
+                    channels.insert(std::move(login), std::move(id));
                 }
             }
 
             if (state.done)
             {
-                cb(std::move(ids));
+                cb(std::move(channels));
             }
             return true;
         },

@@ -70,6 +70,8 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLocale>
@@ -81,6 +83,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <memory>
 
 using namespace Qt::StringLiterals;
@@ -745,6 +748,7 @@ TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
                 // the input shows the new account's own timeout, if any
                 this->ownRestrictionChanged.invoke();
                 clearPersonalAuthState(true);
+                this->setPredictionStakeAccount({});
                 this->refreshPubSub();
                 this->refreshTwitchChannelEmotes(false);
 
@@ -968,7 +972,14 @@ TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
             if (message && !message->userID.isEmpty() &&
                 !message->flags.hasAny(MessageFlag::System, MessageFlag::Whisper))
             {
-                if (this->historyBadgeUserIds_.size() >= 20000)
+                // A large history can itself contain more than 20,000
+                // authors. Prune after accumulating extra IDs so rebuilding
+                // the set cannot run for every incoming message.
+                constexpr size_t MAX_EXTRA_AUTHORS = 20000;
+                const auto knownAuthors =
+                    size_t(this->historyBadgeUserIds_.size());
+                if (knownAuthors >= MAX_EXTRA_AUTHORS &&
+                    knownAuthors - MAX_EXTRA_AUTHORS >= this->countMessages())
                 {
                     this->historyBadgeUserIds_.clear();
                     for (const auto &row : this->getMessageSnapshot())
@@ -3893,6 +3904,7 @@ void TwitchChannel::refreshPubSub()
         auto auth = MoltorinoAuth::resolveCurrentUserToken();
         if (auth.hasToken())
         {
+            this->setPredictionStakeAccount(auth.userId);
             const auto authUserId =
                 auth.userId.isEmpty() ? currentUserId : auth.userId;
             getApp()->getTwitchPubSub()->forgetOtherUserAuthenticatedTopics(
@@ -3914,6 +3926,7 @@ void TwitchChannel::refreshPubSub()
         }
         else
         {
+            this->setPredictionStakeAccount({});
             getApp()->getTwitchPubSub()->forgetOtherUserAuthenticatedTopics(
                 QString());
         }
@@ -5345,10 +5358,104 @@ SharedAccessGuard<const std::optional<TwitchChannel::RaidEvent>>
     return this->activeRaid_.accessConst();
 }
 
+namespace {
+
+QString predictionStakePath(const QString &accountId, const QString &roomId)
+{
+    const auto &directory = getApp()->getPaths().settingsDirectory;
+    if (directory.isEmpty())
+    {
+        return {};
+    }
+    // Both identifiers are scoped to this profile. Store no token in the file.
+    const auto key = QCryptographicHash::hash(
+        (accountId + '\n' + roomId).toUtf8(), QCryptographicHash::Sha256);
+    return QDir(directory).filePath(
+        QStringLiteral("prediction-stake-%1.json")
+            .arg(QString::fromLatin1(key.toHex())));
+}
+
+}  // namespace
+
+void TwitchChannel::setPredictionStakeAccount(const QString &accountId)
+{
+    if (accountId == this->predictionStakeAccountId_)
+    {
+        return;
+    }
+    this->predictionStakeAccountId_ = accountId;
+    this->predictionStakeRestoredFor_.clear();
+
+    const auto current = [&] { return *this->accessPrediction(); }();
+    if (current)
+    {
+        auto prediction = *current;
+        prediction.selfOutcomeId.clear();
+        prediction.selfPoints = 0;
+        prediction.selfResult.clear();
+        prediction.selfPointsWon = 0;
+        this->setActivePrediction(std::move(prediction));
+    }
+}
+
+void TwitchChannel::rememberPredictionStake(const PredictionEvent &prediction) const
+{
+    if (this->predictionStakeAccountId_.isEmpty() || this->roomId().isEmpty() ||
+        prediction.id.isEmpty() || prediction.selfOutcomeId.isEmpty() ||
+        prediction.selfPoints <= 0 || !prediction.selfResult.isEmpty() ||
+        (prediction.status != "ACTIVE" && prediction.status != "LOCKED"))
+    {
+        return;
+    }
+
+    const auto bytes = QJsonDocument(QJsonObject{
+        {"event", prediction.id}, {"outcome", prediction.selfOutcomeId},
+        {"points", prediction.selfPoints},
+    }).toJson(QJsonDocument::Compact);
+    QSaveFile file(predictionStakePath(this->predictionStakeAccountId_,
+                                      this->roomId()));
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() ||
+        !file.commit())
+    {
+        qCWarning(chatterinoTwitch) << "Could not save the active prediction stake";
+    }
+}
+
 void TwitchChannel::setActivePrediction(
     std::optional<PredictionEvent> prediction)
 {
     assertInGuiThread();
+
+    if (!prediction)
+    {
+        this->predictionStakeRestoredFor_.clear();
+    }
+    else if (!this->predictionStakeAccountId_.isEmpty() &&
+             !this->roomId().isEmpty() && !prediction->id.isEmpty() &&
+             this->predictionStakeRestoredFor_ != prediction->id &&
+             (prediction->status == "ACTIVE" || prediction->status == "LOCKED"))
+    {
+        this->predictionStakeRestoredFor_ = prediction->id;
+        QFile file(predictionStakePath(this->predictionStakeAccountId_,
+                                       this->roomId()));
+        if (file.open(QIODevice::ReadOnly) && file.size() <= 2048)
+        {
+            const auto saved = QJsonDocument::fromJson(file.readAll()).object();
+            const auto outcome = saved.value("outcome").toString();
+            const int points = saved.value("points").toInt();
+            if (saved.value("event").toString() == prediction->id &&
+                points > prediction->selfPoints && !outcome.isEmpty() &&
+                (prediction->selfOutcomeId.isEmpty() ||
+                 prediction->selfOutcomeId == outcome) &&
+                std::ranges::any_of(prediction->outcomes, [&](const auto &item) {
+                    return item.id == outcome;
+                }))
+            {
+                prediction->selfOutcomeId = outcome;
+                prediction->selfPoints = points;
+            }
+        }
+    }
 
     this->lastPredictionUpdateAt_ = QDateTime::currentDateTimeUtc();
 
@@ -5742,6 +5849,13 @@ void TwitchChannel::handlePredictionUserEvent(const QJsonObject &payload)
 {
     assertInGuiThread();
 
+    const auto topic = payload.value("topic").toString();
+    if (!topic.isEmpty() && !this->predictionStakeAccountId_.isEmpty() &&
+        topic != QStringLiteral("predictions-user-v1.") + this->predictionStakeAccountId_)
+    {
+        return;
+    }
+
     const auto type = payload.value("type").toString();
     const auto bet =
         payload.value("data").toObject().value("prediction").toObject();
@@ -5768,9 +5882,19 @@ void TwitchChannel::handlePredictionUserEvent(const QJsonObject &payload)
     if (current)
     {
         // a bet made on the website or another device shows here too
-        if (points > 0)
+        const auto previousPoints = current->selfPoints;
+        const auto previousOutcome = current->selfOutcomeId;
+        if (points > 0 && points <= std::numeric_limits<int>::max())
         {
-            current->selfPoints = int(points);
+            if (type == "prediction-result" ||
+                (!outcomeId.isEmpty() && current->selfOutcomeId != outcomeId))
+            {
+                current->selfPoints = int(points);
+            }
+            else
+            {
+                current->selfPoints = std::max(current->selfPoints, int(points));
+            }
         }
         if (!outcomeId.isEmpty())
         {
@@ -5782,6 +5906,12 @@ void TwitchChannel::handlePredictionUserEvent(const QJsonObject &payload)
             current->selfPointsWon = result.value("points_won").toInteger();
         }
         this->announceOwnPredictionResult(*current);
+        if (type == "prediction-made" &&
+            (previousPoints != current->selfPoints ||
+             previousOutcome != current->selfOutcomeId))
+        {
+            this->rememberPredictionStake(*current);
+        }
         this->setActivePrediction(std::move(current));
         return;
     }
@@ -5798,6 +5928,128 @@ void TwitchChannel::handlePredictionUserEvent(const QJsonObject &payload)
         gone.selfPointsWon = result.value("points_won").toInteger();
         this->announceOwnPredictionResult(gone);
     }
+}
+
+void TwitchChannel::confirmPredictionBet(const QString &eventId,
+                                         const QString &outcomeId,
+                                         int expectedTotal)
+{
+    assertInGuiThread();
+
+    if (eventId.isEmpty() || outcomeId.isEmpty() || expectedTotal <= 0)
+    {
+        return;
+    }
+
+    PredictionEvent updated;
+    {
+        auto current = this->accessPrediction();
+        if (!*current || (*current)->id != eventId ||
+            ((*current)->status != "ACTIVE" && (*current)->status != "LOCKED") ||
+            !(*current)->selfResult.isEmpty() ||
+            (!(*current)->selfOutcomeId.isEmpty() &&
+             (*current)->selfOutcomeId != outcomeId))
+        {
+            return;
+        }
+
+        if ((*current)->selfPoints >= expectedTotal &&
+            (*current)->selfOutcomeId == outcomeId)
+        {
+            return;
+        }
+        updated = **current;
+    }
+
+    // Twitch may have sent the absolute stake on PubSub before the mutation
+    // reply. Apply only the floor calculated before sending the wager.
+    updated.selfPoints = std::max(updated.selfPoints, expectedTotal);
+    updated.selfOutcomeId = outcomeId;
+    this->rememberPredictionStake(updated);
+    this->setActivePrediction(std::move(updated));
+}
+
+void TwitchChannel::placePredictionBet(
+    const QString &eventId, const QString &outcomeId, int points,
+    const MoltorinoAuthToken &auth, std::function<void()> successCallback,
+    std::function<void(const QString &)> failureCallback)
+{
+    assertInGuiThread();
+
+    if (this->predictionBetInFlight_)
+    {
+        failureCallback(uiText("A prediction bet is already being submitted."));
+        return;
+    }
+
+    this->setPredictionStakeAccount(auth.userId);
+    int baseline = 0;
+    {
+        auto current = this->accessPrediction();
+        if (*current && (*current)->id == eventId &&
+            (*current)->status == "ACTIVE" && (*current)->selfResult.isEmpty() &&
+            ((*current)->selfOutcomeId.isEmpty() ||
+             (*current)->selfOutcomeId == outcomeId))
+        {
+            baseline = std::max((*current)->selfPoints, 0);
+        }
+        else
+        {
+            baseline = -1;
+        }
+    }
+    if (baseline < 0 || eventId.isEmpty() || outcomeId.isEmpty() || points <= 0 ||
+        !auth.hasToken())
+    {
+        failureCallback(uiText("This prediction is no longer open for betting."));
+        return;
+    }
+
+    const auto expectedTotal = int(std::min(
+        qint64(baseline) + points, qint64(std::numeric_limits<int>::max())));
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    const auto identity = this->channelPointsIdentityGeneration_.load();
+    const auto weak = this->weak_from_this();
+    this->predictionBetInFlight_ = true;
+
+    auto finish = [weak, account, identity, token = auth.token, eventId, outcomeId,
+                   expectedTotal, success = std::move(successCallback),
+                   failure = std::move(failureCallback)](
+                      const std::optional<QString> &error) {
+        auto channel = std::dynamic_pointer_cast<TwitchChannel>(weak.lock());
+        if (!channel || isAppAboutToQuit())
+        {
+            return;
+        }
+
+        channel->predictionBetInFlight_ = false;
+        if (identity != channel->channelPointsIdentityGeneration_.load() ||
+            account != getApp()->getAccounts()->twitch.getCurrent() ||
+            token != MoltorinoAuth::resolveCurrentUserToken().token)
+        {
+            failure(uiText("The account changed before the prediction was confirmed."));
+            return;
+        }
+        if (error)
+        {
+            failure(*error);
+            return;
+        }
+
+        channel->confirmPredictionBet(eventId, outcomeId, expectedTotal);
+        // The user points stream may already contain the post-bet balance.
+        channel->refreshChannelPointsIfStale(true);
+        success();
+    };
+
+    TwitchGql::makePrediction(
+        eventId, outcomeId, points, auth.token,
+        [finish] {
+            runInGuiThread([finish] { finish(std::nullopt); });
+        },
+        [finish](const QString &error) {
+            runInGuiThread([finish, error] { finish(error); });
+        });
 }
 
 void TwitchChannel::handlePollUpdate(const QJsonObject &payload)
@@ -6265,11 +6517,17 @@ void TwitchChannel::handleUserPointsUpdate(const QJsonObject &payload,
     ++this->channelPointsObservationRevision_;
     const bool hadError = !this->lastChannelPointsError_.isEmpty();
     this->lastChannelPointsError_.clear();
-    const bool recorded = ChannelPointsChartStore::recordSample(
-        channelId, observedAccountId, newBalance, observedAt);
+    ChannelPointsChartStore::enqueueSample(
+        channelId, observedAccountId, newBalance, observedAt,
+        [weak = this->weak_from_this()] {
+            if (const auto channel = weak.lock(); channel && !isAppAboutToQuit())
+            {
+                static_cast<TwitchChannel &>(*channel).channelPointsChanged.invoke();
+            }
+        });
     if (this->channelPoints_.load() == newBalance)
     {
-        if (recorded || hadError)
+        if (hadError)
         {
             this->channelPointsChanged.invoke();
         }
@@ -6304,6 +6562,8 @@ void TwitchChannel::refreshActivePrediction()
         return;
     }
 
+    this->setPredictionStakeAccount(auth.userId);
+    const auto identity = this->channelPointsIdentityGeneration_.load();
     const auto weak = this->weak_from_this();
     this->lastPredictionRefreshAt_ = QDateTime::currentDateTimeUtc();
 
@@ -6312,17 +6572,17 @@ void TwitchChannel::refreshActivePrediction()
 
     TwitchGql::getActivePrediction(
         this->getName(), auth.token,
-        [weak](std::optional<PredictionEvent> prediction) {
+        [weak, identity](std::optional<PredictionEvent> prediction) {
             if (auto shared =
                     std::dynamic_pointer_cast<TwitchChannel>(weak.lock()))
             {
                 shared->predictionFetchInFlight_.store(false);
             }
-            runInGuiThread([weak,
+            runInGuiThread([weak, identity,
                             prediction = std::move(prediction)]() mutable {
                 auto shared =
                     std::dynamic_pointer_cast<TwitchChannel>(weak.lock());
-                if (!shared)
+                if (!shared || shared->channelPointsIdentityGeneration_.load() != identity)
                 {
                     return;
                 }
@@ -7047,8 +7307,15 @@ bool TwitchChannel::requestChannelPoints(const MoltorinoAuthToken &auth,
                 const auto observedAt = QDateTime::currentDateTimeUtc();
                 channel->lastChannelPointsObservationAt_ = observedAt;
                 ++channel->channelPointsObservationRevision_;
-                ChannelPointsChartStore::recordSample(requestChannelId,
-                                                      currentAuth.userId, points, observedAt);
+                ChannelPointsChartStore::enqueueSample(
+                    requestChannelId, currentAuth.userId, points, observedAt,
+                    [weak] {
+                        if (const auto channel = weak.lock();
+                            channel && !isAppAboutToQuit())
+                        {
+                            static_cast<TwitchChannel &>(*channel).channelPointsChanged.invoke();
+                        }
+                    });
                 channel->setChannelPointBalance(points);
                 channel->channelPointsIconUrl_ = iconUrl;
                 channel->lastChannelPointsError_.clear();

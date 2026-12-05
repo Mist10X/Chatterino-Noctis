@@ -3,6 +3,9 @@
 add_executable(Leafyrino-usercard-preview Main.cpp)
 if(WIN32)
     set_target_properties(Leafyrino-usercard-preview PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(NOCTIS_PUBLIC_RELAY)
+        target_compile_definitions(Leafyrino-usercard-preview PRIVATE NOCTIS_PUBLIC_RELAY=1)
+    endif()
 endif()
 target_link_libraries(Leafyrino-usercard-preview PRIVATE chatterino-lib)
 target_include_directories(Leafyrino-usercard-preview PRIVATE

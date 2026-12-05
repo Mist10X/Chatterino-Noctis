@@ -21,6 +21,7 @@
 #include "util/PostToThread.hpp"
 
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QRandomGenerator>
 #include <QSet>
@@ -327,104 +328,19 @@ void requestRaw(const State &state, Window range)
 
 void requestHistory(const State &state, bool backup);
 
-void handleResponse(const State &state, bool backup, bool success, const NetworkResult &result)
+struct HistoryResponse {
+    State state;
+    NetworkResult result;
+    bool backup;
+    bool success;
+    bool partial;
+    bool valid;
+};
+
+void deliverHistoryPage(const HistoryResponse &response, qsizetype initialCount,
+                        const ChannelPtr &channel, std::vector<MessagePtr> messages)
 {
-    auto channel = active(state);
-    if (!channel)
-        return;
-    const auto status = result.status().value_or(0);
-    if (retryLater(state, result, [state, backup] { requestHistory(state, backup); }))
-        return;
-    const auto root = result.parseJson();
-    const auto error = root.value("error_code").toString();
-    const bool partial = error == QStringLiteral("channel_not_joined");
-    const bool refused = status == 401 || status == 403 || status == 429 ||
-                         (!error.isEmpty() && !partial);
-    // A backup 404 without an opt-out only says that mirror lacks the
-    // channel. It can still be present on the independent interval source.
-    const bool absentOnBackup = backup && status == 404 && error.isEmpty();
-    if (refused || (!success && !partial && !absentOnBackup && !servicehealth::relevant(result)))
-    {
-        if (!backup)
-            channel->addSystemMessage(uiText("Message history service unavailable (Error: %1)")
-                                          .arg(error.isEmpty() ? result.formatError() : error));
-        else if (state->partial)
-            warnPartial(channel);
-        state->failed();
-        return;
-    }
-    const bool valid = (success || partial) && root.value("messages").isArray();
-    if (valid)
-    {
-        state->rmAnswered = true;
-        servicehealth::success(servicehealth::History);
-    }
-    auto parsed = valid ? parseRecentMessages(root) : std::vector<Communi::IrcMessage *>{};
-    const auto range = state->search.value_or(allowedWindow(*state));
-    QSet<QString> batchIds;
-    std::erase_if(parsed, [&](auto *row) {
-        if (!row)
-            return true;
-        const auto at = serverTime(*row);
-        const bool chat = isChat(*row, state->name);
-        const bool wrongChannel = row->parameter(0).startsWith(u'#') &&
-            row->parameter(0).mid(1).compare(state->name, Qt::CaseInsensitive) != 0;
-        const bool outsideReconnect = state->after && at > 0 &&
-            (at <= milliseconds(*state->after) || at >= state->cutoff);
-        bool discard = wrongChannel || outsideReconnect ||
-            (backup && (!chat || at <= range.from || at >= range.to));
-        if (chat)
-        {
-            const auto id = row->tags().getOrEmpty("id");
-            discard |= at <= 0 || at >= state->cutoff || batchIds.contains(id) || state->ids.contains(id);
-            if (!discard)
-            {
-                batchIds.insert(id);
-                row->setTag(QStringLiteral("historical"), QStringLiteral("1"));
-                row->setTag(QStringLiteral("rm-received-ts"), QString::number(at));
-            }
-        }
-        if (discard)
-            row->deleteLater();
-        return discard;
-    });
-    if (backup)
-    {
-        // Some mirrors disregard the query limit and the direction. Keep
-        // the most recent matching rows before constructing rich messages.
-        std::stable_sort(parsed.begin(), parsed.end(), [](const auto *a, const auto *b) {
-            return serverTime(*a) < serverTime(*b);
-        });
-        if (parsed.size() > size_t(state->limit))
-        {
-            const auto keep = parsed.end() - state->limit;
-            for (auto it = parsed.begin(); it != keep; ++it)
-                (*it)->deleteLater();
-            parsed.erase(parsed.begin(), keep);
-        }
-    }
-    const auto initialCount = state->ids.size();
-    for (const auto *row : parsed)
-    {
-        if (isChat(*row, state->name))
-        {
-            state->ids.insert(row->tags().getOrEmpty("id"));
-            state->timestamps.insert(serverTime(*row));
-        }
-    }
-    // Live IRC can win the race with either HTTP response. Preserve coverage
-    // evidence, but skip second copies before parsing and highlighting.
-    QSet<QString> onScreen;
-    for (const auto &message : channel->getMessageSnapshot())
-        if (!message->id.isEmpty())
-            onScreen.insert(message->id);
-    std::erase_if(parsed, [&](auto *row) {
-        if (!onScreen.contains(row->tags().getOrEmpty("id")))
-            return false;
-        row->deleteLater();
-        return true;
-    });
-    auto messages = buildRecentMessages(parsed, channel.get(), !backup);
+    const auto &[state, result, backup, success, partial, valid] = response;
     if (backup)
         std::erase_if(messages, [](const auto &m) {
             return m->id.isEmpty() || !m->serverReceivedTime.isValid();
@@ -473,6 +389,148 @@ void handleResponse(const State &state, bool backup, bool success, const Network
     if (state->partial)
         warnPartial(channel);
     state->loaded(messages, backup, true);
+}
+
+// These fields are read once while decoding each row. Backup sort compares
+// resolved timestamps instead of converting both IRC tags for every comparison.
+struct HistoryRowFields {
+    QString id;
+    qint64 time;
+    bool chat;
+};
+using PageFields = QHash<const Communi::IrcMessage *, HistoryRowFields>;
+
+void buildHistoryPage(const HistoryResponse &response, const ChannelPtr &channel,
+                      const PageFields &fields, std::vector<Communi::IrcMessage *> parsed)
+{
+    const auto &state = response.state;
+    const bool backup = response.backup;
+    if (backup)
+    {
+        // Some mirrors disregard the query limit and the direction. Keep
+        // the most recent matching rows before constructing rich messages.
+        std::stable_sort(parsed.begin(), parsed.end(), [&](const auto *a, const auto *b) {
+            return fields.constFind(a)->time < fields.constFind(b)->time;
+        });
+        if (parsed.size() > size_t(state->limit))
+        {
+            const auto keep = parsed.end() - state->limit;
+            for (auto it = parsed.begin(); it != keep; ++it)
+                (*it)->deleteLater();
+            parsed.erase(parsed.begin(), keep);
+        }
+    }
+    const auto initialCount = state->ids.size();
+    QSet<QString> unseenIds;
+    unseenIds.reserve(static_cast<qsizetype>(parsed.size()));
+    for (const auto *row : parsed)
+    {
+        const auto &info = *fields.constFind(row);
+        const auto &id = info.id;
+        if (!id.isEmpty())
+            unseenIds.insert(id);
+        if (info.chat)
+        {
+            state->ids.insert(id);
+            state->timestamps.insert(info.time);
+        }
+    }
+    // Live IRC can win the race with either HTTP response. Preserve coverage
+    // evidence, but only look for IDs from this page in the channel buffer.
+    if (!unseenIds.isEmpty())
+    {
+        const auto pageIds = unseenIds.size();
+        for (const auto &message : channel->getMessageSnapshot())
+        {
+            if (unseenIds.remove(message->id) && unseenIds.isEmpty())
+                break;
+        }
+        if (unseenIds.size() != pageIds)
+        {
+            std::erase_if(parsed, [&](auto *row) {
+                const auto &id = fields.constFind(row)->id;
+                if (id.isEmpty() || unseenIds.contains(id))
+                    return false;
+                row->deleteLater();
+                return true;
+            });
+        }
+    }
+    buildRecentMessagesAsync(std::move(parsed), !backup,
+        [state] { return active(state); },
+        [response, initialCount](const ChannelPtr &current, std::vector<MessagePtr> messages) {
+            deliverHistoryPage(response, initialCount, current, std::move(messages));
+        });
+}
+
+void handleResponse(const State &state, bool backup, bool success, const NetworkResult &result)
+{
+    auto channel = active(state);
+    if (!channel)
+        return;
+    const auto status = result.status().value_or(0);
+    if (retryLater(state, result, [state, backup] { requestHistory(state, backup); }))
+        return;
+    const auto root = result.parseJson();
+    const auto error = root.value("error_code").toString();
+    const bool partial = error == QStringLiteral("channel_not_joined");
+    const bool refused = status == 401 || status == 403 || status == 429 ||
+                         (!error.isEmpty() && !partial);
+    // A backup 404 without an opt-out only says that mirror lacks the
+    // channel. It can still be present on the independent interval source.
+    const bool absentOnBackup = backup && status == 404 && error.isEmpty();
+    if (refused || (!success && !partial && !absentOnBackup && !servicehealth::relevant(result)))
+    {
+        if (!backup)
+            channel->addSystemMessage(uiText("Message history service unavailable (Error: %1)")
+                                          .arg(error.isEmpty() ? result.formatError() : error));
+        else if (state->partial)
+            warnPartial(channel);
+        state->failed();
+        return;
+    }
+    const bool valid = (success || partial) && root.value("messages").isArray();
+    if (valid)
+    {
+        state->rmAnswered = true;
+        servicehealth::success(servicehealth::History);
+    }
+    auto lines = valid ? root.value("messages").toArray() : QJsonArray{};
+    auto fields = std::make_shared<PageFields>();
+    fields->reserve(lines.size());
+    auto keep = [state, backup, fields, range = state->search.value_or(allowedWindow(*state)),
+                 batchIds = QSet<QString>{}](auto *row) mutable {
+        const auto at = serverTime(*row);
+        const bool chat = isChat(*row, state->name);
+        const bool wrongChannel = row->parameter(0).startsWith(u'#') &&
+            row->parameter(0).mid(1).compare(state->name, Qt::CaseInsensitive) != 0;
+        const bool outsideReconnect = state->after && at > 0 &&
+            (at <= milliseconds(*state->after) || at >= state->cutoff);
+        bool discard = wrongChannel || outsideReconnect ||
+            (backup && (!chat || at <= range.from || at >= range.to));
+        auto id = row->tags().getOrEmpty("id");
+        if (chat)
+        {
+            discard |= at <= 0 || at >= state->cutoff || batchIds.contains(id) || state->ids.contains(id);
+            if (!discard)
+            {
+                batchIds.insert(id);
+                row->setTag(QStringLiteral("historical"), QStringLiteral("1"));
+                row->setTag(QStringLiteral("rm-received-ts"), QString::number(at));
+            }
+        }
+        if (!discard)
+        {
+            fields->insert(row, {std::move(id), at, chat});
+        }
+        return !discard;
+    };
+    parseRecentMessagesAsync(std::move(lines),
+        [state] { return active(state); }, std::move(keep),
+        [fields, response = HistoryResponse{state, result, backup, success, partial, valid}](
+            const ChannelPtr &current, std::vector<Communi::IrcMessage *> parsed) {
+            buildHistoryPage(response, current, *fields, std::move(parsed));
+        });
 }
 
 void requestHistory(const State &state, bool backup)

@@ -4,6 +4,8 @@
 
 #include "messages/layouts/MessageLayout.hpp"
 
+#include "messages/layouts/BanHistoryMarker.hpp"
+
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
 #include "controllers/highlights/HighlightPhrase.hpp"
@@ -172,6 +174,7 @@ std::optional<NoticeIcon> noticeKind(const Message &message)
             return NoticeIcon::Unban;
         case ChannelNotice::ModerationUntimeout:
             return NoticeIcon::Untimeout;
+        case ChannelNotice::ChatDateDivider:
         case ChannelNotice::None:
             break;
     }
@@ -415,6 +418,16 @@ size_t MessageLayout::getLineCount() const
     return this->container_.getLineCount();
 }
 
+void MessageLayout::setBanHistoryMarker(qint64 count, bool reviewed)
+{
+    if (this->banCount_ == count && this->banHistoryReviewed_ == reviewed)
+        return;
+    this->banCount_ = count;
+    this->banHistoryReviewed_ = reviewed;
+    this->layoutState_ = -1;
+    this->invalidateBuffer();
+}
+
 bool MessageLayout::layout(const MessageLayoutContext &ctx,
                            bool shouldInvalidateBuffer)
 {
@@ -502,12 +515,24 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
     const bool hideGigantifyReward =
         this->message_->usesTwitchGigantifyPresentation();
 
+    this->banHistoryMarker_.reset();
+    const bool showBanMarker = this->banCount_ > 0 &&
+        ctx.flags.has(MessageElementFlag::Username) && ctx.width >= 110 * this->scale_;
+    const auto markerLabel = showBanMarker
+        ? BanHistoryMarker::label(this->banCount_, this->banHistoryReviewed_) : QString{};
+    const auto markerSize = showBanMarker
+        ? BanHistoryMarker::size(markerLabel, this->scale_) : QSizeF(0, 0);
     const bool hasClientIcon =
         getSettings()->clientDetectionIcon &&
         this->message_->clientDetection != Message::ClientDetectionStatus::Unknown;
+    const qreal markerInset = showBanMarker
+        ? markerSize.width() + ACTION_GAP * this->scale_ : 0;
+    const qreal rightInset = showBanMarker && hasClientIcon
+        ? markerInset + (CLIENT_ICON_SIZE + ACTION_GAP) * this->scale_ : markerInset;
     this->container_.beginLayout(ctx.width, this->scale_, this->imageScale_,
                                  this->emoteScale_, this->badgeScale_,
-                                 this->centerBadges_, messageFlags);
+                                 this->centerBadges_, messageFlags, rightInset);
+    MessageElement *markerAuthor = nullptr;
 
     // the notice's icon goes right after the time
     // Held chat already includes the AutoMod badge.
@@ -596,6 +621,13 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
         }
 
         element->addToContainer(this->container_, ctx);
+        if (showBanMarker && !markerAuthor && element->getFlags().has(MessageElementFlag::Username))
+        {
+            const auto link = element->getLink();
+            if (link.type == Link::UserInfo &&
+                link.value.compare(this->message_->loginName, Qt::CaseInsensitive) == 0)
+                markerAuthor = element.get();
+        }
         if (!postedLink && element->getFlags().has(MessageElementFlag::Text) &&
             element->getFlags().hasNone(MessageElementFlag::RepliedMessage))
         {
@@ -639,6 +671,15 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
 
     this->container_.endLayout();
     this->height_ = this->container_.getHeight();
+    if (markerAuthor && this->container_.getLineCount() != 0)
+    {
+        auto marker = std::make_unique<BanHistoryMarker>(
+            *markerAuthor, markerLabel, this->banCount_ >= 4, this->scale_);
+        marker->setLink({Link::BanHistory, this->message_->userID});
+        marker->setPosition({ctx.width - ACTION_GAP * this->scale_ - markerSize.width(),
+                             this->container_.getLastLineCenter() - markerSize.height() / 2});
+        this->banHistoryMarker_ = std::move(marker);
+    }
     this->flags.unset(MessageLayoutFlag::Collapsed);
     if (this->container_.isCollapsed())
     {
@@ -950,9 +991,13 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
     if (getSettings()->clientDetectionIcon && clientDetectionIcon.has_value())
     {
         const qreal size = CLIENT_ICON_SIZE * this->scale_;
-        const qreal right = buffer->rect().right() - SCROLLBAR_PADDING * this->scale_;
+        const qreal right = this->banHistoryMarker_
+            ? this->banHistoryMarker_->getRect().left() - ACTION_GAP * this->scale_
+            : buffer->rect().right() - SCROLLBAR_PADDING * this->scale_;
         const int left = int(right - size);
-        const int top = int((buffer->height() - size) / 2);
+        const int top = this->banHistoryMarker_
+            ? int(this->container_.getLastLineCenter() - size / 2)
+            : int((buffer->height() - size) / 2);
 
         painter.drawPixmap(QRect(left, top, int(size), int(size)),
                            clientDetectionIcon.value());
@@ -1037,6 +1082,8 @@ void MessageLayout::updateBuffer(QPixmap *buffer,
     }
 
     this->container_.paintElements(painter, ctx);
+    if (this->banHistoryMarker_)
+        this->banHistoryMarker_->paint(painter, ctx.messageColors);
 
 #ifdef FOURTF
 
@@ -1080,6 +1127,8 @@ void MessageLayout::deleteCache()
 
 const MessageLayoutElement *MessageLayout::getElementAt(QPointF point) const
 {
+    if (this->banHistoryMarker_ && this->banHistoryMarker_->getRect().contains(point))
+        return this->banHistoryMarker_.get();
     return this->container_.getElementAt(point);
 }
 

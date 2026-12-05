@@ -1,5 +1,6 @@
 #include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/AutoModeration.hpp"
+#include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
 #include "providers/twitch/CategoryTracker.hpp"
@@ -8,6 +9,7 @@
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
 #include "providers/twitch/AutoReplyWords.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
+#include "providers/twitch/EventReplies.hpp"
 #include "providers/twitch/RepeatCommandPage.hpp"
 
 #include "Application.hpp"
@@ -15,9 +17,12 @@
 #include "common/UiLanguage.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
+#include "common/network/PublicModsAccess.hpp"
+#include "common/network/PublicServerAccess.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/Paths.hpp"
@@ -51,6 +56,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QNetworkAccessManager>
 #include <QPointer>
 #include <QPushButton>
 #include <QSaveFile>
@@ -74,6 +80,7 @@ constexpr auto MODULE_URL =
     "https://raw.githubusercontent.com/Mist10X/Chatterino-Noctis/main/moderator/module.json";
 constexpr int MODULE_REFRESH_MS = 5 * 60 * 1000;
 constexpr int MODULE_FRESH_MS = 6 * 60 * 1000;
+constexpr int ACCESS_REFRESH_MS = 30 * 1000;
 constexpr int ROLE_REFRESH_MS = 60 * 1000;
 constexpr int ROLE_FRESH_MS = 90 * 1000;
 constexpr int MAX_DEDUP = 8192;
@@ -221,15 +228,24 @@ struct ModeratorAutoReplies::Impl {
     ModeratorAutoReplies &owner;
     QTimer timer;
     boost::signals2::scoped_connection accountChanged;
+    pajlada::Signals::SignalHolder settingsConnections;
     std::optional<moderator::Policy> policy;
     std::unique_ptr<moderator::Matcher> matcher;
     qint64 highestRevision = 0;
     QByteArray highestDigest;
-    bool openModeAccepted = false;
     QElapsedTimer policyRequest, policyFresh, roleRequest, roleFresh;
     bool fetchingPolicy = false, fetchingRoles = false;
+    std::unique_ptr<QNetworkAccessManager> accessNetwork;
+    QElapsedTimer accessRequest;
+    noctis::modsaccess::CachedAccess access;
+    BoolSetting accessReconnectRequired{"/moltorino/moderator/accessReconnectRequired", false};
+    QString accessInstallation;
+    QByteArray accessClientId;
+    quint64 accessLeaseGeneration = 0;
+    quint64 accessRequestGeneration = 0;
+    bool fetchingAccess = false;
     QString account, roleAccount;
-    QSet<QString> roles;
+    HelixModeratedChannels roles;
     CancellationToken roleToken;
     quint64 roleGeneration = 0;
     QList<Rule> rules;
@@ -258,12 +274,38 @@ struct ModeratorAutoReplies::Impl {
         return QDir(getApp()->getPaths().settingsDirectory).filePath(
             QStringLiteral("moderator-auto-replies-") + account + ".json");
     }
+    std::optional<noctis::PublicServerCredential> currentLease() const
+    {
+#ifdef NOCTIS_PUBLIC_RELAY
+        auto credential = noctis::publicServerCredential();
+        if (credential && credential->twitchId == account.toLatin1())
+            return credential;
+#endif
+        return {};
+    }
+    std::optional<noctis::PublicServerCredential> currentPolicyCredential() const
+    {
+#ifdef NOCTIS_PUBLIC_RELAY
+        const auto credential = noctis::publicServerPolicyCredential();
+        if (getSettings()->mist1xShareId && credential &&
+            credential->twitchId == account.toLatin1())
+            return credential;
+#endif
+        return {};
+    }
+    bool currentLeaseMatches() const
+    {
+        const auto lease = currentLease();
+        return lease && lease->id == accessClientId &&
+               lease->generation == accessLeaseGeneration;
+    }
     bool granted() const
     {
         return policy && matcher && matcher->valid() &&
             fresh(policyFresh, MODULE_FRESH_MS) &&
             policy->expires > QDateTime::currentDateTimeUtc() &&
-            account == currentId() && policy->allowsAccount(account);
+            account == currentId() && getSettings()->mist1xShareId &&
+            !accessReconnectRequired && access.allows(account);
     }
     bool rolesValid() const
     {
@@ -273,13 +315,14 @@ struct ModeratorAutoReplies::Impl {
     {
         return rolesValid() && !roles.isEmpty();
     }
-    QSet<QString> includeOwnChannel(QSet<QString> confirmed) const
+    HelixModeratedChannels includeOwnChannel(HelixModeratedChannels confirmed) const
     {
         const auto user = getApp()->getAccounts()->twitch.getCurrent();
         if (user && !user->isAnon() && user->getUserId() == account)
         {
             const auto login = user->getUserName().toLower();
-            if (moderator::validChannel(login)) confirmed.insert(login);
+            if (moderator::validChannel(login) && moderator::validUserId(account))
+                confirmed.insert(login, account);
         }
         return confirmed;
     }
@@ -385,9 +428,8 @@ struct ModeratorAutoReplies::Impl {
             channel.isBroadcaster() && channel.roomId() == account;
         const bool currentModerator =
             channel.isBroadcaster() ? currentBroadcaster : channel.isMod();
-        return rolesValid() && !channel.isAnonymous() &&
-            moderator::permitted(policy ? &*policy : nullptr, currentId(), roleAccount,
-                roles, channel.getName(), rolesValid(), currentModerator);
+        return rolesValid() && !channel.isAnonymous() && currentModerator &&
+               moderator::validChannel(channel.getName()) && roles.contains(channel.getName());
     }
     void invalidateRoles()
     {
@@ -406,11 +448,106 @@ struct ModeratorAutoReplies::Impl {
         if (id == account)
             return;
         invalidateRoles();
+        invalidateAccess();
         account = id;
         loadRules();
         owner.changed.invoke();
         // Helix updates its credentials on the same account-change signal.
         QTimer::singleShot(0, &owner, [this] { tick(); });
+    }
+    void invalidateAccess()
+    {
+        ++accessRequestGeneration;
+        fetchingAccess = false;
+        accessRequest.invalidate();
+        accessClientId.clear();
+    }
+    void participationChanged()
+    {
+        if (!getSettings()->mist1xShareId && accessReconnectRequired.setValue(true))
+            getSettings()->requestSave();
+        invalidateAccess();
+        invalidateRoles();
+        owner.changed.invoke();
+        if (!getApp()->isTest())
+            QTimer::singleShot(0, &owner, [this] { tick(); });
+    }
+    void confirmReconnection()
+    {
+        if (access.allows(account) && accessReconnectRequired.setValue(false))
+            getSettings()->requestSave();
+    }
+    void fetchAccess(const noctis::PublicServerCredential &credential)
+    {
+        if (fetchingAccess)
+            return;
+        accessRequest.start();
+        fetchingAccess = true;
+        if (!accessNetwork)
+            accessNetwork = std::make_unique<QNetworkAccessManager>();
+        const auto generation = ++accessRequestGeneration;
+        const auto uid = account;
+        const auto self = QPointer<ModeratorAutoReplies>(&owner);
+        noctis::modsaccess::requestDecision(*accessNetwork,
+            accessInstallation, credential, &owner,
+            [self, uid, generation](noctis::modsaccess::Reply result) {
+                if (!self)
+                    return;
+                auto &state = *self->impl_;
+                if (state.accessRequestGeneration != generation ||
+                    state.account != uid || currentId() != uid)
+                    return;
+                state.fetchingAccess = false;
+                const auto credential = state.currentPolicyCredential();
+                if (!credential || credential->id != state.accessClientId ||
+                    credential->generation != state.accessLeaseGeneration ||
+                    !result.decision)
+                    return;
+                // A verified denial still applies after the server tears down
+                // the resource lease. Positive decisions require a live lease.
+                if (result.decision->allows(uid) && !state.currentLeaseMatches())
+                    return;
+                const bool previouslyGranted = state.granted();
+                state.access.apply(std::move(result), getApp()->getPaths().settingsDirectory);
+                state.confirmReconnection();
+                const bool currentlyGranted = state.granted();
+                if (!currentlyGranted)
+                    state.invalidateRoles();
+                if (previouslyGranted != currentlyGranted)
+                    self->changed.invoke();
+                if (currentlyGranted)
+                    state.tick();
+            });
+    }
+    void updateAccess()
+    {
+        if (accessInstallation.isEmpty() && !getApp()->isTest())
+        {
+            accessInstallation = noctis::modsaccess::installationId();
+            if (accessInstallation.isEmpty())
+                return;
+            access = noctis::modsaccess::cachedAccess(accessInstallation);
+            owner.changed.invoke();
+        }
+
+        // An explicitly blocked client still needs to receive its signed
+        // decision. Transport failures leave the last signed decision in use.
+        const auto credential = currentPolicyCredential();
+        if (!credential)
+        {
+            if (!accessClientId.isEmpty())
+                invalidateAccess();
+            return;
+        }
+        if (credential->id != accessClientId ||
+            credential->generation != accessLeaseGeneration)
+        {
+            invalidateAccess();
+            accessClientId = credential->id;
+            accessLeaseGeneration = credential->generation;
+        }
+        if (!fresh(accessRequest, ACCESS_REFRESH_MS))
+            fetchAccess(*credential);
     }
     void fetchModule()
     {
@@ -432,10 +569,9 @@ struct ModeratorAutoReplies::Impl {
                 s.fetchingPolicy = false;
                 const auto p = moderator::verifyPolicy(result.getData(), moderator::ownerPublicKey(),
                                                         QDateTime::currentDateTimeUtc());
-                // Once the owner activates the open policy, a legacy list
-                // cannot supersede its revocations in this client session.
-                if (!p || (s.openModeAccepted && !p->openAccess) ||
-                    p->revision < s.highestRevision ||
+                // Access is checked separately against the signed server
+                // decision. Still enforce signed module revision ordering.
+                if (!p || p->revision < s.highestRevision ||
                     (p->revision == s.highestRevision && p->digest != s.highestDigest))
                 {
                     s.policy.reset(); s.matcher.reset(); s.policyFresh.invalidate();
@@ -453,7 +589,6 @@ struct ModeratorAutoReplies::Impl {
                 }
                 s.highestRevision = p->revision;
                 s.highestDigest = p->digest;
-                s.openModeAccepted = p->openAccess;
                 s.policy = p;
                 s.policyFresh.start();
                 if (!s.granted()) s.invalidateRoles();
@@ -479,18 +614,18 @@ struct ModeratorAutoReplies::Impl {
         roleToken = CancellationToken(false);
         const auto self = QPointer<ModeratorAutoReplies>(&owner);
         getHelix()->getModeratedChannels(uid,
-            [self, uid, generation](QSet<QString> result) {
+            [self, uid, generation](HelixModeratedChannels result) {
                 if (!self) return;
                 auto &s = *self->impl_;
                 if (s.roleGeneration != generation || s.account != uid || currentId() != uid || !s.granted())
                     return;
                 s.fetchingRoles = false;
-                QSet<QString> confirmed;
-                for (const auto &name : result)
+                HelixModeratedChannels confirmed;
+                for (auto it = result.cbegin(); it != result.cend(); ++it)
                 {
-                    const auto login = name.toLower();
-                    if (moderator::validChannel(login))
-                        confirmed.insert(login);
+                    const auto login = it.key().toLower();
+                    if (moderator::validChannel(login) && moderator::validUserId(it.value()))
+                        confirmed.insert(login, it.value());
                 }
                 confirmed = s.includeOwnChannel(std::move(confirmed));
                 const bool diff = s.roles != confirmed || !s.rolesValid();
@@ -518,6 +653,7 @@ struct ModeratorAutoReplies::Impl {
         }
         if (!moderator::validUserId(account))
             return;
+        updateAccess();
         if (!fresh(policyRequest, MODULE_REFRESH_MS))
             fetchModule();
         if (granted() && !fresh(roleRequest, ROLE_REFRESH_MS))
@@ -569,8 +705,12 @@ ModeratorAutoReplies::ModeratorAutoReplies(QObject *parent)
         return;
     impl_->accountChanged = getApp()->getAccounts()->twitch.currentUserChanged.connect(
         [this] { impl_->accountSelected(); });
+    getSettings()->mist1xShareId.connect([this](bool) { impl_->participationChanged(); },
+                                       impl_->settingsConnections, false);
+    if (!getSettings()->mist1xShareId)
+        impl_->participationChanged();
     QObject::connect(&impl_->timer, &QTimer::timeout, this, [this] { impl_->tick(); });
-    impl_->timer.start(15000);
+    impl_->timer.start(5000);
     impl_->accountSelected();
 }
 ModeratorAutoReplies::~ModeratorAutoReplies() = default;
@@ -586,9 +726,17 @@ void ModeratorAutoReplies::configureFixture(const moderator::Policy &policy,
     s.policy = policy;
     s.matcher = std::make_unique<moderator::Matcher>(policy.source);
     s.roleAccount = roleAccount;
-    s.roles = s.includeOwnChannel(QSet<QString>(roles.begin(), roles.end()));
+    HelixModeratedChannels confirmed;
+    for (const auto &name : roles)
+    {
+        const auto channel = std::dynamic_pointer_cast<TwitchChannel>(
+            getApp()->getTwitch()->getChannelOrEmpty(name));
+        confirmed.insert(name, channel ? channel->roomId() : QString{});
+    }
+    s.roles = s.includeOwnChannel(std::move(confirmed));
     s.policyFresh.start();
     s.roleFresh.start();
+    s.access = {noctis::modsaccess::Decision{}, true};
     s.enabled = true;
     s.cooldown = cooldownSeconds;
     s.senderRoles = senderMask;
@@ -596,6 +744,34 @@ void ModeratorAutoReplies::configureFixture(const moderator::Policy &policy,
     s.rules[0].allWords = allWords;
     prepareRule(s.rules[0]);
     changed.invoke();
+}
+void ModeratorAutoReplies::configureFixtureAccess(bool hasDecision, bool installationBlocked,
+                                                  const QStringList &revokedTwitchIds)
+{
+    if (!getApp()->isTest())
+        return;
+    auto &s = *impl_;
+    if (hasDecision)
+    {
+        s.access = {noctis::modsaccess::Decision{
+            installationBlocked, QSet<QString>(revokedTwitchIds.begin(), revokedTwitchIds.end())},
+            true};
+        s.confirmReconnection();
+    }
+    changed.invoke();
+}
+void ModeratorAutoReplies::refreshFixtureAccess()
+{
+    if (!getApp()->isTest())
+        return;
+    impl_->updateAccess();
+}
+void ModeratorAutoReplies::changeFixtureParticipation(bool participating)
+{
+    if (!getApp()->isTest())
+        return;
+    getSettings()->mist1xShareId = participating;
+    impl_->participationChanged();
 }
 void ModeratorAutoReplies::reloadFixtureRules()
 {
@@ -617,9 +793,66 @@ QStringList ModeratorAutoReplies::channels() const
 {
     if (!impl_->rolesValid())
         return {};
-    auto list = impl_->roles.values();
+    auto list = impl_->roles.keys();
     list.sort(Qt::CaseInsensitive);
     return list;
+}
+
+QHash<QString, QString> ModeratorAutoReplies::verifiedRooms() const
+{
+    if (!impl_->rolesValid())
+        return {};
+    auto rooms = impl_->roles;
+    rooms.removeIf([](auto it) {
+        return !moderator::validUserId(it.value());
+    });
+    return rooms;
+}
+
+void eventreply::observe(TwitchChannel &channel, const Event &event)
+{
+    if (auto *replies = ModeratorAutoReplies::existing())
+        replies->observeEvent(channel, event);
+}
+
+void ModeratorAutoReplies::observeEvent(TwitchChannel &channel,
+                                       const eventreply::Event &event)
+{
+    auto &state = *impl_;
+    const auto uid = state.account;
+    const auto ready = [this, uid, room = event.roomId](TwitchChannel &target) {
+        if (isAppAboutToQuit())
+            return false;
+        const auto &s = *impl_;
+        if (!s.enabled || s.account != uid || target.roomId() != room ||
+            s.roles.value(target.getName()) != room || !s.permittedChannel(target))
+            return false;
+        const auto &restriction = target.ownRestrictionOf(uid);
+        using Kind = TwitchChannel::OwnRestriction::Kind;
+        return restriction.kind != Kind::Banned &&
+               (restriction.kind != Kind::TimedOut ||
+                restriction.until <= QDateTime::currentDateTimeUtc());
+    };
+    if (event.id.isEmpty() || !moderator::validUserId(event.roomId) ||
+        automoderation::login(event.user).isEmpty() || !ready(channel))
+        return;
+
+    const auto rule = eventreply::match(eventreply::loadRules(uid), event);
+    if (!rule)
+        return;
+    const auto output = eventreply::render(rule->text, event);
+    if (output.isEmpty() || !moderatorextension::claimReplyEvent(event.roomId, event.id))
+        return;
+
+    const auto weak = channel.weakFromThis();
+    state.repeatBatch.enqueue(rule->repeats, [weak, uid, event, rule, output, ready] {
+        const auto live = weak.lock();
+        if (!live || !ready(*live) || eventreply::match(eventreply::loadRules(uid), event) != rule)
+            return false;
+        bool sent = false;
+        live->sendMessageSignal.invoke(output, sent);
+        return sent;
+    });
 }
 
 void ModeratorAutoReplies::observeStream(TwitchChannel &channel)

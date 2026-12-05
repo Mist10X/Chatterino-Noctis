@@ -65,6 +65,8 @@ private:
     void refreshHeader();
     void refreshStyle();
     void showBetError(const QString &error);
+    void submitBet(const QString &eventId, const QString &outcomeId,
+                   QPushButton *voteButton);
     void ensureCreateDraft();
     void startPrediction();
     bool isBroadcasterView() const;

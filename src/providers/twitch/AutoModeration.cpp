@@ -1,6 +1,8 @@
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/AutoModerationTable.hpp"
+#include "providers/twitch/EventReplyPage.hpp"
+#include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
 #include "Application.hpp"
@@ -589,6 +591,36 @@ void openAutoModeration(QWidget *parent,
     });
     auto channels = rooms.keys();
     channels.sort(Qt::CaseInsensitive);
+    const auto eventRooms = [] {
+        const auto *replies = ModeratorAutoReplies::existing();
+        return replies ? replies->verifiedRooms() : QHash<QString, QString>{};
+    };
+    const auto verifyEventRoom = [eventRooms, uid](const QString &name, const QString &room) {
+        return activeUid() == uid && validId(room) && eventRooms().value(name) == room;
+    };
+    AutoModerationRewardsFetcher fetchRewards;
+#if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
+    if (getApp()->isTest())
+    {
+        fetchRewards = std::move(fixtureFetcher);
+    }
+    else
+    {
+        fetchRewards = [](const QString &name, auto success, auto failure) {
+            const auto auth = MoltorinoAuth::resolveCurrentUserToken();
+            const auto token = auth.hasToken() ? auth.token
+                : getApp()->getAccounts()->twitch.getCurrent()->getOAuthToken();
+            if (token.isEmpty())
+            {
+                failure({});
+                return;
+            }
+            TwitchGql::getChannelPointRewards(name, token, std::move(success), std::move(failure));
+        };
+    }
+#else
+    Q_UNUSED(fixtureFetcher);
+#endif
     QDialog dialog(parent);
     dialog.setObjectName("NoctisAutoModeration");
     dialog.setWindowTitle(uiText("Automatic moderation"));
@@ -716,6 +748,15 @@ void openAutoModeration(QWidget *parent,
         rootLayout->addWidget(commandFooter);
         commandFooter->hide();
     }
+    auto eventChannels = eventRooms();
+    auto *eventReplies = new eventreply::EventReplyPage(
+        tabs, uid, getApp()->getAccounts()->twitch.getCurrent()->getUserName(),
+        verifyEventRoom, fetchRewards);
+    eventReplies->setRooms(eventChannels);
+    tabs->addTab(eventReplies, uiText("Event auto-replies"));
+    auto *eventFooter = eventReplies->footer();
+    rootLayout->addWidget(eventFooter);
+    eventFooter->hide();
     tabs->setCurrentIndex(0);
     auto *history = new AutoModerationTable(4,&dialog);
     history->setObjectName("AutoModerationHistory");
@@ -969,7 +1010,7 @@ void openAutoModeration(QWidget *parent,
     };
     auto requestRewards = [&](bool force) {
 #if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
-        if(selected.isEmpty() || activeUid()!=uid || (getApp()->isTest() && !fixtureFetcher)) return;
+        if(selected.isEmpty() || activeUid()!=uid || !fetchRewards) return;
         const auto name=selected;
         auto tc=std::dynamic_pointer_cast<TwitchChannel>(getApp()->getTwitch()->getChannelOrEmpty(name));
         if(!tc || !permittedAutoModeration(*tc) || tc->roomId()!=rooms.value(name)) return;
@@ -1030,18 +1071,7 @@ void openAutoModeration(QWidget *parent,
                 status->setText(uiText("Unable to load rewards. Check the connection and sign-in for extra features."));
             }
         };
-        if(getApp()->isTest())
-        {
-            fixtureFetcher(name,std::move(success),std::move(failure));
-            return;
-        }
-        // The regular channel-points menu uses the extra-feature TV login.
-        // The token is only used to read the reward catalog; moderation still
-        // uses the current Twitch ID and the independently verified role.
-        const auto auth=MoltorinoAuth::resolveCurrentUserToken();
-        const auto token=auth.hasToken() ? auth.token : getApp()->getAccounts()->twitch.getCurrent()->getOAuthToken();
-        if(token.isEmpty()) {failure({});return;}
-        TwitchGql::getChannelPointRewards(name,token,std::move(success),std::move(failure));
+        fetchRewards(name, std::move(success), std::move(failure));
 #else
         Q_UNUSED(force);
 #endif
@@ -1071,13 +1101,17 @@ void openAutoModeration(QWidget *parent,
     QObject::connect(refreshRewards,&QPushButton::clicked,&dialog,[&] {requestRewards(true);});
     QObject::connect(tabs,&QTabWidget::currentChanged,&dialog,[&](int index) {
         const bool commandTab = commands && tabs->widget(index)==commands;
+        const bool eventTab = tabs->widget(index) == eventReplies;
+        const bool ownScope = commandTab || eventTab;
         for (auto *widget : {static_cast<QWidget *>(channel),static_cast<QWidget *>(enabled),
                              static_cast<QWidget *>(dryRun),static_cast<QWidget *>(hint),
                              static_cast<QWidget *>(exceptions),static_cast<QWidget *>(saveButton),
                              static_cast<QWidget *>(status)})
-            widget->setVisible(!commandTab);
-        top->itemAt(0)->widget()->setVisible(!commandTab);
+            widget->setVisible(!ownScope);
+        top->itemAt(0)->widget()->setVisible(!ownScope);
         if (commandFooter) commandFooter->setVisible(commandTab);
+        eventFooter->setVisible(eventTab);
+        eventReplies->setOpen(eventTab);
         if(tabs->widget(index)==rewardPage->parentWidget()) requestRewards(false);
     });
     QObject::connect(saveButton,&QPushButton::clicked,&dialog,[&] {
@@ -1117,6 +1151,19 @@ void openAutoModeration(QWidget *parent,
         status->setText(save(*s)?uiText("Auto-reply rules saved."):uiText("Unable to save rules."));
     });
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    const auto updateAvailability = [&] {
+        const bool available = !channels.isEmpty() && s->healthy;
+        saveButton->setEnabled(available);
+        tabs->setEnabled(available || commands || !eventChannels.isEmpty());
+        for (int index = 0; index < tabs->count(); ++index)
+        {
+            const auto *page = tabs->widget(index);
+            tabs->setTabEnabled(index, page == commands ||
+                (page == eventReplies ? !eventChannels.isEmpty() : available));
+        }
+        enabled->setEnabled(available);
+        dryRun->setEnabled(available);
+    };
     QTimer tick(&dialog);tick.setInterval(1000);
     QObject::connect(&tick,&QTimer::timeout,&dialog,[&] {
         if(activeUid()!=uid){dialog.reject();return;}
@@ -1125,34 +1172,44 @@ void openAutoModeration(QWidget *parent,
             auto tc=std::dynamic_pointer_cast<TwitchChannel>(getApp()->getTwitch()->getChannelOrEmpty(selected));
             if(!tc || !permittedAutoModeration(*tc)){dialog.reject();return;}
         }
+        const auto nextEvents = eventRooms();
+        if (nextEvents != eventChannels)
+        {
+            eventChannels = nextEvents;
+            eventReplies->setRooms(eventChannels);
+            updateAvailability();
+        }
         if(tabs->currentWidget()==historyPage->parentWidget())showHistory();
     });tick.start();
     if(!channels.isEmpty())load(channels.first());
     else status->setText(uiText("No verified moderator channels are currently available."));
-    saveButton->setEnabled(!channels.isEmpty() && s->healthy);
-    tabs->setEnabled((!channels.isEmpty() && s->healthy) || commands);
-    if (commands)
+    updateAvailability();
+    if (channels.isEmpty() || !s->healthy)
     {
-        for (int index=0;index<tabs->count();++index)
-            if (tabs->widget(index)!=commands)
-                tabs->setTabEnabled(index,!channels.isEmpty() && s->healthy);
-        if (channels.isEmpty() || !s->healthy) tabs->setCurrentWidget(commands);
+        if (commands)
+            tabs->setCurrentWidget(commands);
+        else if (!eventChannels.isEmpty())
+            tabs->setCurrentWidget(eventReplies);
     }
-    enabled->setEnabled(!channels.isEmpty() && s->healthy);dryRun->setEnabled(enabled->isEnabled());
     if(!s->healthy)status->setText(uiText("Moderation data could not be read or saved. Actions are disabled."));
     installMoltorinoDialogTheme(&dialog,[&] {
         auto *t=getTheme();
         dialog.setStyleSheet(QStringLiteral(R"(
 QDialog, QTabWidget::pane, QTableWidget { background:%1; color:%2; }
 QScrollArea#AutoModerationScroll, QWidget#AutoModerationContent,
-QScrollArea#RepeatCommandEditorScroll, QWidget#RepeatCommandEditor { background:%1; border:0; }
+QScrollArea#RepeatCommandEditorScroll, QWidget#RepeatCommandEditor,
+QScrollArea#EventReplyEditorScroll, QWidget#EventReplyEditor { background:%1; border:0; }
 QScrollBar:vertical { background:transparent; width:9px; margin:0; }
 QScrollBar::handle:vertical { background:%4; border-radius:4px; min-height:24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
 QLabel, QCheckBox { background:transparent; color:%2; }
-QLabel#MutedText, QLabel#AutoModerationStatus { color:%5; }
+QLabel#MutedText, QLabel#AutoModerationStatus, QLabel#EventReplyStatus { color:%5; }
+QLabel#EventReplyPreview { background:%3; border:1px solid %4; border-radius:6px; padding:6px 8px; }
 QTableWidget { border:1px solid %4; border-radius:6px; alternate-background-color:%3; }
+QListWidget#EventReplyRules { background:%1; color:%2; border:1px solid %4; border-radius:6px; }
+QListWidget#EventReplyRules::item { padding:6px 8px; }
+QListWidget#EventReplyRules::item:selected { background:%3; color:%2; }
 QHeaderView::section { background:%3; color:%2; padding:6px; border:0; border-bottom:1px solid %4; }
 QTableWidget::item { padding:4px; }
 QTableWidget::item:selected { background:%3; color:%2; }
@@ -1160,7 +1217,7 @@ QTabBar::tab { background:transparent;color:%5;padding:7px 14px; }
 QTabBar::tab:selected { color:%2; border-bottom:2px solid %6; }
 QPushButton, QLineEdit, QComboBox, QSpinBox, QPlainTextEdit { background:%3;color:%2;border:1px solid %4;border-radius:5px;padding:5px 8px; }
 QPushButton:hover, QComboBox:focus, QSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus { border-color:%6; }
-QPushButton#SaveRules, QPushButton#RepeatCommandSave { background:%6;color:%1; }
+QPushButton#SaveRules, QPushButton#RepeatCommandSave, QPushButton#EventReplySave { background:%6;color:%1; }
 )").arg(t->messages.backgrounds.regular.name(),t->messages.textColors.regular.name(),
             t->messages.backgrounds.alternate.name(),t->tabs.dividerLine.name(),
             t->messages.textColors.system.name(),t->tabs.selected.line.regular.name()));

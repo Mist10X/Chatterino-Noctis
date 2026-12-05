@@ -1,0 +1,77 @@
+#pragma once
+
+#include "widgets/helper/PublicBanBatchQueue.hpp"
+
+#include <QCache>
+#include <QElapsedTimer>
+#include <QHash>
+#include <QList>
+#include <QObject>
+#include <QPointer>
+#include <QStringList>
+#include <QTimer>
+
+#include <optional>
+
+class QWidget;
+
+namespace chatterino {
+
+class PublicBanMarkers final : public QObject
+{
+public:
+    explicit PublicBanMarkers(QObject *parent);
+
+    // Refresh the scope once before evaluating a viewport of authors.
+    bool updateSession();
+    std::optional<qint64> cachedCount(const QString &uid) const;
+    qint64 markerCount(const QString &uid) const;
+    std::optional<qint64> requestCount(const QString &uid);
+    void setVisibleAuthors(QWidget *view, QStringList authors);
+    bool reviewed(const QString &uid) const;
+    void markReviewed(const QString &uid);
+
+private:
+    friend struct PublicBanMarkersTestAccess;
+
+    struct Result {
+        qint64 count;
+        qint64 unresolvedChannelCount;
+        qint64 expires;
+    };
+
+    struct Viewport {
+        QPointer<QWidget> view;
+        QStringList authors;
+    };
+
+    void pump();
+    void pumpOnDemand();
+    void pumpVisible();
+    void saveCount(const QString &uid, qint64 count, qint64 unresolvedChannelCount);
+    void queueRelayout();
+    QString reviewsPath() const;
+
+    QString account_;
+    QByteArray installation_;
+    std::optional<quint64> generation_;
+    quint64 scope_ = 0;
+    QStringList reviewed_;
+    QCache<QString, Result> results_{4096};
+    QCache<QString, qint64> manualRetry_{128};
+    QString manualInFlight_;
+    QStringList batchInFlight_;
+    QHash<QWidget *, Viewport> viewports_;
+    PublicBanBatchQueue visibleQueue_;
+    QList<QString> onDemand_;
+    QElapsedTimer clock_;
+    qint64 backgroundRetryAt_ = 0;
+    qint64 backgroundBackoff_ = 0;
+    QTimer timer_;
+    QTimer dispatch_;
+    QTimer relayout_;
+};
+
+PublicBanMarkers &publicBanMarkers();
+
+}  // namespace chatterino

@@ -188,7 +188,7 @@
                     "tooltip": "",
                     "trailingSpace": true,
                     "type": "MentionElement",
-                    "userColor": "Text",
+                    "userColor": "Link",
                     "userLoginName": "UserChatter",
                     "words": [
                         "UserChatter"

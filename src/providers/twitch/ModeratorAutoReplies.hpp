@@ -1,6 +1,7 @@
 #pragma once
 
 #include <IrcTagsRef>
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -11,6 +12,7 @@ class QWidget;
 namespace chatterino {
 class TwitchChannel;
 namespace moderator { struct Policy; }
+namespace eventreply { struct Event; }
 
 // The public host is separate from the owner's unrestricted Personal tool.
 class ModeratorAutoReplies final : public QObject {
@@ -22,10 +24,12 @@ public:
     bool hasChannelAccess() const;
     bool canAutomoderate(TwitchChannel &channel) const;
     QStringList channels() const;
+    QHash<QString, QString> verifiedRooms() const;
     void open(QWidget *parent);
     void maybeReply(TwitchChannel &channel, Communi::TagsRef tags,
                     const QString &text);
     void observeStream(TwitchChannel &channel);
+    void observeEvent(TwitchChannel &channel, const eventreply::Event &event);
     pajlada::Signals::NoArgSignal changed;
 private:
 #ifdef CHATTERINO_WITH_TESTS
@@ -37,6 +41,10 @@ private:
                           unsigned senderMask = 1, const QString &reply = QStringLiteral("fixture answer"),
                           bool allWords = false, int cooldownSeconds = 5);
     void reloadFixtureRules();
+    void configureFixtureAccess(bool hasDecision, bool installationBlocked = false,
+                                const QStringList &revokedTwitchIds = {});
+    void refreshFixtureAccess();
+    void changeFixtureParticipation(bool participating);
 #endif
     explicit ModeratorAutoReplies(QObject *parent);
     struct Impl;

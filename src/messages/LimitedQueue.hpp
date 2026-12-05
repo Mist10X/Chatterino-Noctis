@@ -176,6 +176,22 @@ public:
         return full;
     }
 
+    // A live append after the caller's snapshot must stay after its history.
+    bool pushBackIfLast(const T &expectedLast, const std::vector<T> &items)
+    {
+        std::unique_lock lock(this->mutex_);
+        if (this->buffer_.empty() || this->buffer_.back() != expectedLast)
+        {
+            return false;
+        }
+        this->reserveFor(items.size());
+        for (const auto &item : items)
+        {
+            this->buffer_.push_back(item);
+        }
+        return true;
+    }
+
     void pushFrontWhile(auto &&next)
     {
         std::unique_lock lock(this->mutex_);

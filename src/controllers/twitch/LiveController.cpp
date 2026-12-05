@@ -9,6 +9,7 @@
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "singletons/WindowManager.hpp"
+#include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "util/Helpers.hpp"
 
@@ -114,6 +115,7 @@ void TwitchLiveController::add(const std::shared_ptr<TwitchChannel> &newChannel)
 
     const auto channelID = newChannel->roomId();
     assert(!channelID.isEmpty());
+    categorytracker::latest(channelID);
 
     {
         std::unique_lock lock(this->channelsMutex);

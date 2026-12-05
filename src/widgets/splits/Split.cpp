@@ -2403,10 +2403,7 @@ void Split::updateStreamEndNotice()
 {
     const auto channel = this->getSelectedChannel();
     const auto *twitch = dynamic_cast<TwitchChannel *>(channel.get());
-    const auto data = twitch && !twitch->isLive()
-        ? ChannelStats::get(channel->getName(), twitch->isAnonymous())
-        : ChannelStatsData{};
-    if (!data.streamEnded.isValid() || data.endNoticeDismissed)
+    if (!twitch || !ChannelStats::hasEndNotice(*twitch))
     {
         if (this->streamEndNotice_)
         {
@@ -2434,20 +2431,19 @@ void Split::updateStreamEndNotice()
         layout->addWidget(action, 0, Qt::AlignVCenter);
         layout->addWidget(close, 0, Qt::AlignVCenter);
         this->vbox_->insertWidget(this->vbox_->indexOf(this->input_), notice);
-        QObject::connect(close, &QPushButton::clicked, this, [this] {
+        const auto dismiss = [this](bool openStatistics) {
             const auto selected = this->getSelectedChannel();
-            if (const auto *tc = dynamic_cast<TwitchChannel *>(selected.get()))
+            auto *tc = dynamic_cast<TwitchChannel *>(selected.get());
+            if (tc && ChannelStats::dismissEndNotice(*tc) && openStatistics)
             {
-                ChannelStats::dismissEndNotice(tc->getName(), tc->isAnonymous());
+                showStreamStatsDialog(this->window(), tc->getName(),
+                                      tc->isAnonymous());
             }
-        });
-        QObject::connect(action, &QPushButton::clicked, this, [this] {
-            const auto selected = this->getSelectedChannel();
-            if (const auto *tc = dynamic_cast<TwitchChannel *>(selected.get()))
-            {
-                showStreamStatsDialog(this->window(), tc->getName(), tc->isAnonymous());
-            }
-        });
+        };
+        QObject::connect(close, &QPushButton::clicked, this,
+                         [dismiss] { dismiss(false); });
+        QObject::connect(action, &QPushButton::clicked, this,
+                         [dismiss] { dismiss(true); });
         const auto restyle = [this, notice, layout, title, action, close] {
             const auto scale = this->scale();
             const auto accent = this->theme->accent;
@@ -3035,6 +3031,7 @@ void Split::setFilters(const QList<QUuid> ids)
 {
     this->view_->setFilters(ids);
     this->header_->updateChannelText();
+    this->actionRequested.invoke(Action::RefreshTab);
 }
 
 QList<QUuid> Split::getFilters() const

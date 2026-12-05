@@ -30,9 +30,13 @@ enum class HighlightState {
     NewMessage,
 };
 
+struct Message;
+using MessagePtr = std::shared_ptr<const Message>;
+
 struct TabHighlight {
     HighlightState state = HighlightState::None;
     std::shared_ptr<QColor> color;
+    MessagePtr message;
 };
 
 inline constexpr Qt::KeyboardModifiers SHOW_SPLIT_OVERLAY_MODIFIERS =
@@ -49,9 +53,6 @@ std::weak_ptr<T> weakOf(T *element)
 {
     return element->shared_from_this();
 }
-
-struct Message;
-using MessagePtr = std::shared_ptr<const Message>;
 
 enum class CopyMode {
     Everything,

@@ -66,6 +66,10 @@
 #    include "widgets/helper/ChannelAvatarLabel.hpp"
 #    include "widgets/Notebook.hpp"
 #    include "messages/layouts/MessageLayoutElement.hpp"
+#    include "messages/layouts/MessageLayout.hpp"
+#    include "messages/layouts/BanHistoryMarker.hpp"
+#    include "widgets/helper/PublicBanBatchQueue.hpp"
+#    include "widgets/helper/PublicBanMarkers.hpp"
 #    include "widgets/TooltipWidget.hpp"
 #    include <QHoverEvent>
 #    include <QGraphicsOpacityEffect>
@@ -86,7 +90,11 @@
 #    include "singletons/Settings.hpp"
 #endif
 #include "widgets/helper/ChannelView.hpp"
+#include "widgets/helper/PinnedMessageBanner.hpp"
 #include "widgets/helper/CornerBanners.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "widgets/helper/PublicBanHistoryWidget.hpp"
+#endif
 #include "widgets/Label.hpp"
 #include "widgets/splits/Split.hpp"
 
@@ -94,6 +102,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include "singletons/Paths.hpp"
 #include <QElapsedTimer>
@@ -134,6 +143,7 @@
 #include <QStyleFactory>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTextBrowser>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -152,6 +162,26 @@
 
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
 namespace chatterino {
+#ifdef NOCTIS_PUBLIC_RELAY
+struct PublicBanMarkersTestAccess {
+    static bool resolvedHistoryHidesBadge()
+    {
+        PublicBanMarkers markers(nullptr);
+        const QString uid = QStringLiteral("121212");
+        markers.saveCount(uid, 3, 0);
+        if (markers.markerCount(uid) != 0 || markers.cachedCount(uid) != 3 ||
+            markers.relayout_.isActive())
+            return false;
+        markers.saveCount(uid, 3, 1);
+        if (markers.markerCount(uid) != 3 || !markers.relayout_.isActive())
+            return false;
+        markers.relayout_.stop();
+        markers.saveCount(uid, 3, 0);
+        return markers.markerCount(uid) == 0 && markers.cachedCount(uid) == 3 &&
+               markers.relayout_.isActive();
+    }
+};
+#endif
 struct EmotePickerPreviewCheck {
     static bool run(const QString &path)
     {
@@ -347,6 +377,11 @@ struct EmotePickerPreviewCheck {
         const auto *more = split.findChild<QLabel *>("PinnedMessageMore");
         const bool pinAligned = pinner && more && more->isVisible() &&
             std::abs(pinner->geometry().center().y() - more->geometry().center().y()) <= 1;
+        auto *pinBanner = split.findChild<PinnedMessageBanner *>();
+        const auto *pinView = pinBanner ? pinBanner->findChild<ChannelView *>() : nullptr;
+        const bool pinBadgePolicy = pinView && !pinView->showsBanHistoryMarkers() &&
+                                    split.getChannelView().showsBanHistoryMarkers();
+        std::fprintf(stderr, "pinned preview ban markers suppressed=%d\n", pinBadgePolicy);
         split.grab().save(path + ".pin.png");
         split.getChannelView().pause(PauseReason::Mouse);
         split.grab().save(path + ".modes.png");
@@ -431,7 +466,7 @@ struct EmotePickerPreviewCheck {
         std::fprintf(stderr, "emote picker title=%d search-style=%d compact=%d tab=%d/%d insertion=%d/%d search=%d/%d pause=%d room-modes=%d\n",
                      title, searchStyle, compact, animated, finished, selection, selectionFinished, search, restored, paused, roomModes);
         return title && searchStyle && compact && animated && finished && selection && selectionFinished && search && restored && paused && roomModes &&
-            favouritesLocalized && componentLocalized && pinAligned && bannerTitles && resizedBanners &&
+            favouritesLocalized && componentLocalized && pinAligned && pinBadgePolicy && bannerTitles && resizedBanners &&
             lateCatalog && selectorStyled && tabFocus;
     }
 };
@@ -1191,6 +1226,7 @@ int main(int argc, char **argv)
         {{QStringLiteral("whats-new-sizing-check")},
          QStringLiteral("Check update notes sizing and placement with a fixture release note")},
         {{QStringLiteral("moderation-workspace-check")}, QStringLiteral("Check the Mods moderation workspace without network access")},
+        {{QStringLiteral("usercard-profile-links-check")}, QStringLiteral("Check Twitch name, stream link and ban database access in the usercard")},
         {{QStringLiteral("stats-demo")},
          QStringLiteral("Check stream statistics and render an offline fixture")},
         {{QStringLiteral("own-timeout-checks")},
@@ -1279,6 +1315,313 @@ int main(int argc, char **argv)
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
     installMenuStyle();
     noctistooltip::install();
+    if (parser.isSet(QStringLiteral("usercard-profile-links-check")))
+    {
+        Split split(nullptr);
+        UserInfoPopup card(false, &split, true);
+        card.setAttribute(Qt::WA_DeleteOnClose, false);
+        card.setAttribute(Qt::WA_DontShowOnScreen);
+        card.setOverrideScale(parser.value(QStringLiteral("scale")).toFloat());
+        UserInfoPreviewData data;
+        data.userId = "4242";
+        data.login = "PotatBotat";
+        data.displayName = QStringLiteral("PotatBotat (別名)");
+        data.messages = std::make_shared<Channel>("context_fixture", Channel::Type::None);
+        card.setOfflinePreviewData(data);
+        card.show();
+        QApplication::processEvents();
+
+        auto *name = card.findChild<QWidget *>("UsercardPrimaryName");
+        auto *alias = card.findChild<QWidget *>("UsercardLocalizedName");
+        auto *live = card.findChild<QToolButton *>("UsercardWatchLive");
+        auto *bans = dynamic_cast<LabelButton *>(
+            card.findChild<QWidget *>("UsercardBansToggle"));
+        auto *tabs = card.findChild<QTabWidget *>("UsercardContent");
+        auto *banPage = card.findChild<QWidget *>("UsercardBanHistory");
+        auto *banText = card.findChild<QLabel *>("UsercardBanAccessStatus");
+        auto *header = card.findChild<QWidget *>("UsercardMessagesHeader");
+        auto *headerTitle = card.findChild<QLabel *>("UsercardMessagesHeading");
+        auto *headingChannel = card.findChild<QLabel *>("UsercardHeadingChannel");
+        auto *roles = card.findChild<QWidget *>("UsercardRolesToggle");
+        auto *messages = card.findChild<QWidget *>("UsercardMessages");
+        if (!name || !alias || !live || !bans || !tabs || !banPage || !banText ||
+            !header || !headerTitle || !headingChannel || !roles || !messages)
+        {
+            return 60;
+        }
+
+        QJsonArray checks;
+        bool ok = true;
+        const auto check = [&](QString label, bool passed) {
+            checks.append(QJsonObject{{"name", label}, {"ok", passed}});
+            ok &= passed;
+        };
+        check("Twitch keeps the login and shows the localized caption separately",
+              name->property("copy-text").toString() == data.login &&
+                  alias->isVisible() &&
+                  alias->property("copy-text").toString() == QStringLiteral("別名"));
+        data.displayName = QStringLiteral("potatbotat");
+        card.setOfflinePreviewData(data);
+        check("Case-only nickname changes do not leave a second line", alias->isHidden());
+        check("The live link starts hidden", live->isHidden());
+        app.settings.showUsercardLiveViewerCount = false;
+        UserInfoPopupTestAccess::setLive(card, 1234);
+        QApplication::processEvents();
+        check("The live label fits next to the primary name",
+              live->isVisible() && live->text() == uiText("Live") &&
+                  live->width() >= live->sizeHint().width() &&
+                  live->mapTo(&card, QPoint{}).x() > name->mapTo(&card, name->rect().topRight()).x());
+        class CaptureStreamUrl final : public QTextBrowser
+        {
+        public:
+            QUrl opened;
+        private:
+            void doSetSource(const QUrl &url, QTextDocument::ResourceType) override
+            {
+                this->opened = url;
+            }
+        } capture;
+        app.settings.openLinksIncognito = false;
+        QDesktopServices::setUrlHandler(QStringLiteral("https"), &capture, "setSource");
+        live->click();
+        QDesktopServices::unsetUrlHandler(QStringLiteral("https"));
+        check("The live button opens the displayed user's stream",
+              capture.opened == QUrl(QStringLiteral("https://www.twitch.tv/potatbotat")));
+        app.settings.showUsercardLiveViewerCount = true;
+        UserInfoPopupTestAccess::setLive(card, 1234);
+        QApplication::processEvents();
+        check("The live button shows the optional viewer count",
+              live->text().startsWith(uiText("Live") + QStringLiteral(" · ")) &&
+                  live->width() >= live->sizeHint().width());
+        UserInfoPopupTestAccess::setLive(card, 0);
+        check("The live button is removed when the user goes offline", live->isHidden());
+
+        check("The profile name has no ban marker",
+              !name->findChild<QLabel *>("UsercardBanIndicator"));
+#ifdef NOCTIS_PUBLIC_RELAY
+        check("Resolved histories keep the total but only an unresolved channel shows the marker",
+              PublicBanMarkersTestAccess::resolvedHistoryHidesBadge());
+        auto author = std::make_shared<Message>();
+        author->userID = QStringLiteral("121212");
+        author->loginName = QStringLiteral("badge_fixture");
+        auto authorName = std::make_unique<TextElement>(author->loginName, MessageElementFlag::Username);
+        authorName->setLink({Link::UserInfo, author->loginName});
+        author->elements.push_back(std::move(authorName));
+        author->elements.push_back(std::make_unique<TextElement>(
+            QStringLiteral("wrapped chat message ").repeated(24), MessageElementFlag::Text));
+        MessageLayout chatMessage(author);
+        const MessageColors colors{};
+        MessageLayoutContext ctx{.messageColors = colors,
+            .flags = {MessageElementFlag::Username, MessageElementFlag::Text},
+            .width = 320, .scale = 1.25F, .message = *author};
+        const auto findBanMarker = [&]() -> const MessageLayoutElement * {
+            for (int y = 0; y < chatMessage.getHeight(); ++y)
+                for (int x = ctx.width - 80; x < ctx.width; ++x)
+                    if (const auto *element = chatMessage.getElementAt({double(x), double(y)});
+                        element && element->getLink().type == Link::BanHistory)
+                        return element;
+            return nullptr;
+        };
+        chatMessage.layout(ctx, false);
+        check("Unconfirmed bans leave the chat row clear", !findBanMarker());
+        chatMessage.setBanHistoryMarker(3);
+        chatMessage.layout(ctx, false);
+        const auto *marker = findBanMarker();
+        const qreal withCount = marker ? marker->getRect().width() : 0;
+        check("The warning is clickable beside the last line of a long message",
+              marker && marker->getLink().value == author->userID &&
+                  marker->getRect().left() > ctx.width - 60 &&
+                  marker->getRect().right() < ctx.width &&
+                  marker->getRect().center().y() > chatMessage.getHeight() - 24);
+        chatMessage.setBanHistoryMarker(3, true);
+        chatMessage.layout(ctx, false);
+        marker = findBanMarker();
+        check("Review leaves a smaller clickable triangle at the same edge",
+              marker && marker->getRect().width() < withCount &&
+                  marker->getRect().right() > ctx.width - 10 &&
+                  BanHistoryMarker::label(3, true).isEmpty());
+        check("Large unread totals keep the marker compact",
+              BanHistoryMarker::label(1000, false) == QStringLiteral("999+"));
+
+        PublicBanBatchQueue pendingAuthors;
+        QStringList authors;
+        for (int id = 100; id < 135; ++id)
+            authors.append(QString::number(id));
+        authors.prepend(QStringLiteral("100"));
+        const auto firstBatch = pendingAuthors.take(authors, 0, 16);
+        check("The first viewport sends a full batch of unique visible authors",
+              firstBatch == authors.mid(1, 16));
+        authors = authors.mid(17);
+        authors.removeFirst();  // This author scrolled out before the request.
+        authors.prepend(QStringLiteral("999"));
+        const auto secondBatch = pendingAuthors.take(authors, 160, 16);
+        check("Queued visible authors keep priority and scrolled-out authors are skipped",
+              secondBatch == authors.mid(1, 16));
+        authors = authors.mid(17);
+        authors.append(QStringLiteral("999"));
+        check("An exhausted background burst waits for credit and then serves the older author",
+              pendingAuthors.take(authors, 2499, 16).isEmpty() &&
+                  pendingAuthors.take(authors, 2500, 16) == QStringList{QStringLiteral("133")});
+#endif
+
+        // Activate the page in an isolated signed-out profile. Application
+        // state and real transport remain unchanged by the fixture.
+        check("The ban page begins empty and does not have the old aggregate block",
+              tabs->currentWidget() == messages && banText->text().isEmpty() &&
+                  !banPage->findChild<QWidget *>("UsercardBanSummaryChannels") &&
+                  !card.findChild<QWidget *>("UsercardOpenBanSummary"));
+        UserInfoPopupTestAccess::enableBanNavigation(card, tabs->indexOf(banPage));
+        QApplication::processEvents();
+        const auto rectInHeader = [header](const QWidget *widget) {
+            return QRect(widget->mapTo(header, QPoint{}), widget->size());
+        };
+        const auto bansRect = rectInHeader(bans);
+        const auto rolesRect = rectInHeader(roles);
+        const auto channelRect = rectInHeader(headingChannel);
+        check("Bans sits after the channel heading and before Roles, within the header",
+              bans->isVisible() && bans->text() == uiText("Bans") &&
+                  headingChannel->isVisible() && header->rect().contains(bansRect) &&
+                  header->rect().contains(rolesRect) && bansRect.right() < rolesRect.left() &&
+                  (bansRect.left() > channelRect.right() || bansRect.top() > channelRect.bottom()));
+        Q_EMIT bans->leftClicked();
+        QApplication::processEvents();
+        check("The test database opens on demand and signed-out users get a clear message",
+              tabs->currentWidget() == banPage && !bans->isVisible() &&
+                  headerTitle->text() == uiText("Bans") &&
+                  banText->text() == uiText("Sign in to Twitch to view the ban database."));
+        if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
+            card.grab().save(screenshot);
+#ifdef NOCTIS_PUBLIC_RELAY
+        auto *history = static_cast<PublicBanHistoryWidget *>(banPage);
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        using BanStatus = noctis::PublicBanHistoryStatus;
+        history->setAccessStatus({});
+        UserInfoPopupTestAccess::setBanCount(card, 0);
+        check("A confirmed zero appears in the Bans heading",
+              headerTitle->text() == uiText("Total bans: %1").arg(QStringLiteral("0")));
+        UserInfoPopupTestAccess::setBanCount(card, 11);
+        history->appendRows({
+            {now, QStringLiteral("ban_channel"), BanStatus::Unresolved, {}, {}, false},
+            {now - 1000, QStringLiteral("automod_channel"), BanStatus::Unbanned,
+             now, QStringLiteral("held text must stay hidden"), true},
+        }, false);
+        history->setMore(uiText("Show more bans"), true);
+        QApplication::processEvents();
+        const auto rows = history->findChildren<QWidget *>("UsercardBanHistoryCard");
+        check("The exact count remains eleven when only two bans are displayed",
+              rows.size() == 2 &&
+                  headerTitle->text() == uiText("Total bans: %1").arg(QStringLiteral("11")));
+        const auto messagesBefore = history->findChildren<QLabel *>("UsercardBanContext");
+        const auto statuses = history->findChildren<QLabel *>("UsercardBanEnd");
+        check("Ban cards show timestamps, channel avatars and distinct observed statuses",
+              rows.size() == 2 && !rows[0]->property("resolvedBan").toBool() &&
+                  rows[1]->property("resolvedBan").toBool() &&
+                  history->findChildren<QLabel *>("UsercardBanTime").size() == 2 &&
+                  history->findChildren<QLabel *>("ChannelIdentityAvatar").size() == 2 &&
+                  statuses.size() == 1 && statuses.front()->text().startsWith(uiText("Unban observed")));
+        check("An AutoMod ban never shows its held message",
+              messagesBefore.size() == 2 &&
+                  messagesBefore[0]->text() == uiText("Message unavailable") &&
+                  messagesBefore[1]->text() == uiText("Ban after AutoMod"));
+        const auto banTime = history->findChildren<QLabel *>("UsercardBanTime");
+        const auto *banChannel = history->findChild<QLabel *>("UsercardBanChannel");
+        check("Channel, context, status and timestamp share the archive-style semibold font",
+              banChannel && banTime.size() == 2 && messagesBefore.size() == 2 && statuses.size() == 1 &&
+                  messagesBefore.front()->font().weight() >= QFont::DemiBold &&
+                  banTime.front()->font() == messagesBefore.front()->font() &&
+                  statuses.front()->font() == messagesBefore.front()->font() &&
+                  banChannel->font() == messagesBefore.front()->font());
+        check("Additional ban pages have a dedicated action",
+              history->moreButton()->isVisible() && history->moreButton()->isEnabled());
+        if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
+            card.grab().save(screenshot + QStringLiteral(".history.png"));
+        const auto longContext = QStringLiteral("A public message with context. ").repeated(17).trimmed();
+        history->appendRows({
+            {now - 2000, QStringLiteral("return_channel"), BanStatus::Returned, now,
+             longContext, false},
+        }, false);
+        QApplication::processEvents();
+        const auto contexts = history->findChildren<QLabel *>("UsercardBanContext");
+        check("Later pages keep previous bans and display preceding messages verbatim",
+              contexts.size() == 3 && contexts.back()->text() == longContext &&
+                  contexts.back()->textFormat() == Qt::PlainText);
+        auto *historyScroll = history->findChild<QScrollArea *>("UsercardBanScroll");
+        const auto scrollWithThreeCards =
+            historyScroll ? historyScroll->verticalScrollBar()->maximum() : -1;
+        // The compact type can fit three cards at 100%. Add another ordinary
+        // ban to exercise scrolling separately from text wrapping.
+        history->appendRows({
+            {now - 3000, QStringLiteral("previous_channel"), BanStatus::Superseded,
+             now, QStringLiteral("Earlier public message"), false},
+        }, false);
+        QApplication::processEvents();
+        const auto badGeometry = [&] {
+            QJsonArray bad;
+            const auto allCards = history->findChildren<QWidget *>("UsercardBanHistoryCard");
+            for (const auto *row : allCards)
+            {
+                for (const auto *label : row->findChildren<QLabel *>())
+                {
+                    if (label->text().isEmpty())
+                        continue;
+                    const int height = label->wordWrap()
+                        ? label->heightForWidth(label->width())
+                        : label->sizeHint().height();
+                    const QRect actual(label->mapTo(row, QPoint{}), label->size());
+                    if (actual.height() < height || !row->rect().contains(actual))
+                        bad.append(QJsonObject{{"label", label->objectName()},
+                                               {"width", actual.width()}, {"height", actual.height()},
+                                               {"y", actual.y()}, {"requiredHeight", height},
+                                               {"rowHeight", row->height()}});
+                }
+            }
+            return bad;
+        };
+        // Adding a page posts another layout request to the scroll viewport.
+        // Measure the resulting geometry once that request has been handled.
+        const bool geometryFits = publiclogchecks::waitUntil([&] {
+            return historyScroll && historyScroll->verticalScrollBar()->maximum() > 0 &&
+                   history->findChildren<QWidget *>("UsercardBanHistoryCard").size() == 4 &&
+                   badGeometry().isEmpty();
+        }, 500);
+        check("Cards keep wrapped text inside its bounds and scroll instead of clipping it",
+              geometryFits);
+        {
+            auto metrics = checks.last().toObject();
+            metrics["scrollWithThreeCards"] = scrollWithThreeCards;
+            metrics["scrollWithFourCards"] =
+                historyScroll ? historyScroll->verticalScrollBar()->maximum() : -1;
+            if (!geometryFits)
+                metrics["clippedLabels"] = badGeometry();
+            checks.replace(checks.size() - 1, metrics);
+        }
+        if (historyScroll && contexts.size() == 3)
+        {
+            historyScroll->ensureWidgetVisible(contexts.back(), 0, 0);
+            QApplication::processEvents();
+            if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
+                card.grab().save(screenshot + QStringLiteral(".overflow.png"));
+        }
+#endif
+        auto *back = card.findChild<QWidget *>("UsercardMessagesToggle");
+        check("Messages can be reopened from the ban history",
+              back && QMetaObject::invokeMethod(back, "leftClicked") &&
+                  tabs->currentWidget() == messages);
+#ifdef NOCTIS_PUBLIC_RELAY
+        check("Leaving history clears only the rows and keeps the count for the same card",
+              history->findChildren<QWidget *>("UsercardBanHistoryCard").empty());
+        data.userId = QStringLiteral("4949");
+        data.login = QStringLiteral("another_user");
+        card.setOfflinePreviewData(data);
+        check("The new card does not show the previous total",
+              !headerTitle->text().startsWith(uiText("Total bans: %1").arg(QStringLiteral("11"))));
+#endif
+        QFile report(parser.value(QStringLiteral("report")));
+        if (!report.open(QIODevice::WriteOnly))
+            return 61;
+        report.write(QJsonDocument(checks).toJson());
+        return ok ? 0 : 62;
+    }
     if (parser.isSet(QStringLiteral("whats-new-sizing-check")))
     {
         widgets::installInitialDialogSizing(qapp);
@@ -1288,18 +1631,131 @@ int main(int argc, char **argv)
         parent.setGeometry(QRect(area.topLeft() + QPoint(25, 30), area.size() / 2));
         parent.show();
         QApplication::processEvents();
+        QJsonArray checks;
+        const auto check = [&checks](const char *name, bool ok) {
+            checks.append(QJsonObject{{"name", QString::fromLatin1(name)}, {"ok", ok}});
+            return ok;
+        };
+        if (scenario == u"b" || scenario == u"empty")
+        {
+            bool continued = false;
+            QElapsedTimer clock;
+            clock.start();
+            showNoctisServerUpgradeNotice(&parent, "2.1.7", "2.1.8",
+                                          [&] { continued = true; });
+            QApplication::processEvents();
+            auto *notice = parent.findChild<QDialog *>("NoctisServerAccessUpgrade");
+            auto *proceed = notice ? notice->findChild<QPushButton *>("NoctisContinueAfterServerNotice") : nullptr;
+            auto *access = notice ? notice->findChild<QPushButton *>("NoctisOpenServerAccess") : nullptr;
+            auto *toggle = notice ? notice->findChild<QPushButton *>("NoctisToggleServerData") : nullptr;
+            auto *scroll = notice ? notice->findChild<QScrollArea *>() : nullptr;
+            if (!notice || !proceed || !access || !toggle || !scroll)
+                return 25;
+            bool ok = check("the access notice is a separate modal window within the work area",
+                            notice->isModal() && area.contains(notice->frameGeometry()) &&
+                                !parent.findChild<QDialog *>("NoctisWhatsNew"));
+            const auto disclosures = notice->findChildren<QLabel *>("NoctisServerDataDetail");
+            auto *accessTitle = notice->findChild<QLabel *>("NoctisServerAccessTitle");
+            const auto labels = notice->findChildren<QLabel *>();
+            const auto shows = [&labels](const char *key) {
+                return std::ranges::any_of(labels, [key](const auto *label) {
+                    return label->isVisible() && label->text() == uiText(key);
+                });
+            };
+            ok &= check("the notice separates the ban test, offline auto-replies and data",
+                        accessTitle && accessTitle->text() == uiText("Access to Noctis Server") &&
+                            shows("Ban database (test)") && shows("Auto-replies") &&
+                            shows("You need server approval and Twitch moderation rights. After approval, auto-replies keep working during server outages.") &&
+                            shows("Your data"));
+            const int compactHeight = notice->height();
+            ok &= check("the initial notice fits without scrolling",
+                        scroll->verticalScrollBar()->maximum() == 0 &&
+                            std::ranges::all_of(disclosures, [](const auto *label) {
+                                return !label->isVisible();
+                            }));
+            ok &= check("both actions start disabled",
+                        !proceed->isEnabled() && !access->isEnabled());
+            toggle->click();
+            QApplication::processEvents();
+            const auto expandedFrame = notice->frameGeometry();
+            ok &= check("the disclosure opens in the same window and stays on screen",
+                        disclosures.size() == 4 && notice->height() > compactHeight &&
+                            area.contains(expandedFrame) &&
+                            shows("Access request") && shows("Lookups and updates") &&
+                            shows("Link and image previews") && shows("Connection") &&
+                            std::ranges::all_of(disclosures, [](const auto *label) {
+                                return label->isVisible() && label->wordWrap() && !label->text().isEmpty();
+                            }));
+            if (!disclosures.isEmpty())
+            {
+                scroll->ensureWidgetVisible(disclosures.back(), 0, 0);
+                auto *last = disclosures.back();
+                ok &= check("the end of the disclosure and the footer are reachable",
+                            scroll->viewport()->rect().contains(
+                                QRect(last->mapTo(scroll->viewport(), QPoint{}), last->size())) &&
+                                notice->rect().contains(QRect(proceed->mapTo(notice, QPoint{}), proceed->size())));
+                notice->grab().save(parser.value(QStringLiteral("screenshot")) + ".details.png");
+            }
+            toggle->click();
+            QApplication::processEvents();
+            ok &= check("hiding the disclosure restores compact height and clears scrolling",
+                        notice->height() == compactHeight &&
+                            scroll->verticalScrollBar()->maximum() == 0);
+            notice->reject();
+            ok &= check("Escape and window close cannot dismiss the notice early",
+                        !notice->close() && notice->isVisible() && !continued);
+            const bool enabled = publiclogchecks::waitUntil([&] {
+                return proceed->isEnabled() && access->isEnabled();
+            }, 6500);
+            ok &= check("the actions unlock after five seconds", enabled && clock.elapsed() >= 5000);
+            notice->grab().save(parser.value(QStringLiteral("screenshot")));
+            if (scenario == u"b")
+            {
+                access->click();
+                auto *request = parent.findChild<QPushButton *>("NoctisRequestServerAccess");
+                ok &= check("Open access request opens the existing access form", request && request->isVisible());
+                auto *form = parent.findChild<QDialog *>("NoctisServerIntro");
+                bool banDatabaseVisible = false;
+                if (form)
+                {
+                    for (auto *label : form->findChildren<QLabel *>())
+                    {
+                        if (label->text().contains(uiText("Ban database (test)"), Qt::CaseInsensitive))
+                        {
+                            banDatabaseVisible = label->isVisible() &&
+                                label->height() >= label->heightForWidth(label->width()) &&
+                                form->rect().contains(QRect(label->mapTo(form, QPoint()), label->size()));
+                            break;
+                        }
+                    }
+                }
+                ok &= check("Access form explains the ban database without clipping", banDatabaseVisible);
+            }
+            else
+            {
+                proceed->click();
+            }
+            ok &= check("closing the notice continues startup", continued);
+            QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            continued = false;
+            showNoctisServerUpgradeNotice(&parent, "2.1.8", "2.1.9", [&] { continued = true; });
+            ok &= check("a later upgrade does not repeat the transition notice",
+                        continued && !parent.findChild<QDialog *>("NoctisServerAccessUpgrade"));
+            QFile report(parser.value(QStringLiteral("report")));
+            if (!report.open(QIODevice::WriteOnly))
+                return 26;
+            report.write(QJsonDocument(QJsonObject{{"checks", checks},
+                                                   {"compactHeight", compactHeight},
+                                                   {"expandedHeight", expandedFrame.height()},
+                                                   {"screenHeight", area.height()}}).toJson());
+            return ok ? 0 : 1;
+        }
         showWhatsNewDialog(&parent, QStringLiteral("2.1.6"));
         QApplication::processEvents();
         auto *dialog = parent.findChild<QDialog *>(QStringLiteral("NoctisWhatsNew"));
         auto *scroll = dialog ? dialog->findChild<QScrollArea *>() : nullptr;
         if (!dialog || !scroll)
             return 25;
-
-        QJsonArray checks;
-        const auto check = [&checks](const char *name, bool ok) {
-            checks.append(QJsonObject{{"name", QString::fromLatin1(name)}, {"ok", ok}});
-            return ok;
-        };
         const auto frame = dialog->frameGeometry();
         const auto centeredOnParent = qAbs(frame.center().x() - parent.frameGeometry().center().x()) < 36 ||
             qAbs(frame.left() - area.left()) < 36;
@@ -1308,18 +1764,18 @@ int main(int argc, char **argv)
         const auto placed = check("dialog opens over the parent toward its edge of the screen",
                                   frame.intersects(parent.frameGeometry()) && centeredOnParent);
         const bool longNotes = scenario == u"long";
-        const auto scrollOk = check("only the long notes need scrolling",
+        const auto scrollOk = check("long release notes scroll inside the dialog",
                                    (scroll->verticalScrollBar()->maximum() > 0) == longNotes);
-        const auto visible = check("both actions fit below the notes",
+        const auto visible = check("all actions fit inside the dialog",
             std::ranges::all_of(dialog->findChildren<QPushButton *>(), [dialog](const auto *button) {
                 return button->isVisible() && dialog->rect().contains(QRect(button->mapTo(dialog, QPoint{}), button->size()));
             }));
+        dialog->grab().save(parser.value(QStringLiteral("screenshot")));
         QFile report(parser.value(QStringLiteral("report")));
         if (!report.open(QIODevice::WriteOnly))
             return 26;
         report.write(QJsonDocument(QJsonObject{{"checks", checks}, {"height", frame.height()},
                                                {"screenHeight", area.height()}}).toJson());
-        dialog->grab().save(parser.value(QStringLiteral("screenshot")));
         return bounded && placed && scrollOk && visible ? 0 : 1;
     }
     if (parser.isSet(QStringLiteral("noctis-tooltip-checks")))

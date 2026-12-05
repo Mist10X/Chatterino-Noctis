@@ -48,6 +48,16 @@ struct WordMatcher {
     std::optional<Text> help;
     QJsonValue condition; // deterministic, bounded predicate over message and trigger
 };
+struct EventReplyPreset {
+    QString id;
+    Text title;
+    QString roomId;
+    QString kind;
+    QString rewardId;
+    QString text;
+    int repeats = 1;
+    int minimumGifts = 5;
+};
 struct Bundle {
     int revision = 0;
     int hostApi = 0;
@@ -57,6 +67,8 @@ struct Bundle {
     QList<Page> pages;
     QList<RewardAction> rewardActions;
     QList<WordMatcher> wordMatchers;
+    QList<EventReplyPreset> eventReplyPresets;
+    bool eventReplyTrack = false;
     QStringList replyOrder = {"rules","options","timer"};
     QStringList moderationOrder = {"words","rewards","history"};
     QString label(const QString &key, const QString &fallback) const;

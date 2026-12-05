@@ -6,6 +6,9 @@
 #include "controllers/moderationactions/ModerationAction.hpp"
 #include "widgets/helper/ModerationChrome.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "widgets/helper/PublicBanMarkers.hpp"
+#endif
 #include "widgets/helper/ChannelView.hpp"
 
 #include "Application.hpp"
@@ -1154,7 +1157,8 @@ ChannelView::ChannelView(InternalCtor /*tag*/, QWidget *parent, Split *split,
     , scrollBar_(new Scrollbar(messagesLimit, this))
     , highlightAnimation_(this)
     , context_(context)
-    , messages_(messagesLimit)
+    , messages_(messagesLimit == 0 ? 1000 : messagesLimit)
+    , messageLimit_(messagesLimit)
     , defaultMessageLimit_(messagesLimit)
     , tooltipWidget_(new TooltipWidget(this))
 {
@@ -1384,7 +1388,17 @@ bool ChannelView::pausable() const
 
 void ChannelView::setPausable(bool value)
 {
+    const bool wasPaused = this->paused();
     this->pausable_ = value;
+    if (this->paused() && !wasPaused)
+    {
+        this->pausedMessages_.emplace(this->messages_.begin(),
+                                     this->messages_.end());
+    }
+    else if (!this->paused())
+    {
+        this->pausedMessages_.reset();
+    }
 }
 
 bool ChannelView::paused() const
@@ -1426,6 +1440,11 @@ void ChannelView::pause(PauseReason reason, std::optional<uint> msecs)
         this->pauses_[reason] = std::nullopt;
     }
 
+    if (wasUnpaused && this->paused())
+    {
+        this->pausedMessages_.emplace(this->messages_.begin(),
+                                     this->messages_.end());
+    }
     this->updatePauses();
 
     if (wasUnpaused)
@@ -1505,6 +1524,8 @@ void ChannelView::updatePauses()
 
 void ChannelView::unpaused()
 {
+    this->pausedMessages_.reset();
+
     /// Move selection
     this->selection_.shiftMessageIndex(this->pauseSelectionOffset_);
     this->doubleClickSelection_.shiftMessageIndex(this->pauseSelectionOffset_);
@@ -1682,7 +1703,11 @@ void ChannelView::queueLayout(bool disableAnimation)
 
 void ChannelView::showEvent(QShowEvent * /*event*/)
 {
-    if (this->layoutQueued_)
+    if (this->layoutQueued_
+#ifdef NOCTIS_PUBLIC_RELAY
+        || (this->showsBanHistoryMarkers() && this->context_ == Context::None && this->split_)
+#endif
+    )
     {
         this->performLayout(/*causedByScrollbar=*/false,
                             /*disableAnimation=*/true);
@@ -1726,12 +1751,19 @@ void ChannelView::performLayout(bool causedByScrollbar, bool disableAnimation)
 }
 
 void ChannelView::layoutVisibleMessages(
-    const std::vector<MessageLayoutPtr> &messages)
+    const MessageLayoutBuffer &messages)
 {
     const auto start = size_t(this->scrollBar_->getRelativeCurrentValue());
     const auto layoutWidth = this->getLayoutWidth();
     const auto flags = this->getFlags();
     auto redrawRequired = false;
+#ifdef NOCTIS_PUBLIC_RELAY
+    auto *banMarkers = this->showsBanHistoryMarkers() && this->context_ == Context::None && this->split_
+        ? &publicBanMarkers() : nullptr;
+    QStringList visibleAuthors;
+    const bool showBanMarkers = banMarkers && this->isVisible() &&
+        !getApp()->getStreamerMode()->shouldHideModActions() && banMarkers->updateSession();
+#endif
 
     if (messages.size() > start)
     {
@@ -1741,10 +1773,21 @@ void ChannelView::layoutVisibleMessages(
 
         auto [selectedChannel, mcFlags] = this->getMultiChannelInfo();
         auto layoutFlags = flags | mcFlags;
-
         for (auto i = start; i < messages.size() && y <= this->height(); i++)
         {
             const auto &message = messages[i];
+#ifdef NOCTIS_PUBLIC_RELAY
+            const auto *author = message->getMessage();
+            const bool eligible = showBanMarkers && layoutFlags.has(MessageElementFlag::Username) &&
+                !author->userID.isEmpty() && !author->channelName.isEmpty() &&
+                author->platform == MessagePlatform::AnyOrTwitch &&
+                !author->flags.hasAny(MessageFlag::System, MessageFlag::Whisper,
+                                      MessageFlag::AutoModOffendingMessage,
+                                      MessageFlag::AutoModOffendingMessageHeader,
+                                      MessageFlag::ModerationAction);
+            const auto count = eligible ? banMarkers->markerCount(author->userID) : 0;
+            message->setBanHistoryMarker(count, count > 0 && banMarkers->reviewed(author->userID));
+#endif
             redrawRequired |= message->layout(
                 {
                     .messageColors = this->messageColors_,
@@ -1765,6 +1808,10 @@ void ChannelView::layoutVisibleMessages(
                 this->bufferInvalidationQueued_);
 
             y += message->getHeight();
+#ifdef NOCTIS_PUBLIC_RELAY
+            if (eligible && y > 0)
+                visibleAuthors.append(author->userID);
+#endif
 
             if (y > this->height())
             {
@@ -1773,6 +1820,10 @@ void ChannelView::layoutVisibleMessages(
         }
         this->bufferInvalidationQueued_ = false;
     }
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (banMarkers)
+        banMarkers->setVisibleAuthors(this, std::move(visibleAuthors));
+#endif
 
     if (redrawRequired)
     {
@@ -1780,7 +1831,7 @@ void ChannelView::layoutVisibleMessages(
     }
 }
 
-void ChannelView::updateScrollbar(const std::vector<MessageLayoutPtr> &messages,
+void ChannelView::updateScrollbar(const MessageLayoutBuffer &messages,
                                   bool causedByScrollbar, bool disableAnimation)
 {
     if (messages.size() == 0)
@@ -1868,6 +1919,7 @@ void ChannelView::setVerticalOffset(int offset)
 void ChannelView::clearMessages()
 {
     // Clear all stored messages in this chat widget
+    this->messagesGuard_.guard();
     this->messages_.clear();
     this->nukePreviewMessageIds_.clear();
     this->scrollBar_->clearHighlights();
@@ -1890,8 +1942,7 @@ QString ChannelView::getSelectedText()
 {
     QString result = "";
 
-    std::vector<MessageLayoutPtr> &messagesSnapshot =
-        this->getMessagesSnapshot();
+    const auto &messagesSnapshot = this->getMessagesSnapshot();
 
     Selection selection = this->selection_;
 
@@ -1985,15 +2036,42 @@ const std::optional<MessageElementFlags> &ChannelView::getOverrideFlags() const
     return this->overrideFlags_;
 }
 
-std::vector<MessageLayoutPtr> &ChannelView::getMessagesSnapshot()
+const ChannelView::MessageLayoutBuffer &ChannelView::getMessagesSnapshot() const
 {
-    this->snapshotGuard_.guard();
-    if (!this->paused() /*|| this->scrollBar_->isVisible()*/)
+    this->messagesGuard_.guard();
+    if (this->pausedMessages_)
     {
-        this->snapshot_ = this->messages_.getSnapshot();
+        return *this->pausedMessages_;
     }
+    return this->messages_;
+}
 
-    return this->snapshot_;
+void ChannelView::setMessageLayoutLimit(size_t limit)
+{
+    this->messagesGuard_.guard();
+    this->messageLimit_ = limit;
+    this->messages_.rset_capacity(
+        limit == 0 ? std::max(size_t(1000), this->messages_.size()) : limit);
+}
+
+void ChannelView::reserveMessageLayouts(size_t incoming)
+{
+    if (this->messageLimit_ == 0 &&
+        this->messages_.size() + incoming > this->messages_.capacity())
+    {
+        this->messages_.set_capacity(
+            std::max(this->messages_.size() + incoming,
+                     this->messages_.capacity() * 2));
+    }
+}
+
+bool ChannelView::appendMessageLayout(MessageLayoutPtr layout)
+{
+    this->messagesGuard_.guard();
+    this->reserveMessageLayouts(1);
+    const bool droppedOldest = this->messages_.full();
+    this->messages_.push_back(std::move(layout));
+    return droppedOldest;
 }
 
 ChannelPtr ChannelView::channel() const
@@ -2145,8 +2223,8 @@ void ChannelView::refreshScrollbarHighlights()
         return;
     }
 
-    const auto snapshot = this->messages_.getSnapshot();
-    for (const auto &layout : snapshot)
+    this->messagesGuard_.guard();
+    for (const auto &layout : this->messages_)
     {
         this->scrollBar_->addHighlight(scrollbarHighlightForMessage(
             layout != nullptr ? layout->getMessagePtr() : nullptr,
@@ -2175,13 +2253,13 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
     if (underlyingChannel->getType() == Channel::Type::TwitchWhispers)
     {
-        this->messages_.setLimit(0);
+        this->setMessageLayoutLimit(0);
         this->scrollBar_->setMessageLimit(0);
         this->channel_->setMessageLimit(0);
     }
     else
     {
-        this->messages_.setLimit(this->defaultMessageLimit_);
+        this->setMessageLayoutLimit(this->defaultMessageLimit_);
         this->scrollBar_->setMessageLimit(this->defaultMessageLimit_);
     }
 
@@ -2201,12 +2279,15 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
                 {
                     // Day change message
                     this->channel_->lastDate_ = QDate::currentDate();
-                    auto msg = makeSystemMessage(
+                    MessageBuilder divider(systemMessage,
                         QLocale().toString(QDate::currentDate(),
                                            QLocale::LongFormat),
                         QTime(0, 0));
-                    msg->flags.set(MessageFlag::DoNotLog);
-                    this->channel_->addMessage(msg, MessageContext::Original);
+                    divider->serverReceivedTime = this->channel_->lastDate_.startOfDay();
+                    divider->channelNotice = Message::ChannelNotice::ChatDateDivider;
+                    divider->flags.set(MessageFlag::DoNotLog,
+                                       MessageFlag::DoNotTriggerNotification);
+                    this->channel_->addMessage(divider.release(), MessageContext::Original);
                 }
                 this->channel_->addMessage(message, MessageContext::Repost,
                                            overridingFlags);
@@ -2264,7 +2345,6 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
     // and the ui.
     auto snapshot = underlyingChannel->getMessageSnapshot();
 
-    size_t nMessagesAdded = 0;
     for (const auto &msg : snapshot)
     {
         if (!this->shouldIncludeMessage(msg))
@@ -2286,11 +2366,10 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
             messageLayout->flags.set(MessageLayoutFlag::IgnoreHighlights);
         }
 
-        this->messages_.pushBack(messageLayout);
+        this->appendMessageLayout(std::move(messageLayout));
 
         this->channel_->addMessage(msg, MessageContext::Repost);
 
-        nMessagesAdded++;
         if (this->showScrollbarHighlights())
         {
             this->scrollBar_->addHighlight(scrollbarHighlightForMessage(
@@ -2298,8 +2377,7 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
         }
     }
 
-    this->scrollBar_->setMaximum(
-        static_cast<qreal>(std::min(nMessagesAdded, this->messages_.limit())));
+    this->scrollBar_->setMaximum(static_cast<qreal>(this->messages_.size()));
 
     //
     // Standard channel connections
@@ -2503,7 +2581,7 @@ void ChannelView::messageAppended(MessagePtr &message,
         this->scrollBar_->offsetMaximum(1);
     }
 
-    if (this->messages_.pushBack(messageRef))
+    if (this->appendMessageLayout(std::move(messageRef)))
     {
         if (this->paused())
         {
@@ -2522,7 +2600,10 @@ void ChannelView::messageAppended(MessagePtr &message,
         }
     }
 
-    if (!messageFlags->has(MessageFlag::DoNotTriggerNotification))
+    if (!messageFlags->hasAny(MessageFlag::DoNotTriggerNotification,
+                              MessageFlag::RecentMessage) &&
+        !message->flags.hasAny(MessageFlag::DoNotTriggerNotification,
+                               MessageFlag::RecentMessage))
     {
         if ((messageFlags->has(MessageFlag::Highlighted) &&
              messageFlags->has(MessageFlag::ShowInMentions) &&
@@ -2534,7 +2615,8 @@ void ChannelView::messageAppended(MessagePtr &message,
         {
             this->tabHighlightRequested.invoke(
                 {.state = HighlightState::Highlighted,
-                 .color = message->highlightColor});
+                 .color = message->highlightColor,
+                 .message = message});
         }
         else
         {
@@ -2575,16 +2657,23 @@ void ChannelView::messageAddedAtStart(std::vector<MessagePtr> &messages)
     }
 
     /// Add the messages at the start
-    auto addedMessages = this->messages_.pushFront(messageRefs);
-    if (!addedMessages.empty())
+    this->messagesGuard_.guard();
+    this->reserveMessageLayouts(messageRefs.size());
+    const auto addedMessages = std::min(messageRefs.size(),
+        this->messages_.capacity() - this->messages_.size());
+    for (size_t i = 0; i < addedMessages; ++i)
+    {
+        this->messages_.push_front(std::move(messageRefs[messageRefs.size() - 1 - i]));
+    }
+    if (addedMessages != 0)
     {
         if (this->paused())
         {
-            this->pauseAddedAtStart_ += addedMessages.size();
+            this->pauseAddedAtStart_ += addedMessages;
         }
         else
         {
-            this->shiftForMessagesAtStart(addedMessages.size());
+            this->shiftForMessagesAtStart(addedMessages);
         }
     }
 
@@ -2607,14 +2696,22 @@ void ChannelView::messageAddedAtStart(std::vector<MessagePtr> &messages)
 void ChannelView::messageReplaced(size_t hint, const MessagePtr &prev,
                                   const MessagePtr &replacement)
 {
-    auto optItem = this->messages_.find(hint, [&](const auto &it) {
-        return it->getMessagePtr() == prev;
-    });
-    if (!optItem)
+    this->messagesGuard_.guard();
+    auto index = hint;
+    if (index >= this->messages_.size() ||
+        this->messages_[index]->getMessagePtr() != prev)
     {
-        return;
+        const auto found = std::ranges::find_if(
+            this->messages_, [&prev](const auto &layout) {
+                return layout->getMessagePtr() == prev;
+            });
+        if (found == this->messages_.end())
+        {
+            return;
+        }
+        index = size_t(found - this->messages_.begin());
     }
-    const auto &[index, oldItem] = *optItem;
+    const auto &oldItem = this->messages_[index];
 
     auto newItem = std::make_shared<MessageLayout>(replacement);
 
@@ -2627,7 +2724,7 @@ void ChannelView::messageReplaced(size_t hint, const MessagePtr &prev,
         index, scrollbarHighlightForMessage(replacement,
                                             this->nukePreviewMessageIds_));
 
-    this->messages_.replaceItem(index, newItem);
+    this->messages_[index] = std::move(newItem);
     this->queueLayout();
 }
 
@@ -2655,6 +2752,7 @@ void ChannelView::messagesUpdated()
     }
     auto snapshot = this->channel_->getMessageSnapshot();
 
+    this->messagesGuard_.guard();
     this->messages_.clear();
     this->scrollBar_->clearHighlights();
     this->scrollBar_->resetBounds();
@@ -2679,7 +2777,7 @@ void ChannelView::messagesUpdated()
             messageLayout->flags.set(MessageLayoutFlag::IgnoreHighlights);
         }
 
-        this->messages_.pushBack(messageLayout);
+        this->appendMessageLayout(std::move(messageLayout));
         if (this->showScrollbarHighlights())
         {
             this->scrollBar_->addHighlight(scrollbarHighlightForMessage(
@@ -2692,9 +2790,10 @@ void ChannelView::messagesUpdated()
 
 void ChannelView::updateLastReadMessage()
 {
-    if (auto lastMessage = this->messages_.last())
+    this->messagesGuard_.guard();
+    if (!this->messages_.empty())
     {
-        this->lastReadMessage_ = *lastMessage;
+        this->lastReadMessage_ = this->messages_.back();
     }
 
     this->update();
@@ -3453,6 +3552,16 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
         this->tooltipWidget_->showNearCursor(event->globalPosition().toPoint());
         return;
     }
+    if (hoverLayoutElement->getLink().type == Link::BanHistory)
+    {
+        this->forgetHoveredLink();
+        this->setCursor(Qt::PointingHandCursor);
+        this->tooltipWidget_->hide();
+        const auto region = hoverLayoutElement->getRect().translated(event->position() - relativePos);
+        noctistooltip::showText(event->globalPosition().toPoint(), uiText("View ban history"),
+                               this, region.toAlignedRect());
+        return;
+    }
     if (hoverLayoutElement->getLink().type == Link::UserAction)
     {
         this->forgetHoveredLink();
@@ -4092,7 +4201,7 @@ void ChannelView::handleMouseClick(QMouseEvent *event,
             this->elementClicked.invoke(hoveredElement, event->modifiers());
 
             const auto &link = hoveredElement->getLink();
-            if (!getSettings()->linksDoubleClickOnly)
+            if (link.type == Link::BanHistory || !getSettings()->linksDoubleClickOnly)
             {
                 this->handleLinkClick(event, link, layout.get());
             }
@@ -4798,7 +4907,8 @@ void ChannelView::hideEvent(QHideEvent * /*event*/)
 void ChannelView::showUserInfoPopup(const QString &userName,
                                     MessagePlatform platform,
                                     const QString &alternativePopoutChannel,
-                                    const QString &expectedUserId)
+                                    const QString &expectedUserId,
+                                    bool openBanHistory)
 {
     if (!this->split_)
     {
@@ -4839,6 +4949,12 @@ void ChannelView::showUserInfoPopup(const QString &userName,
     }
     userPopup->setData(userName, contextChannel, openingChannel,
                        expectedUserId);
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (openBanHistory)
+        userPopup->showPublicBanHistory();
+#else
+    Q_UNUSED(openBanHistory);
+#endif
 
     QPoint offset(userPopup->width() / 3, userPopup->height() / 5);
     userPopup->moveTo(QCursor::pos() - offset,
@@ -4887,6 +5003,13 @@ void ChannelView::handleLinkClick(QMouseEvent *event, const Link &link,
         case Link::DeleteUploadedImage:
             // This action uses the single left click path with its message as context.
             break;
+        case Link::BanHistory: {
+            const auto *author = layout->getMessage();
+            if (event->button() == Qt::LeftButton && link.value == author->userID)
+                this->showUserInfoPopup(author->loginName, author->platform,
+                                        author->channelName, author->userID, true);
+        }
+        break;
         case Link::UserWhisper:
         case Link::UserInfo: {
             auto user = link.value;

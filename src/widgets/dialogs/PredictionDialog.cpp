@@ -289,35 +289,6 @@ const TwitchChannel::PredictionOutcome *findPredictionOutcome(
     return nullptr;
 }
 
-void applyLocalPredictionBet(TwitchChannel::PredictionEvent &prediction,
-                             const QString &outcomeId, int points)
-{
-    if (prediction.selfOutcomeId == outcomeId && prediction.selfPoints > 0)
-    {
-        prediction.selfPoints += points;
-        return;
-    }
-
-    prediction.selfPoints = points;
-    prediction.selfOutcomeId = outcomeId;
-}
-
-void applyLocalChannelPointsSpend(TwitchChannel *channel, int points)
-{
-    if (channel == nullptr || points <= 0)
-    {
-        return;
-    }
-
-    const auto balance = channel->channelPointBalance();
-    if (balance >= points)
-    {
-        channel->setChannelPointBalance(balance - points);
-    }
-
-    channel->refreshChannelPointsIfStale(true);
-}
-
 void updatePredictionBalanceLabel(QWidget *root, TwitchChannel *channel)
 {
     if (root == nullptr || channel == nullptr)
@@ -805,9 +776,8 @@ PredictionDialog::PredictionDialog(TwitchChannel *channel, QWidget *parent)
     this->scrollArea_->setObjectName("PredictionScrollArea");
     this->scrollArea_->setFrameShape(QFrame::NoFrame);
     this->scrollArea_->setWidgetResizable(true);
-    this->scrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    this->scrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     this->scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    this->scrollArea_->viewport()->installEventFilter(this);
     this->mainLayout_->addWidget(this->scrollArea_);
 
     this->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
@@ -927,8 +897,9 @@ void PredictionDialog::setPrediction(
         this->currentPrediction_.has_value() && prediction.has_value() &&
         this->currentPrediction_->id == prediction->id &&
         this->currentPrediction_->status == prediction->status &&
-        this->currentPrediction_->outcomes.size() ==
-            prediction->outcomes.size();
+        this->currentPrediction_->outcomes.size() == prediction->outcomes.size() &&
+        this->currentPrediction_->selfOutcomeId == prediction->selfOutcomeId &&
+        (this->currentPrediction_->selfPoints > 0) == (prediction->selfPoints > 0);
 
     this->currentPrediction_ = prediction;
     this->syncBettingOutcomeSelection();
@@ -941,6 +912,64 @@ void PredictionDialog::setPrediction(
     }
 
     this->updateUI();
+}
+
+void PredictionDialog::submitBet(const QString &eventId,
+                                 const QString &outcomeId,
+                                 QPushButton *voteButton)
+{
+    const int points = this->bettingWagerAmount_;
+    if (points <= 0)
+    {
+        this->showBetError(uiText("Enter a wager amount first."));
+        return;
+    }
+
+    QString authError;
+    const auto auth = MoltorinoAuth::resolveCurrentUserToken(&authError);
+    if (!auth.hasToken())
+    {
+        this->showBetError(authError.isEmpty()
+                               ? MoltorinoAuth::authRequiredMessage(
+                                     "placing prediction bets")
+                               : authError);
+        return;
+    }
+
+    voteButton->setEnabled(false);
+    voteButton->setText(uiText("Betting..."));
+    const QPointer<PredictionDialog> self = this;
+    const QPointer<QPushButton> button = voteButton;
+    this->channel_->placePredictionBet(
+        eventId, outcomeId, points, auth,
+        [self, eventId] {
+            if (!self || !self->currentPrediction_ ||
+                self->currentPrediction_->id != eventId)
+            {
+                return;
+            }
+            if (getSettings()->predictionAutoCloseDialog)
+            {
+                self->close();
+            }
+            else
+            {
+                self->updateUI();
+            }
+        },
+        [self, button, eventId](const QString &error) {
+            if (!self || !self->currentPrediction_ ||
+                self->currentPrediction_->id != eventId)
+            {
+                return;
+            }
+            self->showBetError(error);
+            if (button)
+            {
+                button->setEnabled(true);
+                button->setText(uiText("Vote"));
+            }
+        });
 }
 
 void PredictionDialog::updateInPlace()
@@ -1091,12 +1120,20 @@ void PredictionDialog::updateInPlace()
     this->barsAnim_->setEndValue(1.0);
     this->barsAnim_->start();
 
-    if (auto *payoutLabel =
-            this->findChild<QLabel *>("PredictionBetPayoutLabel"))
+    if (this->bottomWidget_)
     {
-        const auto payoutText = formatBetPayoutSummaryText(prediction);
-        payoutLabel->setText(payoutText);
-        payoutLabel->setVisible(!payoutText.isEmpty());
+        if (auto *summaryLabel = this->bottomWidget_->findChild<QLabel *>(
+                "PredictionBetSummaryLabel"))
+        {
+            summaryLabel->setText(formatBetSummaryHtml(prediction));
+        }
+        if (auto *payoutLabel = this->bottomWidget_->findChild<QLabel *>(
+                "PredictionBetPayoutLabel"))
+        {
+            const auto payoutText = formatBetPayoutSummaryText(prediction);
+            payoutLabel->setText(payoutText);
+            payoutLabel->setVisible(!payoutText.isEmpty());
+        }
     }
 
     // Refresh the header subtitle (timer, status text)
@@ -1155,13 +1192,6 @@ void PredictionDialog::resizeEvent(QResizeEvent *event)
 
 bool PredictionDialog::eventFilter(QObject *watched, QEvent *event)
 {
-    // Block wheel events on the outer scroll area when scrolling is disabled.
-    if (watched == this->scrollArea_->viewport() &&
-        event->type() == QEvent::Wheel)
-    {
-        return true;
-    }
-
     if (event->type() == QEvent::MouseButtonPress ||
         event->type() == QEvent::MouseButtonRelease ||
         event->type() == QEvent::MouseButtonDblClick)
@@ -1333,13 +1363,11 @@ void PredictionDialog::applySizeConstraints(bool preserveCurrentPosition)
     const int screenMargin = std::max(12, int(16 * this->scale()));
     const int maxWidth = std::max(1, available.width() - screenMargin * 2);
     const int maxHeight = std::max(1, available.height() - screenMargin * 2);
-    // All views with an active prediction use content-driven height.
-    // Create mode (no prediction) uses the fixed scale-independent size.
     const bool createMode = !hasOpenPrediction(this->currentPrediction_) &&
                             this->channel_->hasModRights();
     const bool useContentDrivenHeight =
-        this->currentPrediction_.has_value() && !createMode;
-    const int targetWidth =
+        this->currentPrediction_.has_value() || createMode;
+    int targetWidth =
         std::min(int(this->scaleIndependentWidth() * this->scale()), maxWidth);
     int targetHeight = std::min(
         int(this->scaleIndependentHeight() * this->scale()), maxHeight);
@@ -1372,16 +1400,20 @@ void PredictionDialog::applySizeConstraints(bool preserveCurrentPosition)
             }
         }
 
-        int contentHeight = 0;
-        QMargins mainMargins;
-        int contentWidth = targetWidth;
-        if (this->mainLayout_ != nullptr)
-        {
-            mainMargins = this->mainLayout_->contentsMargins();
-            contentHeight += mainMargins.top() + mainMargins.bottom();
-            contentWidth -= mainMargins.left() + mainMargins.right();
-        }
-        contentWidth = std::max(1, contentWidth - 2);
+        const auto margins = this->mainLayout_->contentsMargins();
+        const int horizontalInset = margins.left() + margins.right() + 2;
+        const auto minimumWidth = [this](const QWidget *widget) {
+            return widget && widget->isVisibleTo(this)
+                       ? widget->minimumSizeHint().width()
+                       : 0;
+        };
+        const int contentMinimumWidth = std::max({
+            minimumWidth(this->headerWidget_), minimumWidth(this->activeWidget_),
+            minimumWidth(this->bottomWidget_)});
+        targetWidth = std::clamp(contentMinimumWidth + horizontalInset,
+                                 targetWidth, maxWidth);
+        const int contentWidth = std::max(1, targetWidth - horizontalInset);
+        int contentHeight = margins.top() + margins.bottom();
 
         if (this->headerWidget_ != nullptr)
         {
@@ -1447,17 +1479,6 @@ void PredictionDialog::applySizeConstraints(bool preserveCurrentPosition)
                 bottomHeight = this->bottomWidget_->sizeHint().height();
             }
             contentHeight += bottomHeight;
-        }
-
-        if (container != nullptr)
-        {
-            // Do NOT use container->minimumSizeHint().height().
-            // For word-wrapped labels, minimumSizeHint() calculates the height required
-            // if the text were compressed to the width of the longest single word.
-            // This wildly inflates the required height and causes massive vertical padding.
-            // totalHeightForWidth(contentWidth) is the compact target height.
-            // Add a tiny safety buffer above instead of clamping to sizeHint(),
-            // because sizeHint() can over-reserve after rapid zoom changes.
         }
 
         contentHeight += std::max(4, int(6 * this->scale()));
@@ -1606,7 +1627,7 @@ void PredictionDialog::updateUI()
     this->activeWidget_->setFont(
         getApp()->getFonts()->getFont(FontStyle::UiMedium, effectiveScale));
     this->activeWidget_->setMinimumWidth(0);
-    this->activeWidget_->setSizePolicy(QSizePolicy::Ignored,
+    this->activeWidget_->setSizePolicy(QSizePolicy::Preferred,
                                        QSizePolicy::Preferred);
 
     const int spacing = std::max(2, int(3 * rawScale));
@@ -1680,9 +1701,6 @@ void PredictionDialog::updateUI()
         layout->addStretch(1);
     }
 
-    // All views: disable outer scrollbar. Manage view caps its outcomes
-    // in a fixed-height inner scroll area; betting/create are content-driven.
-    this->scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     this->scrollArea_->setWidget(this->activeWidget_);
     QTimer::singleShot(0, this, [this, layoutGeneration] {
         if (layoutGeneration != this->layoutUpdateGeneration_)
@@ -1780,11 +1798,11 @@ void PredictionDialog::buildCreateUI()
     const int sectionPad = std::max(1, int(4 * effectiveScale));
     const int optionBottomInset = std::max(2, int(std::ceil(2 * rawScale)));
     const int accentWidth = std::max(1, int(2 * effectiveScale));
-    const int visibleOutcomeRows =
-        std::min(rawScale <= 0.65F   ? 2
-                 : rawScale <= 0.85F ? 3
-                                     : CREATE_VISIBLE_OUTCOME_ROWS,
-                 MAX_OUTCOMES);
+    const int visibleOutcomeRows = std::min(
+        int(this->draftOutcomes_.size()),
+        rawScale <= 0.65F   ? 2
+        : rawScale <= 0.85F ? 3
+                            : CREATE_VISIBLE_OUTCOME_ROWS);
     const int outcomeRowHeight = std::max(
         10,
         std::max(int(20 * effectiveScale),
@@ -1906,7 +1924,7 @@ void PredictionDialog::buildCreateUI()
     this->outcomesScrollArea_->setHorizontalScrollBarPolicy(
         Qt::ScrollBarAlwaysOff);
     this->outcomesScrollArea_->setVerticalScrollBarPolicy(
-        Qt::ScrollBarAlwaysOff);
+        Qt::ScrollBarAsNeeded);
     this->outcomesScrollArea_->setSizePolicy(QSizePolicy::Expanding,
                                              QSizePolicy::Expanding);
     this->outcomesScrollArea_->setMinimumHeight(outcomesListHeight);
@@ -3009,6 +3027,7 @@ void PredictionDialog::buildBettingUI()
                 won ? QString::fromUtf8("\xe2\x9c\x93 ") + outcome.title
                     : outcome.title;
             auto *nameLabel = new QLabel(shownTitle, innerWidget);
+            nameLabel->setObjectName("PredictionOutcomeTitle_" + outcome.id);
             nameLabel->setTextFormat(Qt::PlainText);
             nameLabel->setFont(optionNameFont);
             nameLabel->setAlignment(isLeft
@@ -3511,7 +3530,7 @@ void PredictionDialog::buildBettingUI()
         this->bottomWidget_ = new QWidget();
         this->bottomWidget_->setObjectName("PredictionBottomBar");
         this->bottomWidget_->setSizePolicy(QSizePolicy::Preferred,
-                                           QSizePolicy::Fixed);
+                                           QSizePolicy::Preferred);
         auto *bottomWrapperLayout = new QVBoxLayout(this->bottomWidget_);
         const int wrapperPad = std::max(3, int(5 * rawScale));
         bottomWrapperLayout->setContentsMargins(wrapperPad, 0, wrapperPad,
@@ -3521,7 +3540,7 @@ void PredictionDialog::buildBettingUI()
         auto *bottomCard = new QWidget(this->bottomWidget_);
         bottomCard->setObjectName("PredictionCard");
         bottomCard->setFont(uiFont);
-        bottomCard->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        bottomCard->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
         auto *bottomLayout = new QVBoxLayout(bottomCard);
         bottomLayout->setContentsMargins(sectionPad * 2, sectionPad * 1.5,
                                          sectionPad * 2, sectionPad * 1.5);
@@ -3539,15 +3558,13 @@ void PredictionDialog::buildBettingUI()
             bottomLayout->addWidget(betSummaryLabel);
 
             const auto payoutText = formatBetPayoutSummaryText(prediction);
-            if (!payoutText.isEmpty())
-            {
-                auto *payoutLabel = new QLabel(payoutText, bottomCard);
-                payoutLabel->setObjectName("PredictionBetPayoutLabel");
-                payoutLabel->setFont(uiFont);
-                payoutLabel->setWordWrap(true);
-                payoutLabel->setAlignment(Qt::AlignCenter);
-                bottomLayout->addWidget(payoutLabel);
-            }
+            auto *payoutLabel = new QLabel(payoutText, bottomCard);
+            payoutLabel->setObjectName("PredictionBetPayoutLabel");
+            payoutLabel->setFont(uiFont);
+            payoutLabel->setWordWrap(true);
+            payoutLabel->setAlignment(Qt::AlignCenter);
+            payoutLabel->setVisible(!payoutText.isEmpty());
+            bottomLayout->addWidget(payoutLabel);
         }
 
         if (canWager)
@@ -3725,114 +3742,8 @@ void PredictionDialog::buildBettingUI()
 
                         QObject::connect(
                             voteBtn, &QPushButton::clicked, this,
-                            [this, eventId, outcomeId, voteBtn,
-                             authToken = auth.token] {
-                                const int points = this->bettingWagerAmount_;
-                                if (points <= 0)
-                                {
-                                    this->channel_->addSystemMessage(
-                                        "Enter a wager amount first.");
-                                    return;
-                                }
-
-                                voteBtn->setEnabled(false);
-                                voteBtn->setText(uiText("Betting..."));
-
-                                QPointer<PredictionDialog> self = this;
-                                QPointer<QPushButton> btn = voteBtn;
-                                TwitchGql::makePrediction(
-                                    eventId, outcomeId, points, authToken,
-                                    [self, points, outcomeId] {
-                                        if (!self)
-                                        {
-                                            return;
-                                        }
-
-                                        QString outcomeTitle = "prediction";
-                                        if (self->currentPrediction_)
-                                        {
-                                            applyLocalPredictionBet(
-                                                *self->currentPrediction_,
-                                                outcomeId, points);
-                                            for (const auto &o :
-                                                 self->currentPrediction_
-                                                     ->outcomes)
-                                            {
-                                                if (o.id == outcomeId)
-                                                {
-                                                    outcomeTitle =
-                                                        QString("\"%1\"").arg(
-                                                            o.title);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        // Update channel memory locally and broadcast.
-                                        // Copy the prediction out before calling
-                                        // setActivePrediction(), otherwise we'd
-                                        // try to upgrade a shared lock to a
-                                        // unique lock on the same mutex and
-                                        // deadlock the GUI thread.
-                                        if (self->channel_)
-                                        {
-                                            std::optional<
-                                                TwitchChannel::PredictionEvent>
-                                                mutatedPrediction;
-                                            {
-                                                auto guard =
-                                                    self->channel_
-                                                        ->accessPrediction();
-                                                if (guard->has_value())
-                                                {
-                                                    mutatedPrediction =
-                                                        guard->value();
-                                                }
-                                            }
-
-                                            if (mutatedPrediction.has_value())
-                                            {
-                                                applyLocalPredictionBet(
-                                                    *mutatedPrediction,
-                                                    outcomeId, points);
-                                                self->channel_
-                                                    ->setActivePrediction(
-                                                        std::move(
-                                                            *mutatedPrediction));
-                                            }
-
-                                            applyLocalChannelPointsSpend(
-                                                self->channel_.get(), points);
-                                        }
-
-                                        /*
-                                        self->channel_->addSystemMessage(
-                                            QString("Placed %1 points on %2 in prediction.")
-                                                .arg(QLocale().toString(points),
-                                                     outcomeTitle));
-                                        */
-
-                                        if (getSettings()
-                                                ->predictionAutoCloseDialog)
-                                        {
-                                            self->close();
-                                        }
-                                        else
-                                        {
-                                            self->updateUI();
-                                        }
-                                    },
-                                    [self, btn](const QString &error) {
-                                        if (!self)
-                                        {
-                                            return;
-                                        }
-                                        self->showBetError(error);
-                                        if (btn)
-                                        {
-                                            btn->setEnabled(true);
-                                            btn->setText(uiText("Vote"));
-                                        }
-                                    });
+                            [this, eventId, outcomeId, voteBtn] {
+                                this->submitBet(eventId, outcomeId, voteBtn);
                             });
 
                         voteRow->addWidget(voteBtn, 1);
@@ -3849,7 +3760,6 @@ void PredictionDialog::buildBettingUI()
                     const int voteMinHeight =
                         std::max(14, int(20 * effectiveScale));
                     const auto selectedOutcomeId = selectedOutcome->id;
-                    const auto selectedOutcomeTitle = selectedOutcome->title;
                     auto *voteBtn = new QPushButton(uiText("Vote"), bottomCard);
                     voteBtn->setFont(buttonFont);
                     voteBtn->setFixedHeight(compactControlHeight);
@@ -3882,96 +3792,8 @@ void PredictionDialog::buildBettingUI()
 
                     QObject::connect(
                         voteBtn, &QPushButton::clicked, this,
-                        [this, eventId, voteBtn, authToken = auth.token,
-                         selectedOutcomeId, selectedOutcomeTitle] {
-                            const int points = this->bettingWagerAmount_;
-                            if (points <= 0)
-                            {
-                                this->channel_->addSystemMessage(
-                                    "Enter a wager amount first.");
-                                return;
-                            }
-
-                            voteBtn->setEnabled(false);
-                            voteBtn->setText(uiText("Betting..."));
-
-                            QPointer<PredictionDialog> self = this;
-                            QPointer<QPushButton> btn = voteBtn;
-                            TwitchGql::makePrediction(
-                                eventId, selectedOutcomeId, points, authToken,
-                                [self, points, selectedOutcomeTitle,
-                                 selectedOutcomeId] {
-                                    if (!self)
-                                    {
-                                        return;
-                                    }
-                                    if (self->currentPrediction_)
-                                    {
-                                        applyLocalPredictionBet(
-                                            *self->currentPrediction_,
-                                            selectedOutcomeId, points);
-                                    }
-                                    // Update channel memory locally and broadcast.
-                                    // Copy out of the shared guard before writing
-                                    // back to avoid deadlocking on the prediction
-                                    // mutex.
-                                    if (self->channel_)
-                                    {
-                                        std::optional<
-                                            TwitchChannel::PredictionEvent>
-                                            mutatedPrediction;
-                                        {
-                                            auto guard =
-                                                self->channel_
-                                                    ->accessPrediction();
-                                            if (guard->has_value())
-                                            {
-                                                mutatedPrediction =
-                                                    guard->value();
-                                            }
-                                        }
-
-                                        if (mutatedPrediction.has_value())
-                                        {
-                                            applyLocalPredictionBet(
-                                                *mutatedPrediction,
-                                                selectedOutcomeId, points);
-                                            self->channel_->setActivePrediction(
-                                                std::move(*mutatedPrediction));
-                                        }
-
-                                        applyLocalChannelPointsSpend(
-                                            self->channel_.get(), points);
-                                    }
-
-                                    /*
-                                self->channel_->addSystemMessage(
-                                    QString("Placed %1 points on \"%2\" in prediction.")
-                                        .arg(QLocale().toString(points),
-                                             selectedOutcomeTitle));
-                                */
-                                    if (getSettings()
-                                            ->predictionAutoCloseDialog)
-                                    {
-                                        self->close();
-                                    }
-                                    else
-                                    {
-                                        self->updateUI();
-                                    }
-                                },
-                                [self, btn](const QString &error) {
-                                    if (!self)
-                                    {
-                                        return;
-                                    }
-                                    self->showBetError(error);
-                                    if (btn)
-                                    {
-                                        btn->setEnabled(true);
-                                        btn->setText(uiText("Vote"));
-                                    }
-                                });
+                        [this, eventId, selectedOutcomeId, voteBtn] {
+                            this->submitBet(eventId, selectedOutcomeId, voteBtn);
                         });
 
                     voteRow->addWidget(voteBtn, 1);
@@ -4331,16 +4153,22 @@ void PredictionDialog::refreshStyle()
                 padding: %15px %16px;
                 min-height: %17px;
             }
+            QScrollArea#PredictionScrollArea QScrollBar:vertical,
             QScrollArea#PredictionOutcomesScrollArea QScrollBar:vertical {
                 background: transparent;
                 width: %22px;
                 margin: 0;
             }
+            QScrollArea#PredictionScrollArea QScrollBar::handle:vertical,
             QScrollArea#PredictionOutcomesScrollArea QScrollBar::handle:vertical {
                 background: %6;
                 border-radius: %23px;
                 min-height: %24px;
             }
+            QScrollArea#PredictionScrollArea QScrollBar::add-line:vertical,
+            QScrollArea#PredictionScrollArea QScrollBar::sub-line:vertical,
+            QScrollArea#PredictionScrollArea QScrollBar::add-page:vertical,
+            QScrollArea#PredictionScrollArea QScrollBar::sub-page:vertical,
             QScrollArea#PredictionOutcomesScrollArea QScrollBar::add-line:vertical,
             QScrollArea#PredictionOutcomesScrollArea QScrollBar::sub-line:vertical,
             QScrollArea#PredictionOutcomesScrollArea QScrollBar::add-page:vertical,

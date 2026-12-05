@@ -9,6 +9,7 @@
 #include "twitch-eventsub-ws/payloads/automod-message-hold-v2.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
+#include "providers/twitch/EventReplies.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include <QComboBox>
 #include <QLineEdit>
@@ -113,6 +114,20 @@ public:
     static void reloadRules(ModeratorAutoReplies &module)
     {
         module.reloadFixtureRules();
+    }
+    static void setAccess(ModeratorAutoReplies &module, bool hasDecision,
+                          bool installationBlocked = false,
+                          const QStringList &revokedTwitchIds = {})
+    {
+        module.configureFixtureAccess(hasDecision, installationBlocked, revokedTwitchIds);
+    }
+    static void pollWithoutLease(ModeratorAutoReplies &module)
+    {
+        module.refreshFixtureAccess();
+    }
+    static void participate(ModeratorAutoReplies &module, bool participating)
+    {
+        module.changeFixtureParticipation(participating);
     }
 };
 }
@@ -755,6 +770,65 @@ INSTANTIATE_TEST_SUITE_P(
     IrcMessage, TestIrcMessageHandlerP,
     testing::ValuesIn(testlib::Snapshot::discover(IRC_CATEGORY)));
 
+TEST(IrcMessageHandler, BareMentionRecognizesSavedInactiveTwitchAccount)
+{
+    MockApplication app(u"{}"_s);
+    initializeHelix(&app.helix);
+    auto &accounts = app.getAccounts()->twitch;
+    auto active = std::make_shared<TwitchAccount>("primary_account", "", "", "730011");
+    auto inactive = std::make_shared<TwitchAccount>("secondary_2x", "", "", "730012");
+    accounts.accounts.append(active);
+    accounts.accounts.append(inactive);
+    accounts.load();
+    accounts.currentUsername = active->getUserName();
+    ASSERT_EQ(accounts.getCurrent(), active);
+
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    ASSERT_FALSE(channel->accessChatters()->contains(inactive->getUserName()));
+    ASSERT_FALSE(channel->getUserColor(inactive->getUserName()).isValid());
+
+    const auto parse = [&](QByteArray text) {
+        const auto data = QByteArray("@id=saved-account;room-id=11148817;user-id=730011;"
+                                     "display-name=Primary_Account;tmi-sent-ts=1790452460376 "
+                                     ":primary_account!a@a.tmi.twitch.tv PRIVMSG #pajlada :") + text;
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(data, nullptr));
+        VectorMessageSink sink;
+        IrcMessageHandler::parseMessageInto(irc.get(), sink, channel.get());
+        return sink.messages().front();
+    };
+    const auto mentionTargets = [](const MessagePtr &msg) {
+        QStringList targets;
+        for (const auto &element : msg->elements)
+        {
+            if (dynamic_cast<const MentionElement *>(element.get()))
+            {
+                EXPECT_EQ(element->getLink().type, Link::UserInfo);
+                targets.append(element->getLink().value);
+            }
+        }
+        return targets;
+    };
+
+    EXPECT_EQ(mentionTargets(parse("Secondary_2X! secondary_2x_extra")),
+              QStringList{u"Secondary_2X"_s});
+    app.settings.findAllUsernames = false;
+    EXPECT_TRUE(mentionTargets(parse("secondary_2x")).isEmpty());
+    app.settings.findAllUsernames = true;
+
+    auto emotes = makeEmotes(Emote{.name = {u"secondary_2x"_s}});
+    const auto expectedEmote = emotes->begin()->second;
+    channel->setSeventvEmotes(std::move(emotes));
+    const auto combined = parse("secondary_2x @secondary_2x");
+    EXPECT_EQ(mentionTargets(combined), QStringList{u"secondary_2x"_s});
+    EXPECT_TRUE(std::ranges::any_of(combined->elements, [&](const auto &element) {
+        const auto *emote = dynamic_cast<const EmoteElement *>(element.get());
+        return emote && emote->getEmote() == expectedEmote;
+    }));
+    channel->setSeventvEmotes(std::make_shared<EmoteMap>());
+    accounts.accounts.removeFirstMatching([&](const auto &item) { return item == inactive; });
+    EXPECT_TRUE(mentionTargets(parse("secondary_2x")).isEmpty());
+}
+
 TEST(TestIrcMessageHandlerP, Integrity)
 {
     ASSERT_FALSE(UPDATE_SNAPSHOTS);  // make sure fixtures are actually tested
@@ -991,7 +1065,7 @@ TEST(IrcMessageHandler, RaidNoticeFromHistoryDoesNotGiveAnyoneABadge)
     EXPECT_EQ(parse("730001", ";is-raider=0"), 0);
 }
 
-TEST(IrcMessageHandler, DirectReplySoundUsesImmediateParentNotThreadRoot)
+TEST(IrcMessageHandler, DirectReplyNotificationsUseImmediateParentNotThreadRoot)
 {
     MockApplication app(QString::fromUtf8(R"({"highlighting":{"thread":{"directReplySoundOnly":true,"enableSound":true,"enableTaskbarFlashing":true}}})"));
     initializeHelix(&app.helix);
@@ -1023,22 +1097,40 @@ TEST(IrcMessageHandler, DirectReplySoundUsesImmediateParentNotThreadRoot)
     };
     const auto [direct, directAlert] = parse("730001", "730002", {}, thread);
     EXPECT_TRUE(directAlert.playSound);
+    EXPECT_TRUE(directAlert.windowAlert);
     const auto [other, otherAlert] = parse("730002", "730003", {}, thread);
     EXPECT_TRUE(other->flags.has(MessageFlag::SubscribedThread));
     EXPECT_TRUE(other->flags.has(MessageFlag::Highlighted));
     EXPECT_FALSE(otherAlert.playSound);
     EXPECT_FALSE(otherAlert.windowAlert);
-    EXPECT_TRUE(parse("730001", "730002", {}, {}).second.playSound);
-    EXPECT_FALSE(parse("730001", "730001", {}, thread).second.playSound);
-    EXPECT_FALSE(parse("730001", "730002", ";historical=1", thread).second.playSound);
-    EXPECT_FALSE(parse("", "730002", {}, thread).second.playSound);
+    const auto unloadedThread = parse("730001", "730002", {}, {}).second;
+    EXPECT_TRUE(unloadedThread.playSound);
+    EXPECT_TRUE(unloadedThread.windowAlert);
+    const auto selfReply = parse("730001", "730001", {}, {}).second;
+    EXPECT_FALSE(selfReply.playSound);
+    EXPECT_FALSE(selfReply.windowAlert);
+    const auto historical = parse("730001", "730002", ";historical=1", thread).second;
+    EXPECT_FALSE(historical.playSound);
+    EXPECT_FALSE(historical.windowAlert);
+    const auto unknownParent = parse("", "730002", {}, thread).second;
+    EXPECT_FALSE(unknownParent.playSound);
+    EXPECT_FALSE(unknownParent.windowAlert);
+    getSettings()->enableThreadHighlightTaskbar = false;
+    const auto soundOnly = parse("730001", "730002", {}, thread).second;
+    EXPECT_TRUE(soundOnly.playSound);
+    EXPECT_FALSE(soundOnly.windowAlert);
+    getSettings()->enableThreadHighlightTaskbar = true;
     getSettings()->enableThreadHighlight = false;
     EXPECT_TRUE(parse("730001", "730002", {}, thread).second.playSound);
+    EXPECT_FALSE(parse("730001", "730002", {}, thread).second.windowAlert);
     EXPECT_FALSE(parse("730002", "730003", {}, thread).second.playSound);
     getSettings()->enableThreadHighlight = true;
     getSettings()->enableDirectReplySound = false;
     EXPECT_TRUE(parse("730002", "730003", {}, thread).second.playSound);
     EXPECT_TRUE(parse("730002", "730003", {}, thread).second.windowAlert);
+    const auto alertOnly = parse("730001", "730002", {}, {}).second;
+    EXPECT_FALSE(alertOnly.playSound);
+    EXPECT_TRUE(alertOnly.windowAlert);
 }
 
 TEST(IrcMessageHandler, SeparateSimilarMessagesRemainVisibleForAllRoles)
@@ -1180,18 +1272,14 @@ TEST(IrcMessageHandler, ModerationWorkspaceRequiresActiveModsGrantAndChannelRole
 
     // Revoke synchronously before the queued journal request can run.
     const QPointer<QDialog> revoked(windows().front());
-    policy.revoked.insert("730501");
-    ++policy.revision;
-    configure("730501", {"testroom"});
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true, false, {"730501"});
     EXPECT_FALSE(module->hasChannelAccess());
     EXPECT_FALSE(canOpenModerationWorkspace(*channel));
     EXPECT_FALSE(revoked && revoked->isVisible());
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     EXPECT_TRUE(windows().isEmpty());
 
-    policy.revoked.remove("730501");
-    ++policy.revision;
-    configure("730501", {"testroom"});
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true);
     EXPECT_TRUE(module->hasChannelAccess());
     showModerationWorkspaceDialog(&parent, channel, "730504", "viewer");
     ASSERT_EQ(windows().size(), 1);
@@ -1281,6 +1369,78 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     drain.exec();
     EXPECT_EQ(sends, 21);
     EXPECT_FALSE(module->canAutomoderate(*channel));
+}
+
+TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLoss)
+{
+    using namespace eventreply;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts = app.accounts.twitch;
+    const QString uid = "730701";
+    accounts.accounts.append(std::make_shared<TwitchAccount>("eventmod", "", "", uid));
+    accounts.load();
+    accounts.currentUsername = "eventmod";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(), uid);
+
+    auto raidRoom = std::make_shared<TwitchChannel>("raidtest");
+    auto subRoom = std::make_shared<TwitchChannel>("subtest");
+    TwitchChannelTestAccess::setRoomId(*raidRoom, "730702");
+    TwitchChannelTestAccess::setRoomId(*subRoom, "730703");
+    TwitchChannelTestAccess::setMod(*raidRoom, true);
+    TwitchChannelTestAccess::setMod(*subRoom, true);
+    app.twitch.mockChannels["raidtest"] = raidRoom;
+    app.twitch.mockChannels["subtest"] = subRoom;
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision = 1;
+    policy.version = "1.0.0";
+    policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
+    policy.openAccess = true;
+    policy.source = "return function() return nil end";
+    ModeratorAutoRepliesTestAccess::configure(*module, policy, uid, {"raidtest", "subtest"}, "raidtest");
+    ASSERT_EQ(module->verifiedRooms().value("raidtest"), raidRoom->roomId());
+    ASSERT_EQ(module->verifiedRooms().value("subtest"), subRoom->roomId());
+    ASSERT_TRUE(saveRules(uid, {
+        {raidRoom->roomId(), Kind::Raid, {}, "Raid from {raider} with {viewers}", 3, 5, true},
+        {subRoom->roomId(), Kind::PaidSubscription, {}, "Thanks {user}", 1, 5, true},
+    }).isEmpty());
+
+    QStringList sent;
+    pajlada::Signals::ScopedConnection raidConnection(raidRoom->sendMessageSignal.connect(
+        [&](const QString &text, bool &ok) {
+            sent.append(text);
+            ok = true;
+            TwitchChannelTestAccess::setMod(*raidRoom, false);
+        }));
+    QEventLoop received;
+    pajlada::Signals::ScopedConnection subConnection(subRoom->sendMessageSignal.connect(
+        [&](const QString &text, bool &ok) {
+            sent.append(text);
+            ok = true;
+            received.quit();
+        }));
+    const auto incoming = [&](const TwitchChannel &target, const QByteArray &id,
+                              const QByteArray &eventTags) {
+        const auto raw = "@id=" + id + ";room-id=" + target.roomId().toUtf8() +
+            ";user-id=730704;login=viewer;display-name=viewer;badges=;system-msg=Event;"
+            "tmi-sent-ts=" + QByteArray::number(QDateTime::currentMSecsSinceEpoch()) +
+            ";msg-id=" + eventTags + " :tmi.twitch.tv USERNOTICE #" + target.getName().toUtf8();
+        std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(raw, nullptr));
+        ASSERT_TRUE(message);
+        IrcMessageHandler::instance().handleUserNoticeMessage(message.get(), app.twitch);
+    };
+    const QByteArray raidId = "7585621c-4603-4605-a92d-727a3bf70ea2";
+    const QByteArray raidTags = "raid;msg-param-login=raider;msg-param-viewerCount=15";
+    incoming(*raidRoom, raidId, raidTags);
+    incoming(*raidRoom, raidId, raidTags);
+    incoming(*subRoom, "7585621c-4603-4605-a92d-727a3bf70ea3",
+             "subgift;msg-param-sub-plan=1000;msg-param-recipient-user-name=viewer");
+    incoming(*subRoom, "7585621c-4603-4605-a92d-727a3bf70ea4",
+             "sub;msg-param-sub-plan=1000");
+    QTimer::singleShot(2000, &received, &QEventLoop::quit);
+    received.exec();
+    EXPECT_EQ(sent, (QStringList{"Raid from raider with 15", "Thanks viewer"}));
 }
 
 TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
@@ -1376,12 +1536,51 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     TwitchChannelTestAccess::setMod(*channel, false);
     incoming("role-lost", true);
     EXPECT_EQ(sends, 2);
+    ModeratorAutoRepliesTestAccess::setAccess(*module, false);
+    ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
+    EXPECT_TRUE(module->hasGrant());
+    EXPECT_TRUE(module->canAutomoderate(*ownChannel));
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true, true);
+    EXPECT_FALSE(module->hasGrant());
+    EXPECT_FALSE(module->canAutomoderate(*ownChannel));
+    ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
+    ModeratorAutoRepliesTestAccess::setAccess(*module, false);
+    EXPECT_TRUE(module->channels().empty());
+    EXPECT_FALSE(module->hasGrant());
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true, false, {"1000"});
+    EXPECT_FALSE(module->hasGrant());
+    EXPECT_FALSE(module->canAutomoderate(*ownChannel));
+    ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
+    ModeratorAutoRepliesTestAccess::setAccess(*module, false);
+    EXPECT_FALSE(module->hasGrant());
+
+    // A restoration from Noctis Server supersedes the obsolete GitHub ACL.
     policy.allowed.clear();
+    policy.revoked.insert("1000");
+    policy.openAccess = true;
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "1000",
         {"example"}, "example");
+    EXPECT_TRUE(module->hasGrant());
+    EXPECT_TRUE(module->canAutomoderate(*ownChannel));
+    EXPECT_FALSE(module->canAutomoderate(*wrongRoom));
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true, true);
+    ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
+    ModeratorAutoRepliesTestAccess::setAccess(*module, false);
     EXPECT_FALSE(module->hasGrant());
-    EXPECT_TRUE(module->channels().empty());
-    EXPECT_FALSE(module->canAutomoderate(*ownChannel));
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true);
+    ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
+    EXPECT_TRUE(module->hasGrant());
+    EXPECT_TRUE(module->canAutomoderate(*ownChannel));
+
+    ModeratorAutoRepliesTestAccess::participate(*module, false);
+    EXPECT_FALSE(module->hasGrant());
+    ModeratorAutoRepliesTestAccess::participate(*module, true);
+    ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
+    EXPECT_FALSE(module->hasGrant());
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true, true);
+    EXPECT_FALSE(module->hasGrant());
+    ModeratorAutoRepliesTestAccess::setAccess(*module, true);
+    EXPECT_TRUE(module->hasGrant());
 }
 
 TEST(IrcMessageHandler, ModeratorAutoRepliesSelectedRoleAndCategoryReply)
@@ -1959,11 +2158,11 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     moderator::Policy policy;
     policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed={"730001"};policy.source="return function(t,r) return nil end";
-    ModeratorAutoRepliesTestAccess::configure(*module,policy,"730001",{"automodtest"},"automodtest");
     auto ch=std::make_shared<TwitchChannel>("automodtest");
     TwitchChannelTestAccess::setRoomId(*ch,"730002");
     TwitchChannelTestAccess::setMod(*ch,true);
     app.twitch.mockChannels["automodtest"]=ch;
+    ModeratorAutoRepliesTestAccess::configure(*module,policy,"730001",{"automodtest"},"automodtest");
     ASSERT_TRUE(permittedAutoModeration(*ch));
 
     const QString mute="313969fe-cc9f-4a0a-83c6-172acbd96957";
@@ -2066,10 +2265,17 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         auto *tabs=dialog->findChild<QTabWidget *>("AutoModerationTabs");
         auto *dry=dialog->findChild<QCheckBox *>("AutoModerationDryRun");
         auto *save=dialog->findChild<QPushButton *>("SaveRules");
-        EXPECT_TRUE(tabs && tabs->count()==3);
+        EXPECT_TRUE(tabs && tabs->count()==4);
         EXPECT_TRUE(dry && save);
         if(tabs)
         {
+            auto *events = dialog->findChild<QWidget *>("EventReplyPage");
+            EXPECT_EQ(tabs->indexOf(events), 3);
+            if (events)
+            {
+                auto *eventChannel = events->findChild<QComboBox *>("EventReplyChannel");
+                EXPECT_TRUE(eventChannel && eventChannel->findData(ch->roomId()) >= 0);
+            }
             EXPECT_EQ(rewardFetchCalls,0);
             tabs->setCurrentIndex(1);
             EXPECT_EQ(rewardFetchCalls,1);

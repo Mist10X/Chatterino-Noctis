@@ -14,6 +14,17 @@ set(CHATTERINO_MIN_QT_VERSION 0x060403)
 option(CHATTERINO_DEBUG_NATIVE_MESSAGES "Debug native messages" OFF)
 option(CHATTERINO_STATIC_QT_BUILD "Static link Qt" OFF)
 option(NOCTIS_PUBLIC_RELAY "Build public Noctis relay access (Windows)" OFF)
+set(NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX "" CACHE STRING
+    "Hex-encoded Ed25519 public key for Noctis Server Mods decisions")
+if (NOT NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX STREQUAL "")
+    string(LENGTH "${NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX}" MODS_KEY_LENGTH)
+    if (NOT MODS_KEY_LENGTH EQUAL 64 OR
+        NOT NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX MATCHES "^[0-9A-Fa-f]+$")
+        message(FATAL_ERROR "NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX must contain 64 hex digits")
+    endif()
+    set_property(SOURCE common/network/PublicModsAccess.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX="${NOCTIS_MODS_ACCESS_PUBLIC_KEY_HEX}")
+endif()
 
 set(SOURCE_FILES
         Application.cpp
@@ -632,6 +643,10 @@ set(SOURCE_FILES
         providers/twitch/ModeratorExtension.hpp
         providers/twitch/AutoModeration.hpp
         providers/twitch/AutoModerationRules.hpp
+        providers/twitch/EventReplies.cpp
+        providers/twitch/EventReplies.hpp
+        providers/twitch/EventReplyInput.hpp
+        providers/twitch/EventReplyPage.hpp
         providers/twitch/IrcMessageHandler.hpp
         providers/twitch/PublicChatLogs.cpp
         providers/twitch/PublicChatLogs.hpp
@@ -649,6 +664,9 @@ set(SOURCE_FILES
         providers/twitch/ModeratorModule.hpp
         providers/twitch/ModeratorAutoReplies.cpp
         providers/twitch/ModeratorAutoReplies.hpp
+        common/network/PublicModsAccess.cpp
+        common/network/PublicModsAccess.hpp
+        common/network/PublicServerEndpoints.hpp
         providers/twitch/ModeratorReplyFeatures.hpp
         providers/twitch/ReplyQuestionConflicts.hpp
         providers/twitch/TwitchAccount.cpp
@@ -1069,6 +1087,7 @@ set(SOURCE_FILES
         widgets/helper/UploadPreview.hpp
         providers/twitch/ChannelStats.cpp
         providers/twitch/ChannelStats.hpp
+        providers/twitch/CategoryTracker.cpp
         widgets/dialogs/WelcomeDialog.cpp
         widgets/dialogs/WelcomeDialog.hpp
         widgets/helper/CornerBanners.hpp
@@ -1623,11 +1642,15 @@ if (WIN32)
         PUBLIC
         WinToast)
     if (NOCTIS_PUBLIC_RELAY)
-        target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp)
+        target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp
+            widgets/helper/PublicBanHistoryWidget.cpp
+            widgets/helper/PublicBanMarkers.cpp)
         target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
         set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
             providers/recentmessages/Api.cpp widgets/settingspages/MoltorinoPage.cpp
-            widgets/dialogs/WhatsNewDialog.cpp widgets/Window.cpp
+            widgets/dialogs/WhatsNewDialog.cpp widgets/dialogs/UserInfoPopup.cpp widgets/Window.cpp
+            widgets/helper/ChannelView.cpp
+            providers/twitch/ChannelStats.cpp providers/twitch/ModeratorAutoReplies.cpp
             providers/bttv/BttvLiveUpdates.cpp providers/seventv/SeventvEventAPI.cpp APPEND PROPERTY
             COMPILE_DEFINITIONS NOCTIS_PUBLIC_RELAY=1)
     endif()

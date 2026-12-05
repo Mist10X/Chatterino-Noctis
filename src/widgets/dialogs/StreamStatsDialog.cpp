@@ -570,8 +570,14 @@ QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
         auto *rows = new QVBoxLayout(box);
         rows->setContentsMargins(12, 8, 12, 8);
         rows->setSpacing(5);
-        qint64 covered = 0;
-        const auto addCategory = [rows](const QString &name, const QString &time) {
+        for (const auto &category : data.categories)
+        {
+            const auto name = category.name.isEmpty()
+                ? uiText("Twitch category %1").arg(category.id)
+                : category.name;
+            const auto time = category.seconds < 60
+                ? uiText("< 1 min")
+                : durationText(category.seconds);
             auto *row = new QHBoxLayout;
             auto *title = label(name, QStringLiteral("subtitle"));
             title->setTextFormat(Qt::PlainText);
@@ -579,26 +585,12 @@ QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
             row->addWidget(title, 1);
             row->addWidget(label(time, QStringLiteral("subtitle")), 0, Qt::AlignTop);
             rows->addLayout(row);
-        };
-        for (const auto &category : data.categories)
-        {
-            const auto name = category.name.isEmpty()
-                ? uiText("Twitch category %1").arg(category.id)
-                : category.name;
-            covered += category.seconds;
-            addCategory(name, category.seconds < 60 ? uiText("< 1 min") : durationText(category.seconds));
         }
-        const auto cutoff = data.live ? QDateTime::currentDateTime() : data.streamEnded;
-        const auto missed = cutoff.isValid() ? data.streamStarted.secsTo(cutoff) - covered : 0;
         if (data.categories.isEmpty())
         {
             auto *note = label(uiText("Category history is unavailable."), QStringLiteral("note"));
             note->setWordWrap(true);
             rows->addWidget(note);
-        }
-        else if (missed >= 60)
-        {
-            addCategory(uiText("No category observations"), durationText(missed));
         }
         layout->addWidget(section(uiText("Stream categories"), box));
     }

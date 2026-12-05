@@ -370,6 +370,12 @@ public:
     /// predictions-user-v1: the own bet was placed (here or elsewhere) or
     /// paid out.
     void handlePredictionUserEvent(const QJsonObject &payload);
+    void placePredictionBet(const QString &eventId, const QString &outcomeId,
+                            int points, const MoltorinoAuthToken &auth,
+                            std::function<void()> successCallback,
+                            std::function<void(const QString &)> failureCallback);
+    void confirmPredictionBet(const QString &eventId, const QString &outcomeId,
+                              int expectedTotal);
     void handleUserPointsUpdate(const QJsonObject &payload,
                                 const QString &observedAccountId = {});
     void refreshPrediction(bool force = false);
@@ -834,6 +840,11 @@ private:
     std::atomic<int> pinnedMessageRefreshFailures_{0};
     UniqueAccess<std::optional<PredictionEvent>> activePrediction_;
     std::atomic<bool> predictionFetchInFlight_{false};
+    bool predictionBetInFlight_ = false;
+    QString predictionStakeAccountId_;
+    QString predictionStakeRestoredFor_;
+    void setPredictionStakeAccount(const QString &accountId);
+    void rememberPredictionStake(const PredictionEvent &prediction) const;
     QDateTime lastPredictionRefreshAt_;
     QDateTime lastPredictionUpdateAt_;
     QString lastPredictionSystemMessageKey_;

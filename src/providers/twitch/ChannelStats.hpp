@@ -87,7 +87,8 @@ public:
     static void attach(const std::shared_ptr<Channel> &channel);
     /// Called only on a successful Twitch live-status response.
     static bool observeStreamStatus(const TwitchChannel &channel);
-    static void dismissEndNotice(const QString &channelName, bool anonymous);
+    static bool hasEndNotice(const TwitchChannel &channel);
+    static bool dismissEndNotice(TwitchChannel &channel);
     /// A copy of the numbers so far (empty if the channel is not counted).
     static ChannelStatsData get(const QString &channelName, bool anonymous = false);
     static void requestHistory(const QString &channelName, bool anonymous = false);

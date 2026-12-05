@@ -43,7 +43,7 @@ struct MessageLayoutContainer {
 
     void beginLayout(qreal width, float scale, float imageScale,
                      float emoteScale, float badgeScale, bool centerBadges,
-                     MessageFlags flags);
+                     MessageFlags flags, qreal rightInset = 0);
 
     void endLayout();
 
@@ -95,6 +95,7 @@ struct MessageLayoutContainer {
     qreal getHeight() const;
 
     int getFirstLineHeight() const;
+    qreal getLastLineCenter() const;
 
     float getScale() const;
 
@@ -167,6 +168,7 @@ private:
 
     bool centerBadges_ = false;
     qreal width_ = 0;
+    qreal lineWidth_ = 0;
     float descent_ = 0.F;
     MessageFlags flags_{};
 

@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QScrollArea>
 #include <QSplitter>
+#include <QTabWidget>
 #include <QToolButton>
 
 #include <algorithm>
@@ -25,6 +26,26 @@ namespace chatterino {
 class UserInfoPopupTestAccess
 {
 public:
+    static void setLive(UserInfoPopup &card, int viewers)
+    {
+        card.isUserLive_ = viewers > 0;
+        card.liveViewerCount_ = viewers;
+        card.updateLiveIndicatorDisplay();
+    }
+
+    static void enableBanNavigation(UserInfoPopup &card, int page)
+    {
+        card.ui_.contentTabs->setTabEnabled(page, true);
+        card.updateMessagesHeader();
+    }
+
+#ifdef NOCTIS_PUBLIC_RELAY
+    static void setBanCount(UserInfoPopup &card, std::optional<qint64> count)
+    {
+        card.setPublicBanCount(count);
+    }
+#endif
+
     static void checkTargetRoles(QJsonArray &checks)
     {
         UserInfoPopup card(false, nullptr, true);

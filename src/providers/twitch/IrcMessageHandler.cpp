@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/AutoModeration.hpp"
+#include "providers/twitch/EventReplyInput.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
 #include "providers/twitch/WhisperHistory.hpp"
 
@@ -632,6 +633,13 @@ void IrcMessageHandler::handlePrivMessage(Communi::IrcPrivateMessage *message,
     }
 
     parsePrivMessageInto(message, *twitchChannel, twitchChannel, true);
+    if (!message->isAction() && !twitchChannel->isAnonymous())
+    {
+        if (const auto redemption = eventreply::fromRewardMessage(
+                message->tags(), twitchChannel->roomId(), message->nick(),
+                QDateTime::currentMSecsSinceEpoch()))
+            eventreply::observe(*twitchChannel, *redemption);
+    }
 
     // a 7TV personal set the EventAPI did not announce (yet)
     SeventvPersonalLookup::instance().noteChatter(
@@ -666,16 +674,19 @@ void IrcMessageHandler::parsePrivMessageInto(
         channel->noteOwnMessageSent();
     }
 
-    IrcMessageHandler::addMessage(message, sink, channel,
-                                  unescapeZeroWidthJoiner(message->content()),
+    const auto content = unescapeZeroWidthJoiner(message->content());
+    const bool isAction = message->isAction();
+    IrcMessageHandler::addMessage(message, sink, channel, content,
                                   *getApp()->getTwitch(),
                                   {
-                                      .isAction = message->isAction(),
+                                      .isAction = isAction,
                                       .allowModeratorAutoReply = live,
                                   });
-    if (live && channel && !message->isAction())
-        observeAutoModerationMessage(*channel,message->tags(),message->nick(),
-                                      unescapeZeroWidthJoiner(message->content()));
+    if (live && channel && !isAction)
+    {
+        observeAutoModerationMessage(*channel, message->tags(), message->nick(),
+                                     content);
+    }
 }
 
 void IrcMessageHandler::handleRoomStateMessage(Communi::IrcMessage *message)
@@ -1016,6 +1027,12 @@ void IrcMessageHandler::handleUserNoticeMessage(Communi::IrcMessage *message,
     parseUserNoticeMessageInto(message, *channel, channel);
 
     // Live events only (history goes through parseUserNoticeMessageInto alone)
+    if (!channel->isAnonymous())
+    {
+        if (const auto event = eventreply::fromUserNotice(
+                message->tags(), channel->roomId(), QDateTime::currentMSecsSinceEpoch()))
+            eventreply::observe(*channel, *event);
+    }
     const auto msgId = message->tag("msg-id").toString();
     if (msgId == u"raid")
     {

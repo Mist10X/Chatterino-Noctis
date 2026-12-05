@@ -17,13 +17,16 @@
 #include <QVariantAnimation>
 
 #include <memory>
+#include <set>
 #include <unordered_map>
+#include <vector>
 
 namespace chatterino {
 
 inline constexpr int NOTEBOOK_TAB_HEIGHT = 28;
 
 class SplitContainer;
+class Split;
 
 class NotebookTab : public Button
 {
@@ -100,9 +103,10 @@ public:
                               const ChannelView &channelViewSource);
     void copyHighlightStateAndSourcesFrom(const NotebookTab *sourceTab);
     void setHighlightsEnabled(const bool &newVal);
-    void newHighlightSourceAdded(const ChannelView &channelViewSource);
+    void pruneHighlightSources(const std::vector<Split *> &splits);
     bool hasHighlightsEnabled() const;
     HighlightState highlightState() const;
+    size_t highlightCount() const;
 
     void moveAnimated(QPoint targetPos, bool animated = true);
 
@@ -157,13 +161,18 @@ private:
     bool avatarOnly() const;
     int avatarDiameter() const;
     void paintAvatar(QPainter &painter, QRect rect, const QColor &text);
+    int highlightBadgeSpace() const;
+    void paintHighlightBadge(QPainter &painter, const QRectF &body,
+                             const QColor &color, qreal scale) const;
 
     bool shouldMessageHighlight(const ChannelView &channelViewSource) const;
 
+    using HighlightMessages = std::set<std::weak_ptr<const Message>, std::owner_less<>>;
     struct HighlightSource {
         HighlightState state = HighlightState::None;
         std::shared_ptr<QColor> color;
         std::size_t sequence = 0;
+        HighlightMessages messages;
     };
 
     using HighlightSources =
@@ -172,9 +181,8 @@ private:
     std::shared_ptr<QColor> highlightColor_;
     std::size_t lastHighlightSequence_ = 0;
 
-    void removeHighlightStateChangeSources(const HighlightSources &toRemove);
-    void removeHighlightSource(const ChannelView::ChannelViewID &source);
     void updateHighlightStateDueSourcesChange();
+    void setDisplayedHighlightState(HighlightState state, size_t count = 0);
 
     void recreateCloseMultipleTabsMenu(NotebookTabLocation tabLocation);
 
@@ -198,6 +206,7 @@ private:
     NotebookTabLocation tabLocation_ = NotebookTabLocation::Top;
 
     HighlightState highlightState_ = HighlightState::None;
+    size_t highlightCount_ = 0;
     bool highlightEnabled_ = true;
     QAction *highlightNewMessagesAction_;
 

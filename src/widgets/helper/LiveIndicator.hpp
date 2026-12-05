@@ -4,31 +4,16 @@
 
 #pragma once
 
-#include "widgets/BaseWidget.hpp"
+#include <QToolButton>
 
 namespace chatterino {
 
-class LiveIndicator : public BaseWidget
+class LiveIndicator : public QToolButton
 {
 public:
     LiveIndicator(QWidget *parent = nullptr);
 
-    void setViewers(int viewers);
-    void setTextMode(bool textMode);
-
-protected:
-    void scaleChangedEvent(float newScale) override;
-    void paintEvent(QPaintEvent *event) override;
-    void enterEvent(QEnterEvent *event) override;
-    void leaveEvent(QEvent *event) override;
-
-private:
-    void updateScale();
-    QString displayText() const;
-
-    bool hovered = false;
-    bool textMode_ = false;
-    int viewers_ = 0;
+    void setViewers(int viewers, bool showViewerCount);
 };
 
 }  // namespace chatterino

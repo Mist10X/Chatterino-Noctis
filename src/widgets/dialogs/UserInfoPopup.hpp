@@ -64,6 +64,7 @@ struct IvrSubage;
 struct IvrUserProfile;
 class LabelButton;
 class LiveIndicator;
+class PublicBanHistoryWidget;
 class UsercardResizeGrip;
 class UsercardMotionViewport;
 class ChannelAvatarLabel;
@@ -113,6 +114,7 @@ public:
     void setYouTubeContext();
 
     void setOfflinePreviewData(const UserInfoPreviewData &data);
+    void showPublicBanHistory();
     /// Offline preview only: show the moderation strip as for a moderator.
     void previewModerationStrip(bool countsLoaded = true);
     void previewModerationTimeout(const QDateTime &expiresAt);
@@ -141,6 +143,7 @@ protected:
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
 #endif
     void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     void drawOutline(QPainter &painter) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
@@ -197,6 +200,13 @@ private:
     void hideUsercardSubGiftRow();
     void resetUsercardInfoRows();
     void applyIvrUserProfile(const IvrUserProfile &profile);
+    void clearPublicBanSummary();
+    void refreshPublicBanSummary();
+    void clearPublicBanCount();
+    void refreshPublicBanCount();
+    void setPublicBanCount(std::optional<qint64> count);
+    void requestMorePublicBanHistory();
+    bool isCurrentPublicBanHistory(size_t generation, const QString &accountId) const;
     void updateLiveIndicatorDisplay();
     void updateResponsiveLayout();
     /// Header line above messages/roles: "Сообщения в чате #channel",
@@ -357,6 +367,15 @@ private:
     bool publicHistoryWindowLimited_ = false;
 
     QString kickUserSlug_;
+    QTimer *banSummaryTimer_ = nullptr;
+    std::optional<quint64> banSummaryLease_;
+    QString banSummaryUserId_;
+    size_t banSummaryGeneration_ = 0;
+    std::optional<qint64> publicBanCount_;
+    QString banHistoryCursor_;
+    bool banHistoryLoaded_ = false;
+    bool banHistoryLoading_ = false;
+    bool banHistoryRestart_ = false;
     QPointer<QWidget> moderationReasonPopup_;
 
     // The channel the popup was opened from (e.g. /mentions or #forsen). Can be a special channel.
@@ -440,6 +459,8 @@ private:
         QTabWidget *contentTabs = nullptr;
         QWidget *messagesPage = nullptr;
         UsercardRolesPage *rolesPage = nullptr;
+        PublicBanHistoryWidget *banSummaryPage = nullptr;
+        LabelButton *bansToggle = nullptr;
         QLabel *messagesHeading = nullptr;
         QWidget *messagesHeader = nullptr;
         QWidget *headingGroup = nullptr;

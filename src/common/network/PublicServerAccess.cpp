@@ -1,4 +1,8 @@
 #include "common/network/PublicServerAccess.hpp"
+#include "common/network/PublicModsAccess.hpp"
+#include "common/network/PublicBanCountsProtocol.hpp"
+#include "common/network/PublicBanSummaryProtocol.hpp"
+#include "common/network/PublicBanHistoryProtocol.hpp"
 #include "common/network/PublicServerAccessPolicy.hpp"
 #include "common/network/PublicServerIntro.hpp"
 
@@ -12,6 +16,7 @@
 #include "singletons/Settings.hpp"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
@@ -40,6 +45,7 @@ namespace {
 
 QMutex leaseMutex;
 std::optional<PublicServerCredential> lease;
+std::optional<PublicServerCredential> policyCredential;
 QDeadlineTimer leaseExpiry;
 bool leasePending = false;
 
@@ -212,6 +218,7 @@ public:
             {
                 QMutexLocker guard(&leaseMutex);
                 lease.reset();
+                policyCredential.reset();
                 leasePending = false;
             }
             if (auto oldReply = this->reply_)
@@ -221,13 +228,12 @@ public:
             }
             if (this->credential_)
             {
-                auto *logout = this->send(QStringLiteral("/client/logout"), &*this->credential_, this->lastRoute_);
+                auto *logout = this->send(QStringLiteral("/client/logout"), *this->credential_, this->lastRoute_);
                 QObject::connect(logout, &QNetworkReply::finished, logout, &QObject::deleteLater);
             }
             this->uid_ = uid;
             this->credential_.reset();
             this->status_ = QStringLiteral("request");
-            this->promptAllowed_.reset();
             this->manualStatusRequested_ = false;
             this->requestCode_.clear();
             this->requestClicked_ = false;
@@ -262,14 +268,13 @@ public:
                 ? QStringLiteral("credential_unreadable")
                 : state == CredentialState::Missing && !interactive
                     ? QStringLiteral("request") : QStringLiteral("unavailable");
-            const auto &args = getApp()->getArgs();
-            if (!interactive && !args.uiSnapshot && !args.dontSaveSettings && !args.isolationReport)
-            {
-                this->query(false, false, 0);
-            }
             return;
         }
         this->credential_->generation = this->generation_;
+        {
+            QMutexLocker guard(&leaseMutex);
+            policyCredential = this->credential_;
+        }
         this->query(interactive, interactive, 0);
     }
 
@@ -280,13 +285,12 @@ public:
 
     bool shouldShowPrompt() const
     {
-        return getSettings()->mist1xShareId &&
-               (this->uid_.isEmpty() || this->promptAllowed_.value_or(false));
+        return getSettings()->mist1xShareId;
     }
 
     bool shouldShowOutage() const
     {
-        return showPublicServerOutage(this->shouldShowPrompt(), this->manualStatusRequested_);
+        return this->shouldShowPrompt() || this->manualStatusRequested_;
     }
 
     QString requestCode() const
@@ -294,8 +298,196 @@ public:
         return this->requestCode_;
     }
 
+    void requestBanSummary(const QString &targetId, QObject *caller,
+                           PublicBanSummaryCallback callback)
+    {
+        this->requestBanData(targetId, std::nullopt, caller, std::move(callback),
+                             ban_summary::readSummary);
+    }
+
+    void requestBanHistory(const QString &targetId, QString cursor, QObject *caller,
+                           PublicBanHistoryCallback callback)
+    {
+        const auto readPage = [cursor](const QJsonObject &response,
+                                       const QString &userId, qint64 nowMs) {
+            return ban_history::readPage(response, userId, cursor, nowMs);
+        };
+        this->requestBanData(targetId, std::move(cursor), caller, std::move(callback),
+                             readPage);
+    }
+
+    void requestBanCounts(const QStringList &userIds, QObject *caller,
+                          PublicBanCountsCallback callback)
+    {
+        if (!ban_counts::validUserIds(userIds))
+        {
+            callback(std::nullopt);
+            return;
+        }
+        this->requestSignedBanData(
+            QStringLiteral("/client/ban-counts"), ban_counts::MaxReplyBytes,
+            caller, std::move(callback),
+            [userIds](QByteArrayView clientId) {
+                return ban_counts::targetBody(clientId, userIds);
+            },
+            [userIds](QByteArrayView keyHash, QByteArrayView clientId,
+                      QByteArrayView nonce) {
+                return ban_counts::proofBody(keyHash, clientId, userIds, nonce);
+            },
+            [userIds](const QJsonObject &response, qint64 nowMs) {
+                return ban_counts::readCounts(response, userIds, nowMs);
+            });
+    }
+
 private:
-    QNetworkReply *send(const QString &path, const PublicServerCredential *credential, int route,
+    template <typename Result, typename ReadResponse>
+    void requestBanData(const QString &targetId, std::optional<QString> cursor,
+                        QObject *caller,
+                        std::function<void(std::optional<Result>)> callback,
+                        ReadResponse readResponse)
+    {
+        if (!ban_summary::validUserId(targetId) ||
+            (cursor && !ban_history::validCursor(*cursor)))
+        {
+            callback(std::nullopt);
+            return;
+        }
+
+        this->requestSignedBanData(
+            cursor ? QStringLiteral("/client/ban-history")
+                   : QStringLiteral("/client/ban-summary"),
+            cursor ? ban_history::MaxReplyBytes : ban_summary::MaxReplyBytes,
+            caller, std::move(callback),
+            [targetId, cursor](QByteArrayView clientId) {
+                return cursor ? ban_history::targetBody(clientId, targetId, *cursor)
+                              : ban_summary::targetBody(clientId, targetId);
+            },
+            [targetId, cursor](QByteArrayView keyHash, QByteArrayView clientId,
+                               QByteArrayView nonce) {
+                return cursor
+                    ? ban_history::proofBody(keyHash, clientId, targetId, *cursor, nonce)
+                    : ban_summary::proofBody(keyHash, clientId, targetId, nonce);
+            },
+            [targetId, readResponse = std::move(readResponse)](
+                const QJsonObject &response, qint64 nowMs) {
+                return readResponse(response, targetId, nowMs);
+            });
+    }
+
+    template <typename Result, typename MakeTarget, typename MakeProof,
+              typename ReadResponse>
+    void requestSignedBanData(
+        const QString &path, int maxReplyBytes, QObject *caller,
+        std::function<void(std::optional<Result>)> callback,
+        MakeTarget makeTarget, MakeProof makeProof, ReadResponse readResponse)
+    {
+        const auto credential = publicServerCredential();
+        if (!credential)
+        {
+            callback(std::nullopt);
+            return;
+        }
+        const auto clientId = credential->id;
+        const auto current = [clientId, accountId = credential->twitchId,
+                              generation = credential->generation] {
+            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+            const auto activeLease = publicServerCredential();
+            return getSettings()->mist1xShareId && account && !account->isAnon() &&
+                   account->getUserId().toLatin1() == accountId && activeLease &&
+                   activeLease->id == clientId && activeLease->twitchId == accountId &&
+                   activeLease->generation == generation;
+        };
+        if (!current())
+        {
+            callback(std::nullopt);
+            return;
+        }
+
+        const QPointer<QObject> alive(caller);
+        const int route = this->lastRoute_;
+        auto complete = [alive, current, callback = std::move(callback)](
+                            std::optional<Result> data) {
+            if (alive)
+            {
+                callback(current() ? std::move(data) : std::nullopt);
+            }
+        };
+        auto *challenge = this->postBanData(
+            route, path, makeTarget(clientId),
+            ban_summary::MaxReplyBytes, caller);
+        QObject::connect(
+            challenge, &QNetworkReply::finished, this,
+            [this, challenge, route, path, clientId, alive, current,
+             maxReplyBytes, makeProof = std::move(makeProof), readResponse = std::move(readResponse),
+             complete = std::move(complete),
+             keyHash = QCryptographicHash::hash(credential->key,
+                                                QCryptographicHash::Sha256)]() mutable {
+                challenge->deleteLater();
+                if (!alive || !current())
+                {
+                    keyHash.fill('\0');
+                    complete(std::nullopt);
+                    return;
+                }
+                const auto nonce = ban_summary::challengeNonce(
+                    this->banDataReply(*challenge, ban_summary::MaxReplyBytes));
+                if (nonce.isEmpty())
+                {
+                    keyHash.fill('\0');
+                    complete(std::nullopt);
+                    return;
+                }
+
+                const auto body = makeProof(keyHash, clientId, nonce);
+                keyHash.fill('\0');
+                auto *reply = this->postBanData(route, path, body, maxReplyBytes, alive.data());
+                QObject::connect(
+                    reply, &QNetworkReply::finished, this,
+                    [this, reply, maxReplyBytes, readResponse = std::move(readResponse),
+                     complete = std::move(complete)] {
+                        reply->deleteLater();
+                        complete(readResponse(
+                            this->banDataReply(*reply, maxReplyBytes),
+                            QDateTime::currentMSecsSinceEpoch()));
+                    });
+            });
+    }
+
+    QNetworkReply *postBanData(int route, const QString &path,
+                              const QJsonObject &body, int maxReplyBytes,
+                              QObject *caller)
+    {
+        const auto request = ban_summary::makeRequest(
+            publicServerUrl(route, path), PublicStatusTimeoutMs);
+
+        auto *reply = this->manager_.post(
+            request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+        reply->setReadBufferSize(maxReplyBytes + 1);
+        QObject::connect(caller, &QObject::destroyed, reply, &QNetworkReply::abort);
+        QTimer::singleShot(PublicStatusTimeoutMs, reply, [reply] {
+            if (!reply->isFinished())
+                reply->abort();
+        });
+        QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply, maxReplyBytes] {
+            if (reply->bytesAvailable() > maxReplyBytes)
+                reply->abort();
+        });
+        return reply;
+    }
+
+    QJsonObject banDataReply(QNetworkReply &reply, int maxReplyBytes)
+    {
+        if (reply.error() != QNetworkReply::NoError ||
+            reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200 ||
+            reply.rawHeader("X-Noctis-Relay") != "1" ||
+            reply.bytesAvailable() > maxReplyBytes)
+        {
+            return {};
+        }
+        return QJsonDocument::fromJson(reply.readAll()).object();
+    }
+
+    QNetworkReply *send(const QString &path, const PublicServerCredential &credential, int route,
                         bool automatic = false)
     {
         QNetworkRequest request(publicServerUrl(route, path));
@@ -304,17 +496,17 @@ private:
         request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
         request.setTransferTimeout(PublicStatusTimeoutMs);
-        if (credential)
-        {
-            request.setRawHeader("X-Noctis-Client", credential->id);
-            request.setRawHeader("X-Noctis-Key", credential->key);
-        }
-        else
-        {
-            request.setRawHeader("X-Noctis-Prompt-Only", "1");
-        }
-        request.setRawHeader("X-Noctis-Twitch", credential ? credential->twitchId : this->uid_);
+        request.setRawHeader("X-Noctis-Client", credential.id);
+        request.setRawHeader("X-Noctis-Key", credential.key);
+        request.setRawHeader("X-Noctis-Twitch", credential.twitchId);
         request.setRawHeader("X-Noctis-Version", MIST1X_VERSION);
+        if (path == QStringLiteral("/client/status") ||
+            path == QStringLiteral("/client/start"))
+        {
+            const auto profile = modsaccess::installationId().toLatin1();
+            request.setRawHeader("X-Noctis-Installation",
+                                 profile.isEmpty() ? QByteArrayLiteral("invalid") : profile);
+        }
         if (path == QStringLiteral("/client/start"))
             request.setRawHeader("X-Noctis-Login", this->login_);
         if (automatic)
@@ -335,12 +527,13 @@ private:
 
     void query(bool interactive, bool application, int route, bool automatic = false)
     {
-        const auto *credential = this->credential_ ? &*this->credential_ : nullptr;
+        if (!this->credential_)
+            return;
         {
             QMutexLocker guard(&leaseMutex);
             // A previously registered installation may still be obtaining its
             // first lease when the tabs start requesting history.
-            leasePending = credential && (!lease || leaseExpiry.hasExpired()) &&
+            leasePending = (!lease || leaseExpiry.hasExpired()) &&
                 (this->status_ == QStringLiteral("request") ||
                  this->status_ == QStringLiteral("approved") ||
                  this->status_ == QStringLiteral("reconnecting") ||
@@ -348,7 +541,7 @@ private:
         }
         const auto generation = this->generation_;
         auto *reply = this->send(application ? QStringLiteral("/client/start") : QStringLiteral("/client/status"),
-                                 credential, route, automatic);
+                                 *this->credential_, route, automatic);
         this->reply_ = reply;
         QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, generation, interactive, application, route, automatic] {
             reply->deleteLater();
@@ -360,9 +553,6 @@ private:
             const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const auto result = QJsonDocument::fromJson(reply->readAll()).object();
             QString status = recognized ? result["status"].toString() : QString{};
-            if (recognized && code == 200 && reply->error() == QNetworkReply::NoError &&
-                !transientPublicStatus(status))
-                updatePublicServerPrompt(this->promptAllowed_, reply->rawHeader("X-Noctis-Suppress-Prompt"));
             if (recognized && code == 429 && status.isEmpty())
                 status = QStringLiteral("busy");
             if (recognized && (code == 401 || code == 403) && status.isEmpty())
@@ -378,13 +568,6 @@ private:
             }
             const bool clicked = interactive || this->requestClicked_;
             this->requestClicked_ = false;
-            if (!this->credential_)
-            {
-                this->timer_.setInterval(5 * 60 * 1000);
-                if (clicked)
-                    this->update(true);
-                return;
-            }
             if (recognized && applicationAlreadyProcessed(status))
                 rememberApplied(*this->credential_);
             if (!status.isEmpty())
@@ -397,7 +580,7 @@ private:
                 return;
             }
             if (!application && !clicked &&
-                shouldAutoApply(autoApplicationEnabled() && this->promptAllowed_.value_or(false),
+                shouldAutoApply(autoApplicationEnabled(),
                                 getSettings()->mist1xShareId,
                                 !this->uid_.isEmpty(),
                                 QFileInfo::exists(appliedMarker(*this->credential_)),
@@ -502,7 +685,6 @@ private:
     bool applicationRetryQueued_ = false;
     int applicationRetries_ = 0;
     QString status_ = QStringLiteral("request");
-    std::optional<bool> promptAllowed_;
     bool manualStatusRequested_ = false;
     QString requestCode_;
 };
@@ -566,8 +748,8 @@ QString publicServerStatus()
     if (status == QStringLiteral("pending"))
     {
         const auto code = controller->requestCode();
-        return code.isEmpty() ? uiText("Waiting for the server administrator to approve access.")
-                              : uiText("Waiting for the server administrator to approve access. Application code: %1").arg(code);
+        return code.isEmpty() ? uiText("Waiting for Noctis Server to approve access.")
+                              : uiText("Waiting for Noctis Server to approve access. Application code: %1").arg(code);
     }
     if (status == QStringLiteral("rejected") || status == QStringLiteral("blocked") || status == QStringLiteral("denied"))
         return uiText("Noctis Server access is unavailable for this account.");
@@ -578,13 +760,19 @@ QString publicServerStatus()
             return {};
         return uiText("Noctis Server is temporarily unavailable.");
     }
-    return uiText("Request access to Noctis Server. Approval is manual.");
+    return uiText("Request access to Noctis Server to connect.");
 }
 
 std::optional<PublicServerCredential> publicServerCredential()
 {
     QMutexLocker guard(&leaseMutex);
     return leaseExpiry.hasExpired() ? std::nullopt : lease;
+}
+
+std::optional<PublicServerCredential> publicServerPolicyCredential()
+{
+    QMutexLocker guard(&leaseMutex);
+    return policyCredential;
 }
 
 bool publicServerLeasePending()
@@ -603,15 +791,47 @@ void rejectPublicServerLease(quint64 generation)
     }
 }
 
-QUrl publicServerUrl(int route, const QString &path)
+void requestPublicBanSummary(const QString &userId, QObject *caller,
+                             PublicBanSummaryCallback callback)
 {
-    static const std::array hosts{QStringLiteral("fast-yak-7698.a.tuna.free"),
-                                  QStringLiteral("womanly-calm-fossa.cloudpub.ru")};
-    QUrl url;
-    url.setScheme(QStringLiteral("https"));
-    url.setHost(hosts.at(route));
-    url.setPath(path);
-    return url;
+    if (!caller || !callback)
+    {
+        return;
+    }
+    if (!controller)
+    {
+        callback(std::nullopt);
+        return;
+    }
+    controller->requestBanSummary(userId, caller, std::move(callback));
+}
+
+void requestPublicBanHistory(const QString &userId, QString cursor, QObject *caller,
+                             PublicBanHistoryCallback callback)
+{
+    if (!caller || !callback)
+        return;
+    if (!controller)
+    {
+        callback(std::nullopt);
+        return;
+    }
+    controller->requestBanHistory(userId, std::move(cursor), caller, std::move(callback));
+}
+
+void requestPublicBanCounts(const QStringList &userIds, QObject *caller,
+                            PublicBanCountsCallback callback)
+{
+    if (!caller || !callback)
+    {
+        return;
+    }
+    if (!controller)
+    {
+        callback(std::nullopt);
+        return;
+    }
+    controller->requestBanCounts(userIds, caller, std::move(callback));
 }
 
 }  // namespace chatterino::noctis

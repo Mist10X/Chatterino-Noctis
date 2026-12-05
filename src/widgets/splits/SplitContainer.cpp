@@ -254,10 +254,10 @@ void SplitContainer::addSplit(Split *split)
                              }
                          });
 
-    conns.managedConnect(split->channelChanged, [this, split] {
+    conns.managedConnect(split->channelChanged, [this] {
         if (this->tab_ != nullptr)
         {
-            this->tab_->newHighlightSourceAdded(split->getChannelView());
+            this->tab_->pruneHighlightSources(this->splits_);
         }
     });
 
@@ -785,6 +785,10 @@ void SplitContainer::focusInEvent(QFocusEvent * /*event*/)
 
 void SplitContainer::refreshTab()
 {
+    if (this->tab_)
+    {
+        this->tab_->pruneHighlightSources(this->splits_);
+    }
     this->refreshTabTitle();
     this->refreshTabLiveStatus();
 }

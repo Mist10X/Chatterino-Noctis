@@ -10,16 +10,20 @@
 #include "mocks/BaseApplication.hpp"
 #include "mocks/Logging.hpp"
 #include "mocks/TwitchIrcServer.hpp"
+#include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/ChannelPointReward.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchReadConnectionPool.hpp"
 #include "Test.hpp"
 #include "TwitchChannelTestAccess.hpp"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+#include <QThread>
 
 #include <memory>
 #include <vector>
@@ -86,6 +90,54 @@ TEST(TwitchChannel, LiveUpdateGrouping)
     // Updates more than five seconds apart start a new group.
     addEmote("FourthEmote", nextDay.addSecs(10));
     EXPECT_EQ(channel->countMessages(), 3);
+}
+
+TEST(TwitchCategoryTracker, LoadsDiskHistoryAsynchronouslyAndKeepsNewObservationsVisible)
+{
+    class CategoryApplication : public mock::BaseApplication
+    {
+    public:
+        bool isTest() const override
+        {
+            // Exercise the real disk path in BaseApplication's QTemporaryDir.
+            return false;
+        }
+    } app;
+
+    using namespace categorytracker;
+    const QString uid = "902110123";
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    const QDir dir(app.getPaths().settingsDirectory + "/category-tracker");
+    states().remove(uid);
+    const auto path = dir.filePath(uid + ".json");
+    ASSERT_EQ(updateFile(dir, uid, "stream", "game1", "First game", now - 60,
+                         now - 50, true).category, "game1");
+
+    const auto waitFor = [](auto predicate) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!predicate() && timer.elapsed() < 2000)
+        {
+            QCoreApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return predicate();
+    };
+
+    // The disk result can be applied only after the method returns and Qt
+    // dispatches the worker's callback on the GUI thread.
+    EXPECT_TRUE(latest(uid).category.isEmpty());
+    ASSERT_TRUE(waitFor([&] { return latest(uid).category == "game1"; }));
+
+    observe(uid, "stream", "game2", "Second game",
+            QDateTime::fromSecsSinceEpoch(now - 60));
+    EXPECT_EQ(latest(uid).category, "game2");
+    ASSERT_TRUE(waitFor([&] { return readObject(path).value("category") == "game2"; }));
+    const auto persisted = State::decode(readObject(path));
+    EXPECT_EQ(persisted.stream, "stream");
+    EXPECT_EQ(persisted.completed.value("game1"), 10);
+    QCoreApplication::processEvents();
+    states().remove(uid);
 }
 
 TEST(TwitchConnectionNotice, NewOutageAppearsAtEndAndRetriesAreCoalesced)
@@ -558,6 +610,54 @@ TEST(TwitchChannel, PredictionPubSubUpdateSetsActivePrediction)
     EXPECT_EQ(prediction->outcomes[0].title, "Yes");
     EXPECT_EQ(prediction->outcomes[1].title, "No");
     EXPECT_EQ(signalCount, 1);
+}
+
+TEST(TwitchChannel, ConfirmedPredictionStakeSurvivesRecreatingChannel)
+{
+    MockApplication app;
+    TwitchChannel::PredictionEvent prediction;
+    prediction.id = "prediction-1";
+    prediction.status = "ACTIVE";
+    prediction.outcomes.push_back({.id = "outcome-1"});
+
+    {
+        TwitchChannel channel("example");
+        TwitchChannelTestAccess::setRoomId(channel, "111");
+        TwitchChannelTestAccess::setPredictionAccount(channel, "222");
+        channel.setActivePrediction(prediction);
+        channel.confirmPredictionBet(prediction.id, "outcome-1", 1000);
+        ASSERT_EQ((*channel.accessPrediction())->selfPoints, 1000);
+    }
+
+    TwitchChannel reopened("example");
+    TwitchChannelTestAccess::setRoomId(reopened, "111");
+    TwitchChannelTestAccess::setPredictionAccount(reopened, "222");
+    reopened.setActivePrediction(prediction);
+    ASSERT_EQ((*reopened.accessPrediction())->selfPoints, 1000);
+    EXPECT_EQ((*reopened.accessPrediction())->selfOutcomeId, "outcome-1");
+
+    reopened.confirmPredictionBet(prediction.id, "outcome-1", 1500);
+    const QJsonObject bet{{"event_id", prediction.id},
+                          {"outcome_id", "outcome-1"}, {"points", 500}};
+    reopened.handlePredictionUserEvent(QJsonObject{
+        {"type", "prediction-made"}, {"topic", "predictions-user-v1.222"},
+        {"data", QJsonObject{{"prediction", bet}}},
+    });
+    EXPECT_EQ((*reopened.accessPrediction())->selfPoints, 1500);
+
+    TwitchChannelTestAccess::setPredictionAccount(reopened, "333");
+    EXPECT_EQ((*reopened.accessPrediction())->selfPoints, 0);
+    reopened.handlePredictionUserEvent(QJsonObject{
+        {"type", "prediction-made"}, {"topic", "predictions-user-v1.222"},
+        {"data", QJsonObject{{"prediction", bet}}},
+    });
+    EXPECT_EQ((*reopened.accessPrediction())->selfPoints, 0);
+    TwitchChannelTestAccess::setPredictionAccount(reopened, "222");
+    EXPECT_EQ((*reopened.accessPrediction())->selfPoints, 1500);
+
+    prediction.id = "prediction-2";
+    reopened.setActivePrediction(prediction);
+    EXPECT_EQ((*reopened.accessPrediction())->selfPoints, 0);
 }
 
 TEST(TwitchChannel, PredictionCanceledClearsActivePrediction)

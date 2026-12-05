@@ -1,3 +1,6 @@
+#include "common/network/PublicBanCountsProtocol.hpp"
+#include "common/network/PublicBanSummaryProtocol.hpp"
+#include "common/network/PublicBanHistoryProtocol.hpp"
 #include "common/network/PublicContentPath.hpp"
 #include "common/network/PublicServerAccessPolicy.hpp"
 #include "common/network/SeventvRelayMedia.hpp"
@@ -6,6 +9,354 @@
 #include "Test.hpp"
 
 using namespace chatterino::noctis;
+
+TEST(PublicBanCounts, RequestIdsMustBeCanonicalDistinctAndLexicographicallySorted)
+{
+    EXPECT_TRUE(ban_counts::validUserIds({"42"}));
+    EXPECT_TRUE(ban_counts::validUserIds({"1", "10", "2"}));
+    EXPECT_FALSE(ban_counts::validUserIds({}));
+    EXPECT_FALSE(ban_counts::validUserIds({"2", "10"}));
+    EXPECT_FALSE(ban_counts::validUserIds({"42", "42"}));
+    for (const auto &invalid : QStringList{"", "0", "0042", "-1", "+42",
+                                          "42 ", "42\n", "42,43", "4e2",
+                                          QStringLiteral("\uFF14\uFF12"),
+                                          QString(26, u'1')})
+    {
+        EXPECT_FALSE(ban_counts::validUserIds({invalid})) << invalid.toStdString();
+    }
+    EXPECT_TRUE(ban_counts::validUserIds({QString(25, u'9')}));
+    QStringList maximum;
+    for (int i = 0; i < PUBLIC_BAN_COUNTS_LIMIT; ++i)
+    {
+        maximum.append(QString::number(100 + i));
+    }
+    EXPECT_TRUE(ban_counts::validUserIds(maximum));
+    maximum.append("116");
+    EXPECT_FALSE(ban_counts::validUserIds(maximum));
+}
+
+TEST(PublicBanCounts, ChallengeBodyAndProofMatchTheBatchWireDomain)
+{
+    const QByteArray client("12345678-1234-4234-8123-123456789abc");
+    const QByteArray key(43, 'A');
+    const QByteArray nonce = QByteArray(42, 'B') + 'A';
+    const QStringList ids{"1", "10", "2"};
+    const auto keyHash = QCryptographicHash::hash(key, QCryptographicHash::Sha256);
+    const auto target = ban_counts::targetBody(client, ids);
+    EXPECT_EQ(target.keys(), (QStringList{"client_id", "user_ids"}));
+    EXPECT_EQ(target.value("client_id"), QString::fromLatin1(client));
+    EXPECT_EQ(target.value("user_ids").toArray(), (QJsonArray{"1", "10", "2"}));
+    const auto body = ban_counts::proofBody(keyHash, client, ids, nonce);
+    EXPECT_EQ(body.keys(), (QStringList{"client_id", "nonce", "proof", "user_ids"}));
+    EXPECT_EQ(body.value("user_ids"), target.value("user_ids"));
+    EXPECT_EQ(body.value("nonce"), QString::fromLatin1(nonce));
+    EXPECT_EQ(body.value("proof").toString(),
+              "de485914eb29c51545130312e5846586606f5c82be3dae04d50ece49c4e558e4");
+    EXPECT_NE(body.value("proof"),
+              ban_counts::proofBody(keyHash, client, {"1", "10", "3"}, nonce).value("proof"));
+    EXPECT_NE(body.value("proof"),
+              ban_counts::proofBody(keyHash, client, {"1", "2", "10"}, nonce).value("proof"));
+    EXPECT_NE(body.value("proof"),
+              ban_counts::proofBody(keyHash, client, {"1", "10"}, nonce).value("proof"));
+    EXPECT_NE(ban_counts::proofBody(keyHash, client, {"42"}, nonce).value("proof"),
+              ban_summary::proofBody(keyHash, client, "42", nonce).value("proof"));
+    EXPECT_NE(body.value("proof"),
+              ban_counts::proofBody(keyHash, client, ids, nonce + 'A').value("proof"));
+}
+
+TEST(PublicBanCounts, ResponseBindsExactOrderedIdsAndNonnegativeIntegerCounts)
+{
+    const qint64 now = 1760000000000;
+    const QStringList ids{"1", "10", "2"};
+    const auto response = [now](const QJsonArray &userIds, const QJsonArray &counts,
+                                const QJsonArray &unresolved = QJsonArray{0, 2, 1}) {
+        return QJsonObject{{"status", "ok"},
+                           {"batch", QJsonObject{{"user_ids", userIds},
+                                                {"ban_counts", counts},
+                                                {"unresolved_channel_counts", unresolved},
+                                                {"snapshot_at_ms", now}}}};
+    };
+    const auto decode = [&ids, now](const QJsonObject &value) {
+        return ban_counts::readCounts(value, ids, now);
+    };
+    const auto valid = response({"1", "10", "2"}, {0, 3, 9007199254740991LL});
+    const auto result = decode(valid);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->snapshotAtMs, now);
+    EXPECT_EQ(result->counts.size(), 3);
+    EXPECT_EQ(result->counts.value("1"), 0);
+    EXPECT_EQ(result->counts.value("10"), 3);
+    EXPECT_EQ(result->counts.value("2"), 9007199254740991LL);
+    EXPECT_EQ(result->unresolvedChannelCounts.size(), 3);
+    EXPECT_EQ(result->unresolvedChannelCounts.value("1"), 0);
+    EXPECT_EQ(result->unresolvedChannelCounts.value("10"), 2);
+    EXPECT_EQ(result->unresolvedChannelCounts.value("2"), 1);
+    const auto resolved = decode(response({"1", "10", "2"}, {0, 3, 8}, {0, 0, 0}));
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(resolved->counts.value("10"), 3);
+    EXPECT_EQ(resolved->unresolvedChannelCounts.value("10"), 0);
+    EXPECT_FALSE(decode(response({"1", "2", "10"}, {0, 3, 8})));
+    EXPECT_FALSE(decode(response({"1", "10", "10"}, {0, 3, 8})));
+    EXPECT_FALSE(decode(response({"1", "10", "3"}, {0, 3, 8})));
+    EXPECT_FALSE(decode(response({"1", "10"}, {0, 3})));
+    EXPECT_FALSE(decode(response({"1", "10", "2", "3"}, {0, 3, 8, 1})));
+    EXPECT_FALSE(decode(response({"1", "10", 2}, {0, 3, 8})));
+    EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3})));
+    EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3, 8, 1})));
+    for (const auto &count : QJsonArray{-1, 1.5, "3", true, QJsonValue::Null,
+                                       QJsonObject{}, QJsonArray{}, 1e30})
+    {
+        EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, count, 8})));
+    }
+    EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3, 8}, {0, 2})));
+    EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3, 8}, {0, 2, 1, 0})));
+    EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3, 8}, {1, 2, 1})));
+    EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3, 8}, {0, 4, 1})));
+    for (const auto &count : QJsonArray{-1, 1.5, "2", true, QJsonValue::Null,
+                                       QJsonObject{}, QJsonArray{}, 1e30})
+    {
+        EXPECT_FALSE(decode(response({"1", "10", "2"}, {0, 3, 8}, {0, count, 1})));
+    }
+    EXPECT_FALSE(ban_counts::readCounts(valid, {"1", "2", "10"}, now));
+    EXPECT_FALSE(ban_counts::readCounts(valid, {}, now));
+}
+
+TEST(PublicBanCounts, ResponseRejectsExtraMissingOrMistypedFieldsAndBadSnapshot)
+{
+    const qint64 now = 1760000000000;
+    const QJsonObject batch{{"user_ids", QJsonArray{"42"}},
+                            {"ban_counts", QJsonArray{2}},
+                            {"unresolved_channel_counts", QJsonArray{1}},
+                            {"snapshot_at_ms", now}};
+    const auto decode = [now](const QJsonObject &value) {
+        return ban_counts::readCounts(value, {"42"}, now);
+    };
+    const auto wrap = [](const QJsonObject &value) {
+        return QJsonObject{{"status", "ok"}, {"batch", value}};
+    };
+    ASSERT_TRUE(decode(wrap(batch)));
+    const auto reject = [&](const char *key, QJsonValue value) {
+        auto invalid = batch;
+        invalid.insert(QString::fromLatin1(key), value);
+        EXPECT_FALSE(decode(wrap(invalid))) << key;
+    };
+    reject("user_ids", "42");
+    reject("ban_counts", 2);
+    reject("unresolved_channel_counts", 1);
+    reject("snapshot_at_ms", 0);
+    reject("snapshot_at_ms", -1);
+    reject("snapshot_at_ms", now + 60001);
+    reject("snapshot_at_ms", 100.5);
+    reject("snapshot_at_ms", QString::number(now));
+    reject("snapshot_at_ms", true);
+    reject("snapshot_at_ms", QJsonValue::Null);
+    reject("channels", QJsonArray{});
+    for (const auto *key : {"user_ids", "ban_counts", "unresolved_channel_counts",
+                            "snapshot_at_ms"})
+    {
+        auto missing = batch;
+        missing.remove(QString::fromLatin1(key));
+        EXPECT_FALSE(decode(wrap(missing)));
+    }
+    EXPECT_FALSE(decode({{"status", "denied"}, {"batch", batch}}));
+    EXPECT_FALSE(decode({{"batch", batch}}));
+    EXPECT_FALSE(decode({{"status", "ok"}, {"batch", batch}, {"extra", true}}));
+    EXPECT_FALSE(decode({{"status", "ok"}, {"batch", QJsonArray{batch}}}));
+    auto old = batch;
+    old["snapshot_at_ms"] = now - 9000000;
+    EXPECT_TRUE(decode(wrap(old)));
+    old["snapshot_at_ms"] = now + 60000;
+    EXPECT_TRUE(decode(wrap(old)));
+}
+
+TEST(PublicBanSummary, ChallengeAndProofMatchServer)
+{
+    const QByteArray key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    const QByteArray nonce("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA");
+    const QByteArray clientId("12345678-1234-4234-8123-123456789abc");
+    const QString targetId = QStringLiteral("42");
+    const auto request = ban_summary::makeRequest(
+        QUrl("https://example.test/client/ban-summary"), 4500);
+    const auto headers = request.rawHeaderList();
+    ASSERT_EQ(headers.size(), 1);
+    EXPECT_EQ(headers.front().toLower(), QByteArray("content-type"));
+    EXPECT_EQ(request.rawHeader("Content-Type"), QByteArray("application/json"));
+    EXPECT_EQ(request.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(),
+              int(QNetworkRequest::ManualRedirectPolicy));
+    for (const auto attr : {QNetworkRequest::CookieLoadControlAttribute,
+                            QNetworkRequest::CookieSaveControlAttribute,
+                            QNetworkRequest::AuthenticationReuseAttribute})
+    {
+        EXPECT_EQ(request.attribute(attr).toInt(), int(QNetworkRequest::Manual));
+    }
+
+    const auto initial = ban_summary::targetBody(clientId, targetId);
+    ASSERT_EQ(initial.keys(), (QStringList{"client_id", "user_id"}));
+    EXPECT_EQ(initial.value("client_id").toString(), QString::fromLatin1(clientId));
+    EXPECT_EQ(initial.value("user_id").toString(), targetId);
+    const QJsonObject challenge{
+        {"status", "challenge"}, {"nonce", QString::fromLatin1(nonce)},
+        {"expires_in", 30}};
+    EXPECT_EQ(ban_summary::challengeNonce(challenge), nonce);
+    const auto signedBody = ban_summary::proofBody(
+        QCryptographicHash::hash(key, QCryptographicHash::Sha256), clientId,
+        targetId, nonce);
+    ASSERT_EQ(signedBody.keys(), (QStringList{"client_id", "nonce", "proof", "user_id"}));
+    EXPECT_EQ(signedBody.value("client_id"), initial.value("client_id"));
+    EXPECT_EQ(signedBody.value("user_id"), initial.value("user_id"));
+    EXPECT_EQ(signedBody.value("nonce").toString(), QString::fromLatin1(nonce));
+    EXPECT_EQ(signedBody.value("proof").toString(),
+              QStringLiteral("870a597166bf0bf531332db33b64959393ad355cdf8b7f51b97a0891d53047a7"));
+
+    auto invalid = challenge;
+    invalid.insert("nonce", QString::fromLatin1(nonce) + u'=');
+    EXPECT_TRUE(ban_summary::challengeNonce(invalid).isEmpty());
+    invalid = challenge;
+    invalid.insert("expires_in", 31);
+    EXPECT_TRUE(ban_summary::challengeNonce(invalid).isEmpty());
+    EXPECT_TRUE(ban_summary::challengeNonce({{"status", "denied"}}).isEmpty());
+    EXPECT_FALSE(ban_summary::validUserId(u"0042"));
+    EXPECT_FALSE(ban_summary::validUserId(u"42,43"));
+    EXPECT_TRUE(ban_summary::validUserId(u"42"));
+}
+
+TEST(PublicBanSummary, ResponseMustBeExactAggregateForRequestedUser)
+{
+    const qint64 now = 1760000000000;
+    const auto decode = [now](const QJsonObject &summary) {
+        return ban_summary::readSummary({{"status", "ok"}, {"summary", summary}},
+                                        QStringLiteral("42"), now);
+    };
+    const QJsonObject summary{{"user_id", "42"}, {"ban_count", 3},
+                              {"unresolved_channel_count", 2},
+                              {"channels", QJsonArray{"one", "two"}},
+                              {"snapshot_at_ms", now}, {"coverage", "observed_only"}};
+    const auto result = decode(summary);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->banCount, 3);
+    EXPECT_EQ(result->unresolvedChannelCount, 2);
+    EXPECT_EQ(result->channels, (QStringList{"one", "two"}));
+
+    const auto reject = [&](const char *key, QJsonValue value) {
+        auto invalid = summary;
+        invalid.insert(QString::fromLatin1(key), value);
+        EXPECT_FALSE(decode(invalid)) << key;
+    };
+    reject("user_id", "43");
+    reject("ban_count", 1.5);
+    reject("ban_count", "3");
+    reject("coverage", "complete");
+    reject("unresolved_channel_count", 4);
+    reject("channels", QJsonArray{"two", "one"});
+    reject("channels", QJsonArray{"one", "one"});
+    reject("channels", QJsonArray{"https://example.com", "two"});
+    reject("snapshot_at_ms", 0);
+    reject("snapshot_at_ms", now + 60001);
+    reject("bans", QJsonArray());
+    EXPECT_FALSE(ban_summary::readSummary({{"status", "denied"}}, "42", now));
+
+    auto zero = summary;
+    zero["ban_count"] = 0;
+    zero["unresolved_channel_count"] = 0;
+    zero["channels"] = QJsonArray();
+    ASSERT_TRUE(decode(zero));
+    EXPECT_EQ(decode(zero)->banCount, 0);
+    auto old = summary;
+    old["snapshot_at_ms"] = 1700000000000LL;
+    EXPECT_TRUE(decode(old));
+}
+
+TEST(PublicBanHistory, ProofBindsTheUserAndCursorIncludingAnEmptyFirstPage)
+{
+    const QByteArray key(43, 'A');
+    const QByteArray nonce = QByteArray(42, 'B') + 'A';
+    const QByteArray client("12345678-1234-4234-8123-123456789abc");
+    const auto keyHash = QCryptographicHash::hash(key, QCryptographicHash::Sha256);
+    const auto first = ban_history::targetBody(client, "42", "");
+    EXPECT_EQ(first.keys(), (QStringList{"client_id", "cursor", "user_id"}));
+    EXPECT_EQ(first.value("cursor"), QJsonValue(QStringLiteral("")));
+
+    const auto firstProof = ban_history::proofBody(keyHash, client, "42", "", nonce);
+    const auto proof = ban_history::proofBody(keyHash, client, "42", "Pg_2-z", nonce);
+    EXPECT_EQ(proof.keys(), (QStringList{"client_id", "cursor", "nonce", "proof", "user_id"}));
+    EXPECT_EQ(proof.value("cursor").toString(), "Pg_2-z");
+    EXPECT_EQ(firstProof.value("proof").toString(),
+              "cc52334e013ee1be29d28dfe85beb5a1f6ce9f91f97d9035acc70673a43a0efa");
+    EXPECT_EQ(proof.value("proof").toString(),
+              "213c0f123752f8c646b18fbfcee7073e36f40cf6d8fd03c362a401899764ff14");
+    EXPECT_NE(proof.value("proof"),
+              ban_summary::proofBody(keyHash, client, "42", nonce).value("proof"));
+    EXPECT_TRUE(ban_history::validCursor(u""));
+    EXPECT_TRUE(ban_history::validCursor(QString(128, u'_')));
+    EXPECT_FALSE(ban_history::validCursor(QString(129, u'_')));
+    EXPECT_FALSE(ban_history::validCursor(u"Pg_2-z="));
+    EXPECT_FALSE(ban_history::validCursor(u"Pg_2-z\n"));
+}
+
+TEST(PublicBanHistory, AcceptsOnlyBoundedChronologicalRowsForTheRequestedUser)
+{
+    const qint64 now = 1760000000000;
+    const QJsonObject current{{"at_ms", now}, {"channel", "one"},
+                              {"status", "unresolved"}, {"last_message", ""},
+                              {"automod", true}};
+    const QJsonObject previous{{"at_ms", now - 9000}, {"channel", "two"},
+                               {"status", "unbanned"}, {"lifted_at_ms", now - 5000},
+                               {"last_message", "Last chat message"}, {"automod", false}};
+    const auto response = [](QJsonArray rows, const QString &userId = "42",
+                             const QString &next = "Pg_2-z") {
+        return QJsonObject{{"status", "ok"},
+                           {"history", QJsonObject{{"user_id", userId},
+                                                   {"rows", rows}, {"next_cursor", next}}}};
+    };
+    const auto decode = [now](const QJsonObject &obj) {
+        return ban_history::readPage(obj, "42", u"Pg_1", now);
+    };
+    const auto page = decode(response({current, previous}));
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->rows.size(), 2);
+    EXPECT_EQ(page->nextCursor, "Pg_2-z");
+    EXPECT_EQ(page->rows[0].status, PublicBanHistoryStatus::Unresolved);
+    EXPECT_TRUE(page->rows[0].automod);
+    EXPECT_TRUE(page->rows[0].lastMessage.isEmpty());
+    EXPECT_EQ(page->rows[1].status, PublicBanHistoryStatus::Unbanned);
+    EXPECT_EQ(page->rows[1].liftedAtMs, now - 5000);
+    EXPECT_EQ(page->rows[1].lastMessage, "Last chat message");
+    EXPECT_TRUE(decode(response({previous, previous})));  // Tied timestamps are valid.
+    EXPECT_TRUE(decode(response({}, "42", "")));
+    EXPECT_FALSE(decode(response({}, "42")));
+    EXPECT_FALSE(decode(response({previous}, "43")));
+    EXPECT_FALSE(decode(response({previous}, "42", "Pg_1")));
+    EXPECT_FALSE(decode(response({previous}, "42", "../2")));
+    EXPECT_FALSE(decode(response({previous, current})));
+
+    const auto reject = [&](const char *key, QJsonValue value) {
+        auto invalid = previous;
+        invalid.insert(QString::fromLatin1(key), value);
+        EXPECT_FALSE(decode(response({invalid}))) << key;
+    };
+    reject("at_ms", 100.5);
+    reject("at_ms", now + 60001);
+    reject("channel", "https://example.test/two");
+    reject("status", "permanent");
+    reject("status", "unresolved");
+    reject("lifted_at_ms", now - 9001);
+    reject("lifted_at_ms", QJsonValue::Null);
+    reject("last_message", 123);
+    reject("automod", true);
+    reject("automod", 0);
+    reject("other", "private context");
+    reject("last_message", QString(501, u'a'));
+
+    auto unicode = previous;
+    unicode["last_message"] = QStringLiteral("\U0001F642").repeated(500);
+    EXPECT_TRUE(decode(response({unicode})));
+    reject("last_message", QStringLiteral("\U0001F642").repeated(501));
+
+    QJsonArray tooMany;
+    for (int i = 0; i <= ban_history::MaxRows; ++i)
+        tooMany.append(previous);
+    EXPECT_FALSE(decode(response(tooMany)));
+}
 
 TEST(PublicContentPath, OriginalsOnlyAllowExactFilePaths)
 {
@@ -85,24 +436,6 @@ TEST(PublicContentPath, AutomaticServerApplicationRequiresConsentAndNewAccount)
     EXPECT_FALSE(shouldAutoApply(true, true, true, false, request, QStringLiteral("credential_unreadable")));
     EXPECT_FALSE(shouldAutoApply(true, true, true, false, request, QStringLiteral("pending")));
     EXPECT_FALSE(shouldAutoApply(true, true, true, false, request, QStringLiteral("blocked")));
-}
-
-TEST(PublicContentPath, ServerOutageDoesNotRestoreAnUnconfirmedOrHiddenPrompt)
-{
-    std::optional<bool> allowed;
-    updatePublicServerPrompt(allowed, {});
-    EXPECT_FALSE(allowed.has_value());
-    EXPECT_FALSE(showPublicServerOutage(allowed.value_or(false), false));
-
-    updatePublicServerPrompt(allowed, "1");
-    updatePublicServerPrompt(allowed, {});
-    EXPECT_EQ(allowed, std::optional<bool>(false));
-    EXPECT_FALSE(showPublicServerOutage(allowed.value_or(false), false));
-    EXPECT_TRUE(showPublicServerOutage(allowed.value_or(false), true));
-
-    updatePublicServerPrompt(allowed, "0");
-    EXPECT_EQ(allowed, std::optional<bool>(true));
-    EXPECT_TRUE(showPublicServerOutage(allowed.value_or(false), false));
 }
 
 TEST(PublicContentPath, HistoryRetriesRateLimitsWithinBoundedDelay)

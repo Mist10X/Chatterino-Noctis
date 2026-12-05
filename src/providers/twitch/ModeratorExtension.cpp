@@ -1,6 +1,7 @@
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
+#include "providers/twitch/RepeatCommand.hpp"
 #include "Application.hpp"
 #include "common/Args.hpp"
 #include "common/UiLanguage.hpp"
@@ -44,6 +45,7 @@ namespace {
 constexpr qsizetype MAX_BUNDLE=128*1024;
 constexpr auto MODULE_URL="https://raw.githubusercontent.com/Mist10X/Chatterino-Noctis/main/moderator/extension.json";
 constexpr auto MODULE_API3_URL="https://raw.githubusercontent.com/Mist10X/Chatterino-Noctis/main/moderator/extension-api3.json";
+constexpr auto MODULE_EVENT_REPLIES_URL="https://raw.githubusercontent.com/Mist10X/Chatterino-Noctis/main/moderator/extension-event-replies.json";
 
 QByteArray boundedRead(const QString &path)
 {
@@ -81,6 +83,67 @@ bool integer(const QJsonValue &v)
 {
     return v.isDouble() && v.toDouble()==v.toInt() && v.toInt()>=-1000000 && v.toInt()<=1000000;
 }
+
+std::optional<EventReplyPreset> parseEventReplyPreset(const QJsonValue &value)
+{
+    const auto object = value.toObject();
+    if (!onlyKeys(object, {"id", "title", "room_id", "kind", "reward_id",
+                           "text", "repeats", "minimum_gifts"}))
+    {
+        return {};
+    }
+
+    EventReplyPreset preset;
+    preset.id = object.value("id").toString();
+    preset.roomId = object.value("room_id").toString();
+    preset.kind = object.value("kind").toString();
+    preset.rewardId = object.value("reward_id").toString().toLower();
+    preset.text = object.value("text").toString();
+    const auto title = text(object.value("title"), 52);
+    static const QSet<QString> kinds{"reward", "paid_subscription", "gift_batch",
+                                     "raid"};
+    if (!validActionId(preset.id) || !title ||
+        !automoderation::validId(preset.roomId) || !kinds.contains(preset.kind))
+    {
+        return {};
+    }
+    preset.title = *title;
+
+    if (preset.kind == "reward" ? !automoderation::rewardId(preset.rewardId)
+                                 : object.contains("reward_id"))
+    {
+        return {};
+    }
+
+    const auto repeats = object.value("repeats");
+    preset.repeats = repeats.toInt();
+    if (!integer(repeats) || preset.repeats < 1 ||
+        preset.repeats > repeatcommand::MaxMessages)
+    {
+        return {};
+    }
+    if (object.contains("minimum_gifts"))
+    {
+        const auto minimum = object.value("minimum_gifts");
+        preset.minimumGifts = minimum.toInt();
+        if (preset.kind != "gift_batch" || !integer(minimum) ||
+            preset.minimumGifts < 1 || preset.minimumGifts > 10000)
+        {
+            return {};
+        }
+    }
+
+    const auto trimmed = preset.text.trimmed();
+    static const QRegularExpression controls(QStringLiteral("[\\x00-\\x1f\\x7f]"));
+    if (trimmed.isEmpty() || preset.text.size() > 500 || trimmed.startsWith(u'/') ||
+        trimmed.startsWith(u'.') || !repeatcommand::validOutput(trimmed) ||
+        preset.text.contains(controls))
+    {
+        return {};
+    }
+    return preset;
+}
+
 bool fieldValue(const Field &f,const QJsonValue &v)
 {
     if(f.type=="integer")return integer(v) && v.toInt()>=f.minimum && v.toInt()<=f.maximum;
@@ -253,6 +316,8 @@ std::optional<QStringList> parseOrder(const QJsonValue &v,const QStringList &def
     return order;
 }
 struct Runtime : QObject {
+    enum class Track { Legacy, Api3, EventReplies };
+
     explicit Runtime(const QString &directory)
         : storage(directory.isEmpty()?QString{}:QDir(directory).filePath("noctis-moderator-extension.json"),ownerKey())
     {
@@ -270,23 +335,40 @@ struct Runtime : QObject {
            getApp()->getArgs().dontSaveSettings || getApp()->getArgs().uiSnapshot)return;
         fetching=true;
         status=uiText("Checking module updates...");
-        fetch(true);
+        fetch(Track::EventReplies);
     }
-    void fetch(bool modern)
+
+    void fetch(Track track)
     {
-        // Separate distribution tracks let existing hosts continue to get
-        // their API 1–2 packages. Until API 3 is published, use the old track.
-        NetworkRequest(QUrl(QString::fromLatin1(modern?MODULE_API3_URL:MODULE_URL))).caller(this)
+        // Existing hosts keep their distribution tracks and compatible schema.
+        const auto *url = track == Track::EventReplies ? MODULE_EVENT_REPLIES_URL
+                      : track == Track::Api3          ? MODULE_API3_URL
+                                                      : MODULE_URL;
+        const auto fallback = [this, track] {
+            if (track == Track::Legacy)
+            {
+                return false;
+            }
+            fetch(track == Track::EventReplies ? Track::Api3 : Track::Legacy);
+            return true;
+        };
+        NetworkRequest(QUrl(QString::fromLatin1(url))).caller(this)
             .timeout(12000).followRedirects(false)
             .header("Cache-Control","no-cache")
-            .onSuccess([this,modern](const NetworkResult &result){
+            .onSuccess([this,fallback](const NetworkResult &result){
                 const auto offered=storage.offer(result.getData());
-                if(modern && offered==Store::Result::Rejected){fetch(false);return;}
+                if (offered == Store::Result::Rejected && fallback())
+                {
+                    return;
+                }
                 fetching=false;
                 setStatus(offered);
             })
-            .onError([this,modern](const NetworkResult &){
-                if(modern){fetch(false);return;}
+            .onError([this,fallback](const NetworkResult &){
+                if (fallback())
+                {
+                    return;
+                }
                 fetching=false;
                 status=uiText("No compatible module update available.");
             }).execute();
@@ -416,10 +498,10 @@ std::optional<Bundle> verify(const QByteArray &envelope,const QByteArray &key)
     if(raw.isEmpty() || !signatureOk(key,raw,sig))return {};
     const auto obj=QJsonDocument::fromJson(raw).object();
     const int api=obj.value("host_api").toInt();
-    if(!onlyKeys(obj,{"type","schema","host_api","revision","version","labels","pages","reward_actions","layout","word_matchers"}) ||
+    if(!onlyKeys(obj,{"type","schema","host_api","revision","version","labels","pages","reward_actions","layout","word_matchers","event_reply_presets"}) ||
        obj.value("type").toString()!="noctis-moderator-extension" || obj.value("schema").toInt()!=1 ||
        !integer(obj.value("host_api")) || (api!=1 && api!=2 && api!=3) || (api==1 && obj.contains("layout")) ||
-       (api<3 && obj.contains("word_matchers")) || !obj.value("labels").isObject() ||
+       (api<3 && (obj.contains("word_matchers") || obj.contains("event_reply_presets"))) || !obj.value("labels").isObject() ||
        !obj.value("pages").isArray() || !obj.value("reward_actions").isArray())return {};
     Bundle b;
     b.hostApi=api;
@@ -463,6 +545,26 @@ std::optional<Bundle> verify(const QByteArray &envelope,const QByteArray &key)
                !referencesEvent(condition,"message") || !referencesEvent(condition,"trigger"))return {};
             b.wordMatchers.append({id,*title,help,matcher.value("condition")});
             ids.insert(id);
+        }
+    }
+    if (obj.contains("event_reply_presets"))
+    {
+        const auto presets = obj.value("event_reply_presets");
+        if (!presets.isArray() || presets.toArray().size() > 32)
+        {
+            return {};
+        }
+        b.eventReplyTrack = true;
+        QSet<QString> ids;
+        for (const auto entry : presets.toArray())
+        {
+            auto preset = parseEventReplyPreset(entry);
+            if (!preset || ids.contains(preset->id))
+            {
+                return {};
+            }
+            ids.insert(preset->id);
+            b.eventReplyPresets.append(std::move(*preset));
         }
     }
     const auto pages=obj.value("pages").toArray();
@@ -553,7 +655,8 @@ Store::Result Store::offer(const QByteArray &envelope)
     const auto &latest=pending_?*pending_:active_;
     // When the modern distribution endpoint is temporarily unreachable,
     // a newer legacy-track package must not remove the active capabilities.
-    if(candidate->hostApi<latest.hostApi || candidate->revision<latest.revision ||
+    if(candidate->hostApi<latest.hostApi || (latest.eventReplyTrack && !candidate->eventReplyTrack) ||
+       candidate->revision<latest.revision ||
        (candidate->revision==latest.revision && candidate->digest!=latest.digest))return Result::Rejected;
     if(candidate->revision==latest.revision)return Result::Unchanged;
     if(!cache_.isEmpty())

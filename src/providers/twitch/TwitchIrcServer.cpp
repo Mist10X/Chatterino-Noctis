@@ -33,6 +33,7 @@
 #include "providers/seventv/SeventvPersonalLookup.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
+#include "providers/twitch/EventReplyInput.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
@@ -553,8 +554,11 @@ void TwitchIrcServer::initialize()
             auto chan = this->getChannelOrEmptyByID(channelId);
 
             auto reward = ChannelPointReward(data);
+            const auto event = eventreply::fromRedemption(
+                data, QDateTime::currentMSecsSinceEpoch());
+            const auto account = getApp()->getAccounts()->twitch.getCurrent()->getUserId();
 
-            postToThread([chan, reward] {
+            postToThread([chan, reward, event, account] {
                 if (isAppAboutToQuit())
                 {
                     return;
@@ -563,6 +567,8 @@ void TwitchIrcServer::initialize()
                 if (auto *channel = dynamic_cast<TwitchChannel *>(chan.get()))
                 {
                     channel->addChannelPointReward(reward);
+                    if (event && account == getApp()->getAccounts()->twitch.getCurrent()->getUserId())
+                        eventreply::observe(*channel, *event);
                 }
             });
         });
@@ -2471,8 +2477,9 @@ void TwitchIrcServer::refreshModeratedChannels()
     this->moderatedChannelFetchToken = token;
     getHelix()->getModeratedChannels(
         currentUser->getUserId(),
-        [this](auto &&set) {
-            this->moderatedChannels = std::forward<decltype(set)>(set);
+        [this](const HelixModeratedChannels &rooms) {
+            const auto logins = rooms.keys();
+            this->moderatedChannels = QSet<QString>(logins.cbegin(), logins.cend());
             this->applyModeratedChannelInfo();
         },
         [](const auto &message) {

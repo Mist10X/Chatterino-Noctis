@@ -35,6 +35,14 @@ inline void runHistoryChecks(
 
     auto first = fixture("a");
     auto second = fixture("b");
+    auto sparse = fixture("a");
+    sparse.login = QStringLiteral("sparse_fixture");
+    sparse.userId = QStringLiteral("98765432112");
+    sparse.displayName = sparse.login;
+    sparse.messages = std::make_shared<Channel>("fixture_room", Channel::Type::None);
+    sparse.sourceMessages.reset();
+    sparse.allowPublicHistory = true;
+    sparse.autoFillHistory = true;
     const auto live = first.messages->getMessageSnapshot();
     check("fixture begins with actual rich chat messages", !live.empty());
     if (live.empty())
@@ -56,6 +64,16 @@ inline void runHistoryChecks(
     addRow(original->id, original->serverReceivedTime.toMSecsSinceEpoch(), first,
            "Duplicate raw message must not replace richer live message");
     addRow("public-second", start - 1000, second, "Different Twitch identity");
+    addRow("public-newest", original->serverReceivedTime.toMSecsSinceEpoch() + 60000,
+           first, "A more recent row available in public history");
+    addRow("sparse-first", start - 172800000, sparse, "Earlier");
+    addRow("sparse-second", start - 86400000, sparse, "Later");
+    auto fresh = MessageBuilder(systemMessage, QStringLiteral("Newest")).release();
+    fresh->id = QStringLiteral("sparse-fresh");
+    fresh->userID = sparse.userId;
+    fresh->loginName = sparse.login;
+    fresh->serverReceivedTime = original->serverReceivedTime;
+    sparse.messages->addMessage(fresh, MessageContext::Repost);
 
     NetworkManager::init();
     publiclogs::setMirrorsForTesting(server.bases(), 300);
@@ -73,7 +91,8 @@ inline void runHistoryChecks(
     popup.setOfflinePreviewData(first);
     const auto atLatest = [&] {
         auto *view = popup.findChild<ChannelView *>();
-        return view && !view->getScrollBar().isHidden() && view->getScrollBar().isAtBottom();
+        return view && !view->getScrollBar().isHidden() &&
+               view->getScrollBar().isAtBottom();
     };
 
     const auto find = [&](const QString &id) -> MessagePtr {
@@ -106,8 +125,12 @@ inline void runHistoryChecks(
     check("card opens at newest messages in a full history", waitUntil(atLatest, 500));
     load();
     check("manual history request imports older matching messages",
-          waitUntil([&] { return bool(find("public-first")); }, 6000));
-    check("inserting older messages keeps the view at the latest when at the bottom", waitUntil(atLatest, 500));
+          waitUntil([&] { return find("public-first") && find("public-newest"); }, 6000));
+    QEventLoop merged;
+    QTimer::singleShot(300, &merged, &QEventLoop::quit);
+    merged.exec();
+    check("merging a newer row keeps the view at latest after deferred layout",
+          waitUntil(atLatest, 500));
     const auto imported = find("public-first");
     check("public history preserves explicit capitalization and Twitch ID",
           imported && imported->displayName == first.login.toUpper() &&
@@ -135,6 +158,19 @@ inline void runHistoryChecks(
     check("same login with different UID loads its own public history",
           waitUntil([&] { return bool(find("public-second")); }, 6000) &&
               !find("public-first"));
+
+    const auto requestsBeforeSparse = server.requests();
+    popup.setOfflinePreviewData(sparse);
+    check("one fresh row automatically loads the available sparse public history",
+          waitUntil([&] { return find("sparse-first") && find("sparse-second"); }, 6000) &&
+              find("sparse-fresh") == fresh && server.requests() > requestsBeforeSparse);
+    // At a narrow/high-DPI card the date separators can make these three
+    // messages fill the viewport. Completeness does not depend on scrollbar visibility.
+    const auto requestsAfterSparse = server.requests();
+    QEventLoop exhausted;
+    QTimer::singleShot(450, &exhausted, &QEventLoop::quit);
+    exhausted.exec();
+    check("sparse history stops after a complete page", server.requests() == requestsAfterSparse);
 
     const auto requests = server.requests();
     first.allowPublicHistory = false;

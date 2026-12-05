@@ -145,6 +145,10 @@ public:
     {
         module.reloadFixtureRules();
     }
+    static void setAccess(ModeratorAutoReplies &module, const QStringList &revoked)
+    {
+        module.configureFixtureAccess(true, false, revoked);
+    }
 };
 }
 #endif
@@ -1073,13 +1077,11 @@ int main(int argc, char **argv)
             dialog->reject();
         });
         if (button) Q_EMIT button->leftClicked();
-        policy.revoked.insert("1000");
-        ModeratorAutoRepliesTestAccess::configure(module, policy, "1000", {"example"});
+        ModeratorAutoRepliesTestAccess::setAccess(module, {"1000"});
         qt.processEvents();
         check(button && button->isHidden() && main->windowTitle() == normalTitle,
               "revocation hides only the auto-reply button");
-        policy.revoked.clear();
-        ModeratorAutoRepliesTestAccess::configure(module, policy, "1000", {"example"});
+        ModeratorAutoRepliesTestAccess::setAccess(module, {});
         qt.processEvents();
         check(button && button->isVisible() && main->windowTitle() == normalTitle,
               "restoration shows only the auto-reply button");

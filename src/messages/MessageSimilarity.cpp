@@ -19,52 +19,46 @@ using namespace chatterino;
 float relativeSimilarity(QStringView str1, QStringView str2)
 {
     using SizeType = QStringView::size_type;
-
-    std::vector<std::vector<int>> tree(str1.size(),
-                                       std::vector<int>(str2.size(), 0));
-    int z = 0;
-
-    for (SizeType i = 0; i < str1.size(); ++i)
-    {
-        for (SizeType j = 0; j < str2.size(); ++j)
-        {
-            if (str1[i] == str2[j])
-            {
-                if (i == 0 || j == 0)
-                {
-                    tree[i][j] = 1;
-                }
-                else
-                {
-                    tree[i][j] = tree[i - 1][j - 1] + 1;
-                }
-                z = std::max(tree[i][j], z);
-            }
-            else
-            {
-                tree[i][j] = 0;
-            }
-        }
-    }
-
-    if (z == 0)
+    if (str1.isEmpty() || str2.isEmpty())
     {
         return 0.F;
     }
+    if (str1 == str2)
+    {
+        return 1.F;
+    }
+    if (str1.size() < str2.size())
+    {
+        std::swap(str1, str2);
+    }
 
-    auto div = std::max<>({static_cast<SizeType>(1), str1.size(), str2.size()});
-
-    return float(z) / float(div);
+    // Extending a match needs only the previous row's diagonal cell.
+    std::vector<SizeType> lengths(str2.size());
+    SizeType longest = 0;
+    for (SizeType i = 0; i < str1.size(); ++i)
+    {
+        SizeType diagonal = 0;
+        for (SizeType j = 0; j < str2.size(); ++j)
+        {
+            auto &length = lengths[j];
+            const auto previousRow = length;
+            length = str1[i] == str2[j] ? diagonal + 1 : 0;
+            longest = std::max(longest, length);
+            diagonal = previousRow;
+        }
+    }
+    return float(longest) / float(str1.size());
 }
 
 template <std::ranges::bidirectional_range T>
 float inMessages(const MessagePtr &msg, const T &messages)
 {
     float similarityPercent = 0.0F;
+    const int limit = getSettings()->hideSimilarMaxMessagesToCheck;
 
     for (const auto &prevMsg :
          messages | std::views::reverse |
-             std::views::take(getSettings()->hideSimilarMaxMessagesToCheck))
+             std::views::take(std::max(0, limit)))
     {
         if (prevMsg->serverReceivedTime.secsTo(msg->serverReceivedTime) >=
             getSettings()->hideSimilarMaxDelay)

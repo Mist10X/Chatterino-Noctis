@@ -13,6 +13,16 @@
 #include <QColor>
 
 namespace chatterino {
+namespace {
+
+auto &twitchChatterColors()
+{
+    static UniqueAccess<cache::lru_cache<QString, QRgb>> colors(
+        ChannelChatters::maxChatterColorCount);
+    return colors;
+}
+
+}  // namespace
 
 ChannelChatters::ChannelChatters(Channel &channel)
     : channel_(channel)
@@ -127,22 +137,37 @@ void ChannelChatters::setMentionFlag(MessageElementFlag flag)
 
 QColor ChannelChatters::getUserColor(const QString &user) const
 {
-    const auto chatterColors = this->chatterColors_.access();
-
-    auto lowerUser = user.toLower();
-
-    if (!chatterColors->exists(lowerUser))
+    const auto lowerUser = user.toLower();
     {
-        return QColor();
+        const auto chatterColors = this->chatterColors_.access();
+        if (chatterColors->exists(lowerUser))
+        {
+            return QColor::fromRgb(chatterColors->get(lowerUser));
+        }
     }
-
-    return QColor::fromRgb(chatterColors->get(lowerUser));
+    if (this->channel_.getType() == Channel::Type::Twitch)
+    {
+        const auto colors = twitchChatterColors().access();
+        if (colors->exists(lowerUser))
+        {
+            return QColor::fromRgb(colors->get(lowerUser));
+        }
+    }
+    return {};
 }
 
 void ChannelChatters::setUserColor(const QString &user, const QColor &color)
 {
-    const auto chatterColors = this->chatterColors_.access();
-    chatterColors->put(user.toLower(), color.rgb());
+    if (user.isEmpty() || !color.isValid())
+    {
+        return;
+    }
+    const auto lowerUser = user.toLower();
+    this->chatterColors_.access()->put(lowerUser, color.rgb());
+    if (this->channel_.getType() == Channel::Type::Twitch)
+    {
+        twitchChatterColors().access()->put(lowerUser, color.rgb());
+    }
 }
 
 }  // namespace chatterino

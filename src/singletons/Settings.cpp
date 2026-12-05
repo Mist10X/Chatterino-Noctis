@@ -614,15 +614,14 @@ Settings::Settings(const Modes &modes, const Args &args,
         settingsInstance->removeSetting(OLD_PIN_MODERATOR_BUTTON_SETTING);
     }
 
-    if (settingsInstance->get(this->tabHighlightsUseThemeColor.getPath()) ==
+    if (settingsInstance->get(this->colorTabHighlightsByMessage.getPath()) ==
         nullptr)
     {
-        if (auto *colorByMessage = settingsInstance->get(
-                this->colorTabHighlightsByMessage.getPath());
-            colorByMessage != nullptr && colorByMessage->IsBool())
+        if (auto *useThemeColor = settingsInstance->get(
+                this->tabHighlightsUseThemeColor.getPath());
+            useThemeColor != nullptr && useThemeColor->IsBool())
         {
-            this->tabHighlightsUseThemeColor.setValue(
-                !colorByMessage->GetBool());
+            this->colorTabHighlightsByMessage.setValue(!useThemeColor->GetBool());
         }
     }
 

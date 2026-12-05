@@ -1,4 +1,5 @@
 #include "common/UiLanguage.hpp"
+#include "common/network/PublicModsAccess.hpp"
 #include "widgets/settingspages/MoltorinoPage.hpp"
 
 #ifdef NOCTIS_PUBLIC_RELAY
@@ -713,7 +714,7 @@ MoltorinoPage::MoltorinoPage()
     relayStatus->setVisible(!relayStatus->text().isEmpty());
     SettingWidget::checkbox(uiText("Automatically request Noctis Server access"),
                             s.noctisAutoServerApplication)
-        ->setTooltip(uiText("Submit an application for the signed-in Twitch account when participation in the Noctis users list is enabled. Access still needs manual approval."))
+        ->setTooltip(uiText("Submit an application for the signed-in Twitch account when participation in the Noctis users list is enabled. Access starts after approval."))
         ->addTo(*view);
     view->addButton(uiText("Request access to Noctis Server"), [] {
         noctis::requestPublicServerAccess();
@@ -728,6 +729,21 @@ MoltorinoPage::MoltorinoPage()
     });
     relayStatusTimer->start(1000);
 #endif
+    routeSetting(*view, QStringLiteral("Emotes and badges"), QStringLiteral("Noctis Server"));
+    const auto installationId = noctis::modsaccess::installationId();
+    if (installationId.isEmpty())
+    {
+        auto *status = new QLabel(uiText("Mods installation ID is unavailable."), this);
+        status->setObjectName("description");
+        status->setWordWrap(true);
+        view->addWidget(status);
+    }
+    else
+    {
+        view->addButton(uiText("Copy Mods installation ID"), [installationId] {
+            crossPlatformCopy(installationId);
+        })->setObjectName("CopyModsInstallationId");
+    }
     routeSetting(*view, QStringLiteral("Chat"),
                  QStringLiteral("If I am banned or timed out"));
     SettingWidget::checkbox(uiText("Show my timeout in the chat input"),

@@ -414,7 +414,10 @@ bool compareEmoteStrings(const QString &a, const QString &b)
 
 QString unescapeZeroWidthJoiner(QString escaped)
 {
-    escaped.replace(ESCAPE_TAG_REGEX, ZERO_WIDTH_JOINER);
+    if (escaped.contains(QStringView(u"\U000E0002")))
+    {
+        escaped.replace(ESCAPE_TAG_REGEX, ZERO_WIDTH_JOINER);
+    }
     return escaped;
 }
 

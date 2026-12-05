@@ -14,6 +14,7 @@
 #include "util/QStringHash.hpp"
 
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -32,6 +33,7 @@
 namespace chatterino {
 
 using HelixFailureCallback = std::function<void()>;
+using HelixModeratedChannels = QHash<QString, QString>;  // Login to Twitch ID.
 template <typename... T>
 using ResultCallback = std::function<void(T...)>;
 
@@ -1200,7 +1202,7 @@ public:
     // https://dev.twitch.tv/docs/api/reference/#get-moderated-channels
     virtual void getModeratedChannels(
         QString userID,
-        ResultCallback<QSet</* logins */ QString>> successCallback,
+        ResultCallback<HelixModeratedChannels> successCallback,
         FailureCallback<QString> failureCallback,
         CancellationToken &&token) = 0;
 
@@ -1539,7 +1541,7 @@ public:
     // https://dev.twitch.tv/docs/api/reference/#get-moderated-channels
     void getModeratedChannels(
         QString userID,
-        ResultCallback<QSet</* logins */ QString>> successCallback,
+        ResultCallback<HelixModeratedChannels> successCallback,
         FailureCallback<QString> failureCallback,
         CancellationToken &&token) final;
 

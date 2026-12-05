@@ -52,7 +52,7 @@ namespace chatterino {
 void MessageLayoutContainer::beginLayout(qreal width, float scale,
                                          float imageScale, float emoteScale,
                                          float badgeScale, bool centerBadges,
-                                         MessageFlags flags)
+                                         MessageFlags flags, qreal rightInset)
 {
     this->elements_.clear();
     this->titleLinks_.clear();
@@ -71,6 +71,7 @@ void MessageLayoutContainer::beginLayout(qreal width, float scale,
         flags.has(MessageFlag::AsciiArt)
             ? std::min(width, (ASCII_ART_WIDTH * scale) + horizontalMargin)
             : width;
+    this->lineWidth_ = std::min(this->width_, width - rightInset);
     this->height_ = 0;
     this->scale_ = scale;
     this->imageScale_ = imageScale;
@@ -230,7 +231,7 @@ void MessageLayoutContainer::breakLine()
     {
         const int marginOffset = int(MARGIN.left() * this->scale_) +
                                  int(MARGIN.right() * this->scale_);
-        xOffset = (this->width_ - marginOffset -
+        xOffset = (this->lineWidth_ - marginOffset -
                    this->elements_.at(this->elements_.size() - 1)
                        ->getRect()
                        .right()) /
@@ -783,6 +784,14 @@ int MessageLayoutContainer::getFirstLineHeight() const
                                       (MARGIN.bottom() * this->scale_)));
 }
 
+qreal MessageLayoutContainer::getLastLineCenter() const
+{
+    // endLayout extends the hit-test bounds beyond the message.
+    const qreal top =
+        this->lines_.size() > 1 ? this->lines_.back().rect.top() : 0;
+    return (top + this->height_) / 2;
+}
+
 float MessageLayoutContainer::getScale() const
 {
     return this->scale_;
@@ -831,7 +840,7 @@ size_t MessageLayoutContainer::getLineCount() const
 
 qreal MessageLayoutContainer::remainingWidth() const
 {
-    return (this->width_ - int(MARGIN.left() * this->scale_) -
+    return (this->lineWidth_ - int(MARGIN.left() * this->scale_) -
             int(MARGIN.right() * this->scale_) -
             (static_cast<int>(this->line_ + 1) == maxUncollapsedLines()
                  ? this->dotdotdotWidth_
@@ -1109,7 +1118,7 @@ void MessageLayoutContainer::paintSelectionRect(
                        QPointF(std::max(left, right),
                                line.rect.bottom() + yOffset))
                     .intersected(QRectF(0, yOffset,
-                                        std::max<qreal>(0, this->width_),
+                                        std::max<qreal>(0, this->lineWidth_),
                                         this->height_));
     if (rect.isEmpty())
     {

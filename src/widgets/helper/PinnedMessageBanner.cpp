@@ -251,6 +251,7 @@ PinnedMessageBanner::PinnedMessageBanner(Split *split, QWidget *parent)
 
     this->channel_ = std::make_shared<Channel>("", Channel::Type::None);
     this->messageView_ = new ChannelView(this, split);
+    this->messageView_->hideBanHistoryMarkers();
     this->messageView_->setOverrideScale(BASE_TEXT_SCALE);
     this->messageView_->setOverrideEmoteScale(BASE_EMOTE_SCALE);
     this->messageView_->setCenterBadges(true);

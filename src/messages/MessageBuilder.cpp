@@ -105,9 +105,6 @@ const QString regexHelpString("(\\w+)[.,!?;:]*?$");
 // matches a mention with punctuation at the end, like "@username," or "@username!!!" where capture group would return "username"
 const QRegularExpression mentionRegex("^@" + regexHelpString);
 
-// if findAllUsernames setting is enabled, matches strings like in the examples above, but without @ symbol at the beginning
-const QRegularExpression allUsernamesMentionRegex("^" + regexHelpString);
-
 const QRegularExpression SPACE_REGEX("\\s");
 
 bool isDigit(QChar c)
@@ -132,6 +129,22 @@ bool isLowerLetter(QChar c)
 {
     const auto value = c.unicode();
     return value >= 'a' && value <= 'z';
+}
+
+QStringView unprefixedUsername(QStringView word)
+{
+    const auto end = std::ranges::find_if_not(word, [](QChar c) {
+        return isDigit(c) || isLowerLetter(c) ||
+               (c >= u'A' && c <= u'Z') || c == u'_';
+    });
+    const auto length = end - word.begin();
+    if (length == 0 || !std::all_of(end, word.end(), [](QChar c) {
+            return QStringView(u".,!?;:").contains(c);
+        }))
+    {
+        return {};
+    }
+    return word.first(length);
 }
 
 Message::ClientDetectionStatus performClientDetection(const QString &nonce)
@@ -220,12 +233,12 @@ const QSet<QString> SUB_MESSAGE_TYPES{
     "resub",    // resub messages
 };
 
-bool hasBadge(const QString &badges, const QString &badgeName)
+bool hasBadge(QStringView badges, QStringView badgeName)
 {
-    const auto prefix = badgeName % u"/"_s;
-    for (const auto &badge : badges.split(u',', Qt::SkipEmptyParts))
+    for (const auto badge : badges.tokenize(u','))
     {
-        if (badge.startsWith(prefix))
+        if (badge.size() > badgeName.size() && badge.startsWith(badgeName) &&
+            badge.at(badgeName.size()) == u'/')
         {
             return true;
         }
@@ -2670,33 +2683,35 @@ void MessageBuilder::addWordFromUserMessage(QStringView string,
 
     if (chatters != nullptr && getSettings()->findAllUsernames)
     {
-        auto match = allUsernamesMentionRegex.match(string);
-        QString username = match.captured(1);
-
-        if (match.hasMatch() && chatters->accessChatters()->contains(username))
+        const auto candidate = unprefixedUsername(string);
+        if (!candidate.isEmpty())
         {
-            auto originalTextColor = textColor;
-
-            if (auto userColor = chatters->getUserColor(username);
-                userColor.isValid())
+            const auto username = candidate.toString();
+            const auto *twitchChannel = dynamic_cast<TwitchChannel *>(chatters);
+            const bool knownInChannel = chatters->accessChatters()->contains(username);
+            if (knownInChannel || (twitchChannel &&
+                getApp()->getAccounts()->twitch.userExists(username)))
             {
-                textColor = userColor;
+                if (twitchChannel &&
+                    !this->message_->flags.has(MessageFlag::RecentMessage))
+                {
+                    getApp()->getSeventvPaints()->noteTwitchMention(username);
+                }
+                const auto knownColor = chatters->getUserColor(username);
+                const auto color = knownColor.isValid()
+                    ? MessageColor(knownColor)
+                    : MessageColor(MessageColor::Link);
+                const auto remainder = string.sliced(candidate.size());
+                this->emplace<MentionElement>(username, username, textColor, color)
+                    ->setTrailingSpace(remainder.isEmpty())
+                    ->addFlags(chatters->mentionFlag());
+                if (!remainder.isEmpty())
+                {
+                    this->emplace<TextElement>(remainder.toString(),
+                                               MessageElementFlag::Text, textColor);
+                }
+                return;
             }
-
-            auto remainder = string.sliced(username.size());
-            this->emplace<MentionElement>(username, username, originalTextColor,
-                                          textColor)
-                ->setTrailingSpace(remainder.isEmpty())
-                ->addFlags(chatters->mentionFlag());
-
-            if (!remainder.isEmpty())
-            {
-                this->emplace<TextElement>(remainder.toString(),
-                                           MessageElementFlag::Text,
-                                           originalTextColor);
-            }
-
-            return;
         }
     }
 
@@ -3334,24 +3349,29 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
                                                const QString &originalMessage,
                                                const MessageParseArgs &args)
 {
-    if (getSettings()->isBlacklistedUser(this->message().loginName))
+    auto &settings = *getSettings();
+    if (settings.isBlacklistedUser(this->message().loginName))
     {
         // Do nothing. We ignore highlights from this user.
         return {};
     }
 
-    // The thread root is not necessarily the author of the immediate parent.
-    bool directReplySound = false;
-    if (getSettings()->enableDirectReplySound && !args.isReceivedWhisper &&
-        !args.isSentWhisper && this->message().platform == MessagePlatform::AnyOrTwitch &&
+    const bool directReplySound = settings.enableDirectReplySound;
+    const bool directReplyAlert =
+        settings.enableThreadHighlight && settings.enableThreadHighlightTaskbar;
+    // Twitch identifies the immediate parent even if we haven't loaded the thread.
+    bool directReply = false;
+    if ((directReplySound || directReplyAlert) && !args.isReceivedWhisper &&
+        !args.isSentWhisper &&
+        this->message().platform == MessagePlatform::AnyOrTwitch &&
         !tags.getOrEmpty("reply-parent-msg-id").isEmpty())
     {
         const auto current = getApp()->getAccounts()->twitch.getCurrent();
         const auto &myId = current->getUserId();
-        directReplySound = !current->isAnon() && !myId.isEmpty() &&
-                           tags.getOrEmpty("reply-parent-user-id") == myId &&
-                           !this->message().userID.isEmpty() &&
-                           this->message().userID != myId;
+        directReply = !current->isAnon() && !myId.isEmpty() &&
+                      tags.getOrEmpty("reply-parent-user-id") == myId &&
+                      !this->message().userID.isEmpty() &&
+                      this->message().userID != myId;
     }
 
     auto badges = parseBadgeTag(tags);
@@ -3361,7 +3381,10 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
 
     if (!highlighted)
     {
-        return {.playSound = directReplySound};
+        return {
+            .playSound = directReply && directReplySound,
+            .windowAlert = directReply && directReplyAlert,
+        };
     }
 
     // This message triggered one or more highlights, act upon the highlight result
@@ -3384,8 +3407,8 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
     }();
     return {
         .customSound = customSound,
-        .playSound = highlightResult.playSound || directReplySound,
-        .windowAlert = highlightResult.alert,
+        .playSound = highlightResult.playSound || (directReply && directReplySound),
+        .windowAlert = highlightResult.alert || (directReply && directReplyAlert),
     };
 }
 

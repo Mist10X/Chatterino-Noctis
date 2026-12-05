@@ -29,6 +29,7 @@ public:
         JumpToMessage,
         AcknowledgeChatWarning,
         DeleteUploadedImage,
+        BanHistory,
     };
 
     Link();

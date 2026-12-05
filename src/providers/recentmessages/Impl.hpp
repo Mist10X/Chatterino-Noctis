@@ -13,6 +13,7 @@
 #include <QUrl>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -25,6 +26,20 @@ std::vector<Communi::IrcMessage *> parseRecentMessages(
 std::vector<MessagePtr> buildRecentMessages(
     std::vector<Communi::IrcMessage *> &messages, Channel *channel,
     bool includeDateMarkers = true);
+
+// Owns all IRC rows. Reacquire the channel at each yield, then publish the
+// complete page once so moderation actions see preceding rows across slices.
+using HistoryChannel = std::function<ChannelPtr()>;
+using HistoryRowsReady = std::function<void(const ChannelPtr &,
+                                        std::vector<Communi::IrcMessage *>)>;
+void parseRecentMessagesAsync(QJsonArray lines, HistoryChannel active,
+                              std::function<bool(Communi::IrcMessage *)> keep,
+                              HistoryRowsReady ready);
+using HistoryPageReady =
+    std::function<void(const ChannelPtr &, std::vector<MessagePtr>)>;
+void buildRecentMessagesAsync(std::vector<Communi::IrcMessage *> rows,
+                              bool includeDateMarkers, HistoryChannel active,
+                              HistoryPageReady ready);
 
 QString recentMessagesApiUrlTemplate();
 QString fallbackRecentMessagesApiUrlTemplate();

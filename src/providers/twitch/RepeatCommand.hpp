@@ -6,6 +6,7 @@
 #include <QTimer>
 
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <utility>
@@ -13,7 +14,8 @@
 namespace chatterino::repeatcommand {
 
 inline constexpr int MaxMessages = 20;
-// Privileged senders still share the account-level rolling-window budget.
+// Faster spacing for confirmed privileged senders is still subject to the
+// shared account rolling-window budget. Leave a small scheduling margin.
 inline constexpr int PrivilegedSendSpacingMs = 30;
 inline constexpr int IntervalMs = PrivilegedSendSpacingMs + 5;
 
@@ -92,11 +94,28 @@ public:
         return true;
     }
 
+    // Live events may arrive during a series. Keep them in order and use the
+    // same timing and normal sender for each series.
+    bool enqueue(int count, std::function<bool()> attempt)
+    {
+        if (!active())
+        {
+            return start(count, std::move(attempt));
+        }
+        if (count < 1 || count > MaxMessages || !attempt || pending_.size() >= 32)
+        {
+            return false;
+        }
+        pending_.emplace_back(count, std::move(attempt));
+        return true;
+    }
+
     void cancel()
     {
         timer_.stop();
         remaining_ = 0;
         attempt_ = {};
+        pending_.clear();
     }
 
 private:
@@ -121,10 +140,19 @@ private:
         const auto callback = attempt_;
         const bool accepted = callback && callback();
         running_ = false;
-        if (!accepted || remaining_ == 0)
-            cancel();
-        else
+        if (accepted && remaining_ > 0)
+        {
             arm();
+            return;
+        }
+        remaining_ = 0;
+        attempt_ = {};
+        if (!pending_.empty())
+        {
+            auto [count, next] = std::move(pending_.front());
+            pending_.pop_front();
+            start(count, std::move(next));
+        }
     }
 
     QTimer timer_;
@@ -132,6 +160,7 @@ private:
     int remaining_ = 0;
     bool running_ = false;
     std::function<bool()> attempt_;
+    std::deque<std::pair<int, std::function<bool()>>> pending_;
 };
 
 }  // namespace chatterino::repeatcommand

@@ -10,6 +10,7 @@
 #include "providers/moltorino/MoltorinoAuth.hpp"
 #include "singletons/Paths.hpp"
 #include "util/CombinePath.hpp"
+#include "util/PostToThread.hpp"
 
 #include <QDateTime>
 #include <QFile>
@@ -20,8 +21,10 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSaveFile>
+#include <QThreadPool>
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace {
@@ -37,6 +40,7 @@ constexpr qint64 SAME_BALANCE_INTERVAL_MS = 15 * 60 * 1000;
 constexpr qint64 MAX_OBSERVATION_GAP_MS = 30 * 60 * 1000;
 
 struct ChartDataCache {
+    QMutex writer;
     QMutex mutex;
     QJsonObject data;
     QString path;
@@ -57,39 +61,65 @@ QString chartFilePath()
     return combinePath(getApp()->getPaths().miscDirectory, CHART_FILE_NAME);
 }
 
-bool ensureChartDataLoaded(ChartDataCache &cache)
+std::optional<QJsonObject> readChartData(const QString &path)
 {
-    const auto path = chartFilePath();
-    if (cache.loaded && cache.path == path)
-    {
-        return true;
-    }
-
-    cache.loaded = false;
-    cache.path = path;
-    cache.data = {};
-    cache.observations.clear();
     QFile file(path);
     if (!file.exists())
     {
-        cache.loaded = true;
-        return true;
+        return QJsonObject{};
     }
     if (!file.open(QIODevice::ReadOnly))
     {
-        return false;
+        return std::nullopt;
     }
 
     const auto document = QJsonDocument::fromJson(file.readAll());
     if (document.isObject())
     {
-        cache.data = document.object();
-        cache.loaded = true;
-        return true;
+        return document.object();
     }
     // Do not overwrite an existing unreadable/corrupt history with a new
     // empty store. Keeping the file makes recovery possible.
-    return false;
+    return std::nullopt;
+}
+
+// Writers serialize their read/modify/commit cycle. Readers take a copy of
+// the last committed snapshot without waiting for disk or serialization.
+bool ensureChartDataLoaded(ChartDataCache &cache, const QString &path)
+{
+    {
+        const QMutexLocker lock(&cache.mutex);
+        if (cache.loaded && cache.path == path)
+        {
+            return true;
+        }
+    }
+
+    auto data = readChartData(path);
+    if (!data)
+    {
+        return false;
+    }
+    const QMutexLocker lock(&cache.mutex);
+    cache.path = path;
+    cache.data = std::move(*data);
+    cache.observations.clear();
+    cache.loaded = true;
+    return true;
+}
+
+QJsonObject chartDataSnapshot()
+{
+    const auto path = chartFilePath();
+    auto &cache = chartCache();
+    {
+        const QMutexLocker lock(&cache.mutex);
+        if (cache.loaded && cache.path == path)
+        {
+            return cache.data;
+        }
+    }
+    return readChartData(path).value_or(QJsonObject{});
 }
 
 QJsonArray storedSamples(const QJsonObject &data, const QString &channelId,
@@ -158,14 +188,9 @@ QVector<ChannelPointsChartSample> parseSamples(const QJsonArray &samples)
     return result;
 }
 
-}  // namespace
-
-namespace chatterino {
-
-bool ChannelPointsChartStore::recordSample(const QString &channelId,
-                                           const QString &accountId,
-                                           qint64 balance,
-                                           QDateTime observedAt)
+bool recordSampleAtPath(const QString &path, const QString &channelId,
+                        const QString &accountId, qint64 balance,
+                        QDateTime observedAt)
 {
     if (channelId.isEmpty() || balance < 0 || !observedAt.isValid())
     {
@@ -173,9 +198,9 @@ bool ChannelPointsChartStore::recordSample(const QString &channelId,
     }
 
     auto &cache = chartCache();
-    QMutexLocker locker(&cache.mutex);
+    const QMutexLocker writer(&cache.writer);
 
-    if (!ensureChartDataLoaded(cache))
+    if (!ensureChartDataLoaded(cache, path))
     {
         qCWarning(chatterinoTwitch)
             << "[Points] Existing chart history could not be read; preserving it";
@@ -215,7 +240,7 @@ bool ChannelPointsChartStore::recordSample(const QString &channelId,
     auto nextData = cache.data;
     setStoredSamples(nextData, channelId, accountId, samples);
 
-    QSaveFile file(chartFilePath());
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))
     {
         qCWarning(chatterinoTwitch)
@@ -232,9 +257,52 @@ bool ChannelPointsChartStore::recordSample(const QString &channelId,
             << file.errorString();
         return false;
     }
-    cache.data = std::move(nextData);
+    {
+        const QMutexLocker lock(&cache.mutex);
+        cache.data = std::move(nextData);
+    }
     cache.observations[channelId].insert(accountId, observedAt);
     return true;
+}
+
+}  // namespace
+
+namespace chatterino {
+
+bool ChannelPointsChartStore::recordSample(const QString &channelId,
+                                           const QString &accountId,
+                                           qint64 balance,
+                                           QDateTime observedAt)
+{
+    return recordSampleAtPath(chartFilePath(), channelId, accountId, balance,
+                              observedAt);
+}
+
+void ChannelPointsChartStore::enqueueSample(const QString &channelId,
+                                            const QString &accountId,
+                                            qint64 balance,
+                                            QDateTime observedAt,
+                                            std::function<void()> onRecorded)
+{
+    // Construct the cache before the pool so shutdown drains the queue while
+    // the cache is still alive. Capture the profile path on the GUI thread.
+    (void)chartCache();
+    static QThreadPool pool;
+    static const auto configured = [] {
+        pool.setMaxThreadCount(1);
+        pool.setObjectName(QStringLiteral("Twitch points history IO"));
+        return true;
+    }();
+    (void)configured;
+    pool.start([path = chartFilePath(), channelId, accountId, balance,
+                observedAt = std::move(observedAt),
+                onRecorded = std::move(onRecorded)]() mutable {
+        if (recordSampleAtPath(path, channelId, accountId, balance, observedAt) &&
+            onRecorded && !isAppAboutToQuit())
+        {
+            postToThread(std::move(onRecorded));
+        }
+    });
 }
 
 void ChannelPointsChartStore::markGap(const QString &channelId)
@@ -244,8 +312,8 @@ void ChannelPointsChartStore::markGap(const QString &channelId)
         return;
     }
     auto &cache = chartCache();
-    QMutexLocker locker(&cache.mutex);
-    ensureChartDataLoaded(cache);
+    const QMutexLocker lock(&cache.writer);
+    ensureChartDataLoaded(cache, chartFilePath());
     cache.observations.remove(channelId);
 }
 
@@ -264,14 +332,7 @@ QVector<ChannelPointsChartSample> ChannelPointsChartStore::samplesForAccount(
         return {};
     }
 
-    auto &cache = chartCache();
-    QMutexLocker locker(&cache.mutex);
-
-    if (!ensureChartDataLoaded(cache))
-    {
-        return {};
-    }
-    return parseSamples(storedSamples(cache.data, channelId, accountId));
+    return parseSamples(storedSamples(chartDataSnapshot(), channelId, accountId));
 }
 
 QVector<ChannelPointsChartSample> ChannelPointsChartStore::legacySamplesForChannel(
@@ -281,14 +342,9 @@ QVector<ChannelPointsChartSample> ChannelPointsChartStore::legacySamplesForChann
     {
         return {};
     }
-    auto &cache = chartCache();
-    QMutexLocker locker(&cache.mutex);
-    if (!ensureChartDataLoaded(cache))
-    {
-        return {};
-    }
-    auto history = parseSamples(cache.data.value(channelId).toArray());
-    const auto unattributed = parseSamples(storedSamples(cache.data, channelId, {}));
+    const auto data = chartDataSnapshot();
+    auto history = parseSamples(data.value(channelId).toArray());
+    const auto unattributed = parseSamples(storedSamples(data, channelId, {}));
     history += unattributed;
     std::stable_sort(history.begin(), history.end(), [](const auto &left, const auto &right) {
         return left.time < right.time;

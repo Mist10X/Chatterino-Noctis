@@ -6,6 +6,8 @@
 
 #include <QString>
 
+#include <functional>
+
 class QWidget;
 
 namespace chatterino {
@@ -18,6 +20,9 @@ void showWhatsNewIfUpdated(QWidget *parent);
 /// The list of changes made after `sinceVersion` (empty: the current
 /// version's only).
 void showWhatsNewDialog(QWidget *parent, const QString &sinceVersion);
+void showNoctisServerUpgradeNotice(QWidget *parent, const QString &sinceVersion,
+                                  const QString &currentVersion,
+                                  std::function<void()> onContinue);
 
 /// A one-time introduction to the optional Noctis Server pilot.
 void showNoctisServerIntro(QWidget *parent);

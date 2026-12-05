@@ -18,9 +18,12 @@ public:
     }
     static void setLiveStream(TwitchChannel &channel, const HelixStream &stream)
     {
-        // Fixture bypasses onLive notifications, but exercises the same tracking entry point.
         channel.setLive(true);
         channel.updateStreamStatus(stream, true);
+    }
+    static void setPredictionAccount(TwitchChannel &channel, const QString &id)
+    {
+        channel.setPredictionStakeAccount(id);
     }
 };
 

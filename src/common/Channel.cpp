@@ -323,53 +323,91 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
         return;
     }
 
-    std::unordered_set<QString> existingMessageIds;
-    existingMessageIds.reserve(snapshot.size());
-
-    // First, collect the ids of every message already present in the channel
+    const auto persistedModeration = [](const MessagePtr &msg) {
+        return msg->id.startsWith(QStringLiteral("eventsub-lift:")) ||
+               msg->id.startsWith(QStringLiteral("eventsub-action:")) ||
+               msg->id.startsWith(QStringLiteral("twitch-modlog:"));
+    };
+    // Pages are usually much smaller than the channel. Only index their IDs.
+    std::unordered_set<QString> missingIds;
+    missingIds.reserve(messages.size());
+    for (const auto &msg : messages)
+    {
+        if (!msg->id.isEmpty())
+        {
+            missingIds.insert(msg->id);
+        }
+    }
+    const QDateTime *newestTime = nullptr;
+    size_t tailOccurrences = 0;
     for (const auto &msg : snapshot)
     {
+        tailOccurrences += msg == snapshot.back();
+        const auto &time = msg->serverReceivedTime;
+        if (time.isValid() && (!newestTime || time > *newestTime))
+        {
+            newestTime = &time;
+        }
         // Persisted EventSub moderation notices have real, stable IDs even
         // though they are presented as system messages.
-        if (msg->id.isEmpty() || (msg->flags.has(MessageFlag::System) &&
-            !msg->id.startsWith(QStringLiteral("eventsub-lift:"))))
+        if (!missingIds.empty() && !msg->id.isEmpty() &&
+            (!msg->flags.has(MessageFlag::System) || persistedModeration(msg)))
+        {
+            missingIds.erase(msg->id);
+        }
+    }
+
+    std::vector<MessagePtr> missing;
+    missing.reserve(messages.size());
+    bool appendAtEnd = tailOccurrences == 1;
+    for (const auto &msg : messages)
+    {
+        if (!msg->id.isEmpty() && missingIds.erase(msg->id) == 0)
         {
             continue;
         }
-
-        existingMessageIds.insert(msg->id);
+        missing.push_back(msg);
+        // An ID-less or untracked system row can share an existing pointer.
+        // Keep the original anchor-by-anchor semantics for those rows.
+        appendAtEnd = appendAtEnd && !msg->id.isEmpty() &&
+                      (!msg->flags.has(MessageFlag::System) || persistedModeration(msg)) &&
+                      msg->serverReceivedTime.isValid() &&
+                      (!newestTime || msg->serverReceivedTime >= *newestTime);
     }
-
-    bool anyInserted = false;
+    if (missing.empty())
+    {
+        return;
+    }
+    if (appendAtEnd && this->messages_.pushBackIfLast(snapshot.back(), missing))
+    {
+        this->filledInMessages.invoke(messages);
+        return;
+    }
 
     // Keep track of the last message in the channel. We need this value
     // to allow concurrent appends to the end of the channel while still
     // being able to insert just-loaded historical messages at the end
     // in the correct place.
     auto lastMsg = snapshot[snapshot.size() - 1];
-    for (const auto &msg : messages)
+    for (const auto &msg : missing)
     {
-        // check if message already exists
-        if (!msg->id.isEmpty() && !existingMessageIds.insert(msg->id).second)
-        {
-            continue;
-        }
-
-        // If we get to this point, we know we'll be inserting a message
-        anyInserted = true;
-
         bool insertedFlag = false;
         for (const auto &snapshotMsg : snapshot)
         {
+            const auto notice = snapshotMsg->channelNotice;
+            const bool chronologicalNotice =
+                notice == Message::ChannelNotice::ChatDateDivider ||
+                (snapshotMsg->flags.has(MessageFlag::ModerationAction) &&
+                 snapshotMsg->flags.hasAny(MessageFlag::Timeout, MessageFlag::Untimeout));
             if (snapshotMsg->flags.has(MessageFlag::System) &&
-                !snapshotMsg->id.startsWith(QStringLiteral("eventsub-lift:")) &&
-                !(msg->id.startsWith(QStringLiteral("eventsub-lift:")) &&
-                  snapshotMsg->serverReceivedTime.isValid()))
+                !persistedModeration(snapshotMsg) &&
+                !(persistedModeration(msg) && chronologicalNotice))
             {
                 continue;
             }
 
-            if (msg->serverReceivedTime < snapshotMsg->serverReceivedTime)
+            if (snapshotMsg->serverReceivedTime.isValid() &&
+                msg->serverReceivedTime < snapshotMsg->serverReceivedTime)
             {
                 // We found the first message that comes after the current message.
                 // Therefore, we can put the current message directly before. We
@@ -391,12 +429,7 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
         }
     }
 
-    if (anyInserted)
-    {
-        // We only invoke a signal once at the end of filling all messages to
-        // prevent doing any unnecessary repaints.
-        this->filledInMessages.invoke(messages);
-    }
+    this->filledInMessages.invoke(messages);
 }
 
 void Channel::replaceMessage(const MessagePtr &message,
@@ -516,7 +549,13 @@ MessagePtr Channel::findMessageByID(QStringView messageID)
 
 void Channel::applySimilarityFilters(const MessagePtr &message) const
 {
-    setSimilarityFlags(message, this->messages_.getSnapshot());
+    if (!getSettings()->similarityEnabled)
+    {
+        return;
+    }
+
+    const int limit = getSettings()->hideSimilarMaxMessagesToCheck;
+    setSimilarityFlags(message, this->messages_.lastN(std::max(0, limit)));
 }
 
 MessageSinkTraits Channel::sinkTraits() const

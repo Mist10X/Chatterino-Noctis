@@ -145,6 +145,7 @@ struct Message {
         ModeratorAnniversary,
         SevenTVEmoteAdded,
         SevenTVEmoteRemoved,
+        ChatDateDivider,
     };
     ChannelNotice channelNotice = ChannelNotice::None;
     /// A quiet event notice, not a highlighted subscription header.
