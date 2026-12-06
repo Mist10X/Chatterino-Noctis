@@ -2,6 +2,7 @@
 
 #include "providers/twitch/ModeratorExtension.hpp"
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,6 +26,7 @@ struct Rule {
     QJsonObject moduleParameters;
     MatchMode matchMode = MatchMode::Substring;
     QString moduleMatcher; // optional signed matcher ID; never fall back to a substring
+    QString group;
 };
 struct Config {
     QString roomId;
@@ -32,6 +34,7 @@ struct Config {
     bool dryRun = true;
     QStringList exceptions;
     QList<Rule> rules;
+    QStringList groups;
 };
 
 // Preserve the existing preset format for older hosts, which must not
@@ -226,16 +229,49 @@ inline std::optional<Rule> match(const Config &c, const QString &text, const QSt
     }
     return {};
 }
+inline bool validGroupName(const QString &name)
+{
+    if (name.isEmpty() || name.size() > 64 || name != name.trimmed())
+        return false;
+    for (const auto character : name)
+    {
+        const auto category = character.category();
+        if (category == QChar::Other_Control || category == QChar::Separator_Line ||
+            category == QChar::Separator_Paragraph)
+            return false;
+    }
+    return true;
+}
+
+inline QString groupKey(const QString &name)
+{
+    return name.trimmed().toCaseFolded();
+}
+
 inline bool validate(const Config &c)
 {
-    if (!validId(c.roomId) || c.rules.size() > 100 || c.exceptions.size() > 100) return false;
-    QStringList seen;
+    if (!validId(c.roomId) || c.exceptions.size() > 100) return false;
+    QSet<QString> groups;
+    groups.reserve(c.groups.size());
+    for (const auto &name : c.groups)
+    {
+        const auto key = groupKey(name);
+        if (!validGroupName(name) || groups.contains(key))
+            return false;
+        groups.insert(key);
+    }
+    QSet<QString> seen;
+    seen.reserve(c.rules.size());
     for (const auto &r : c.rules)
     {
         if (!validRule(r)) return false;
+        if (!r.group.isEmpty() &&
+            (r.kind != Kind::Words || !validGroupName(r.group) ||
+             !groups.contains(groupKey(r.group))))
+            return false;
         const auto key = QString(r.kind == Kind::Words ? u"word:" : u"reward:") + r.trigger.toCaseFolded();
         if (seen.contains(key)) return false;
-        seen.append(key);
+        seen.insert(key);
     }
     for (const auto &name : c.exceptions)
         if (login(name) != name) return false;
@@ -273,15 +309,32 @@ inline QJsonObject encode(const Config &c)
             object["enabled"]=false;
             if(!r.moduleAction.isEmpty())object["moduleEnabled"]=false;
         }
+        if (!r.group.isEmpty())
+            object["group"] = r.group;
         rules.append(object);
     }
-    return {{"roomId",c.roomId},{"enabled",c.enabled},{"dryRun",c.dryRun},
+    QJsonObject result{{"roomId",c.roomId},{"enabled",c.enabled},{"dryRun",c.dryRun},
             {"exceptions",QJsonArray::fromStringList(c.exceptions)},{"rules",rules}};
+    if (!c.groups.isEmpty())
+        result["groups"] = QJsonArray::fromStringList(c.groups);
+    return result;
 }
 inline std::optional<Config> decode(const QJsonObject &obj)
 {
     Config c{obj.value("roomId").toString(), obj.value("enabled").toBool(false),
              obj.value("dryRun").toBool(true)};
+    QHash<QString, QString> groupNames;
+    if (const auto groups = obj.value("groups"); !groups.isUndefined())
+    {
+        if (!groups.isArray()) return {};
+        for (const auto &value : groups.toArray())
+        {
+            if (!value.isString()) return {};
+            const auto group = value.toString().trimmed();
+            c.groups.append(group);
+            groupNames.insert(groupKey(group), group);
+        }
+    }
     for (const auto &value : obj.value("exceptions").toArray())
         c.exceptions.append(value.toString());
     for (const auto &value : obj.value("rules").toArray())
@@ -302,9 +355,14 @@ inline std::optional<Config> decode(const QJsonObject &obj)
         const bool enabled = !matcher.isEmpty()?r.value("matcherEnabled").toBool(false):
             mode != 0 ? r.value("matchEnabled").toBool(false) :
             (profile.isEmpty()?r.value("enabled").toBool(true):r.value("moduleEnabled").toBool(false));
+        const auto storedGroup = r.value("group");
+        if (!storedGroup.isUndefined() && !storedGroup.isString())
+            return {};
+        const auto group = storedGroup.toString().trimmed();
         c.rules.append(Rule{Kind(kind),r.value("trigger").toString(),r.value("title").toString(),
             r.value("seconds").toInt(600),r.value("reason").toString(),
-            enabled,profile,r.value("moduleParameters").toObject(),MatchMode(mode),matcher});
+            enabled,profile,r.value("moduleParameters").toObject(),MatchMode(mode),matcher,
+            groupNames.value(groupKey(group), group)});
     }
     return validate(c) ? std::optional<Config>(std::move(c)) : std::nullopt;
 }

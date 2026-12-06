@@ -166,6 +166,93 @@ TEST(AutoModeration, ProfileRoundTripAndDuplicateRules)
     EXPECT_FALSE(validate(c));
 }
 
+TEST(AutoModeration, ManyGroupedWordRulesRoundTripWithoutChangingMatchOrder)
+{
+    const auto firstGroup = QStringLiteral("Смайлики");
+    const auto secondGroup = QStringLiteral("Фразы");
+    Config config{"111", true, false, {}, {}, {firstGroup, secondGroup}};
+    config.rules.append(Rule{.kind = Kind::Words, .trigger = "p",
+                             .moduleAction = WordDeleteAction,
+                             .matchMode = MatchMode::WholeWord, .group = firstGroup});
+    config.rules.append(Rule{.kind = Kind::Words, .trigger = "test p",
+                             .moduleAction = WordBanAction, .group = secondGroup});
+    for (int i = 0; i < 180; ++i)
+    {
+        config.rules.append(Rule{.kind = Kind::Words,
+                                 .trigger = QStringLiteral("word%1 end").arg(i),
+                                 .group = i % 2 == 0 ? firstGroup : secondGroup});
+    }
+
+    ASSERT_TRUE(validate(config));
+    const auto loaded = decode(encode(config));
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(loaded->groups, config.groups);
+    ASSERT_EQ(loaded->rules.size(), 182);
+    EXPECT_EQ(loaded->rules.back().trigger, "word179 end");
+    EXPECT_EQ(loaded->rules.back().group, secondGroup);
+    EXPECT_EQ(encode(*loaded), encode(config));
+
+    const auto emote = match(*loaded, "test P!", {});
+    ASSERT_TRUE(emote);
+    EXPECT_TRUE(isWordDelete(*emote));
+    EXPECT_EQ(emote->group, firstGroup);
+    EXPECT_FALSE(match(*loaded, "apple", {}));
+    EXPECT_TRUE(match(*loaded, "word179 end", {}));
+
+    auto other = config.rules.front();
+    other.trigger = "P";
+    other.group = secondGroup;
+    config.rules.append(other);
+    EXPECT_FALSE(validate(config));
+}
+
+TEST(AutoModeration, GroupsAreOptionalTrimmedAndCaseInsensitive)
+{
+    const Config config{"111", true, true, {}, {{Kind::Words, "phrase"}}};
+    const auto legacy = encode(config);
+    EXPECT_FALSE(legacy.contains("groups"));
+    EXPECT_FALSE(legacy.value("rules").toArray().first().toObject().contains("group"));
+    const auto unchanged = decode(legacy);
+    ASSERT_TRUE(unchanged);
+    EXPECT_TRUE(unchanged->groups.isEmpty());
+    EXPECT_TRUE(unchanged->rules[0].group.isEmpty());
+    EXPECT_EQ(encode(*unchanged), legacy);
+
+    auto rule = legacy.value("rules").toArray().first().toObject();
+    rule["group"] = QStringLiteral("  фразы ");
+    auto stored = legacy;
+    stored["groups"] = QJsonArray{QStringLiteral("  Фразы  "), QStringLiteral("Смайлики")};
+    stored["rules"] = QJsonArray{rule};
+    const auto grouped = decode(stored);
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->groups.front(), QStringLiteral("Фразы"));
+    EXPECT_EQ(grouped->rules[0].group, grouped->groups.front());
+
+    stored["groups"] = QJsonArray{QStringLiteral(" Фразы "), QStringLiteral("ФРАЗЫ")};
+    EXPECT_FALSE(decode(stored));
+    stored["groups"] = QJsonArray{QStringLiteral("Смайлики")};
+    EXPECT_FALSE(decode(stored));
+    stored["groups"] = QJsonArray{42};
+    EXPECT_FALSE(decode(stored));
+    stored["groups"] = "Groups must be an array";
+    EXPECT_FALSE(decode(stored));
+
+    EXPECT_FALSE(validGroupName(""));
+    EXPECT_FALSE(validGroupName(" untrimmed "));
+    EXPECT_FALSE(validGroupName("two\nlines"));
+    EXPECT_FALSE(validGroupName(QStringLiteral("two\u2028lines")));
+    EXPECT_FALSE(validGroupName(QString(65, u'a')));
+    EXPECT_TRUE(validGroupName(QString(64, u'a')));
+
+    auto invalid = *grouped;
+    invalid.rules[0].kind = Kind::RewardUntimeout;
+    invalid.rules[0].trigger = "313969fe-cc9f-4a0a-83c6-172acbd96957";
+    EXPECT_FALSE(validate(invalid));
+    EXPECT_FALSE(decode(encode(invalid)));
+    invalid.rules[0].group.clear();
+    EXPECT_TRUE(validate(invalid));
+}
+
 TEST(AutoModeration, PermanentWordBanAndOldRewardPresetsAreSafe)
 {
     Rule word{Kind::Words,"fixture phrase",{},600,"reason",true,WordBanAction,{}};

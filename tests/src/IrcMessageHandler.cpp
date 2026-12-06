@@ -18,6 +18,7 @@
 #include "providers/twitch/AutoModerationRules.hpp"
 #include <QCheckBox>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QTabWidget>
 
 #include "controllers/twitch/LiveController.hpp"
@@ -78,6 +79,10 @@
 #include <QDialog>
 #include <QEventLoop>
 #include <QTabBar>
+#include <QAction>
+#include <QInputDialog>
+#include <QMenu>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QDir>
 #include <QFile>
@@ -2139,6 +2144,221 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateAddsModesAndActionsToLiveEditor)
     EXPECT_TRUE(entries[1].toObject()["wordDelete"].toBool());
     EXPECT_EQ(entries[0].toObject()["status"].toString(),"Action confirmed");
     EXPECT_EQ(entries[1].toObject()["status"].toString(),"Action confirmed");
+}
+
+TEST(IrcMessageHandler, AutoModerationGroupsSaveAndOrganizeMoreThanOneHundredRules)
+{
+    using namespace automoderation;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts = app.accounts.twitch;
+    accounts.accounts.append(
+        std::make_shared<TwitchAccount>("groups_fixture", "", "", "730501"));
+    accounts.load();
+    accounts.currentUsername = "groups_fixture";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(), "730501");
+
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision = 1;
+    policy.version = "1.0.0";
+    policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
+    policy.allowed = {"730501"};
+    policy.source = "return function(t,r) return nil end";
+
+    auto first = std::make_shared<TwitchChannel>("fixture_groups_a");
+    auto second = std::make_shared<TwitchChannel>("fixture_groups_b");
+    TwitchChannelTestAccess::setRoomId(*first, "730502");
+    TwitchChannelTestAccess::setRoomId(*second, "730503");
+    for (const auto &channel : {first, second})
+    {
+        TwitchChannelTestAccess::setMod(*channel, true);
+        app.twitch.mockChannels[channel->getName()] = channel;
+    }
+    ModeratorAutoRepliesTestAccess::configure(*module, policy, "730501",
+        {first->getName(), second->getName()}, first->getName());
+    ASSERT_TRUE(permittedAutoModeration(*first));
+    ASSERT_TRUE(permittedAutoModeration(*second));
+
+    Config legacy{"730502", true, true, {}, {}};
+    for (int i = 0; i < 100; ++i)
+        legacy.rules.append(Rule{Kind::Words, QString("fixture-rule-%1").arg(i)});
+    legacy.rules.insert(1, Rule{Kind::RewardTimeout,
+        "313969fe-cc9f-4a0a-83c6-172acbd96957", "Fixture reward"});
+    const auto path = QDir(app.getPaths().settingsDirectory)
+        .filePath("noctis-auto-moderation-730501.json");
+    {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        const auto bytes = QJsonDocument(QJsonObject{
+            {"schema", 1}, {"channels", QJsonObject{{first->getName(), encode(legacy)}}},
+            {"journal", QJsonArray{}},
+        }).toJson();
+        ASSERT_EQ(file.write(bytes), bytes.size());
+    }
+    const auto readSaved = [&]() -> std::optional<Config> {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return std::nullopt;
+        return decode(QJsonDocument::fromJson(file.readAll()).object()
+                          .value("channels").toObject()
+                          .value(first->getName()).toObject());
+    };
+
+    QTimer::singleShot(0, [&] {
+        auto *dialog = automationdialog::current();
+        ASSERT_NE(dialog, nullptr);
+        const auto close = qScopeGuard([dialog] { dialog->reject(); });
+        auto *words = dialog->findChild<QTableWidget *>("AutoModerationWords");
+        auto *filter = dialog->findChild<QComboBox *>("AutoModerationWordGroup");
+        auto *channel = dialog->findChild<QComboBox *>("AutoModerationChannel");
+        auto *groups = dialog->findChild<QPushButton *>("AutoModerationGroups");
+        auto *add = dialog->findChild<QPushButton *>("AutoModerationAddWord");
+        auto *save = dialog->findChild<QPushButton *>("SaveRules");
+        ASSERT_TRUE(words && filter && channel && groups && add && save);
+        auto *tabs = dialog->findChild<QTabWidget *>("AutoModerationTabs");
+        auto *scroll = dialog->findChild<QScrollArea *>("AutoModerationScroll");
+        auto *rewards = dialog->findChild<QTableWidget *>("AutoModerationRewards");
+        auto *remove = dialog->findChild<QPushButton *>("AutoModerationRemoveWord");
+        auto *refreshReward = dialog->findChild<QPushButton *>("AutoModerationRefreshRewards");
+        auto *addReward = dialog->findChild<QPushButton *>("AutoModerationAddReward");
+        auto *removeReward = dialog->findChild<QPushButton *>("AutoModerationRemoveReward");
+        ASSERT_TRUE(tabs && scroll && rewards && remove && refreshReward && addReward && removeReward);
+        const auto visible = [&](QWidget *button) {
+            EXPECT_TRUE(button->isVisible());
+            EXPECT_TRUE(button->visibleRegion().contains(button->rect()));
+            EXPECT_FALSE(scroll->isAncestorOf(button));
+        };
+        visible(add);
+        visible(remove);
+        visible(save);
+
+        const auto initialSize = dialog->size();
+        dialog->resize(dialog->minimumSize());
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        visible(add);
+        visible(remove);
+        tabs->setCurrentWidget(rewards->parentWidget());
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        EXPECT_FALSE(add->isVisible());
+        visible(refreshReward);
+        visible(addReward);
+        visible(removeReward);
+        visible(save);
+        tabs->setCurrentWidget(words->parentWidget());
+        dialog->resize(initialSize);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        EXPECT_FALSE(addReward->isVisible());
+        visible(add);
+        ASSERT_EQ(channel->currentText(), first->getName());
+        ASSERT_EQ(words->rowCount(), 100);
+        EXPECT_EQ(filter->count(), 2);
+
+        const auto groupAction = [&](const char *name) -> QAction * {
+            auto *menu = dialog->findChild<QMenu *>("AutoModerationGroupMenu");
+            if (!menu)
+                return nullptr;
+            QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
+            for (auto *action : menu->actions())
+                if (action->objectName() == QString::fromLatin1(name))
+                    return action;
+            return nullptr;
+        };
+        const auto enterName = [&](QAction *action, const QString &name) {
+            ASSERT_NE(action, nullptr);
+            ASSERT_TRUE(action->isEnabled());
+            QTimer::singleShot(0, dialog, [dialog, name] {
+                auto *prompt = dialog->findChild<QInputDialog *>("AutoModerationGroupName");
+                ASSERT_NE(prompt, nullptr);
+                prompt->setTextValue(name);
+                prompt->accept();
+            });
+            action->trigger();
+        };
+        QTimer::singleShot(3500, dialog, [dialog] {
+            auto *prompt = dialog->findChild<QInputDialog *>("AutoModerationGroupName");
+            if (prompt && prompt->isVisible())
+                prompt->reject();
+        });
+        const auto groupName = QStringLiteral("Смайлики");
+        enterName(groupAction("AutoModerationCreateGroup"), groupName);
+        ASSERT_GE(filter->findText(groupName), 2);
+        filter->setCurrentIndex(0);
+        words->setCurrentCell(0, 1);
+        words->selectRow(0);
+        auto *move = groupAction("AutoModerationMoveToGroup");
+        ASSERT_TRUE(move && move->menu());
+        QAction *moveHere = nullptr;
+        for (auto *action : move->menu()->actions())
+            if (action->data().toString() == groupName)
+                moveHere = action;
+        ASSERT_NE(moveHere, nullptr);
+        moveHere->trigger();
+        filter->setCurrentIndex(filter->findText(groupName));
+        EXPECT_FALSE(words->isRowHidden(0));
+        EXPECT_TRUE(words->isRowHidden(1));
+
+        add->click();
+        ASSERT_EQ(words->rowCount(), 101);
+        constexpr int emoteRow = 100;
+        EXPECT_FALSE(words->isRowHidden(emoteRow));
+        words->setCurrentCell(emoteRow, 2);
+        words->item(emoteRow, 1)->setText("FixtureEmote");
+        words->item(emoteRow, 0)->setCheckState(Qt::Checked);
+        auto *action = qobject_cast<QComboBox *>(words->cellWidget(emoteRow, 2));
+        auto *mode = qobject_cast<QComboBox *>(words->cellWidget(emoteRow, 6));
+        ASSERT_TRUE(action && mode);
+        const int deleteIndex = action->findData(QString::fromLatin1(WordDeleteAction), Qt::UserRole + 1);
+        ASSERT_GE(deleteIndex, 0);
+        action->setCurrentIndex(deleteIndex);
+        mode->setCurrentIndex(mode->findData(int(MatchMode::WholeWord)));
+
+        const auto renamed = QStringLiteral("Смайлики канала");
+        enterName(groupAction("AutoModerationRenameGroup"), renamed);
+        EXPECT_EQ(filter->currentText(), renamed);
+        if (const auto shot = qEnvironmentVariable("NOCTIS_AUTOMOD_GROUPS_SCREENSHOT"); !shot.isEmpty())
+            EXPECT_TRUE(dialog->grab().save(shot));
+        channel->setCurrentText(second->getName());
+        EXPECT_EQ(filter->count(), 2);
+        EXPECT_EQ(words->rowCount(), 0);
+        channel->setCurrentText(first->getName());
+        EXPECT_EQ(words->rowCount(), 101);
+        ASSERT_GE(filter->findText(renamed), 2);
+        save->click();
+
+        const auto persisted = readSaved();
+        ASSERT_TRUE(persisted);
+        ASSERT_EQ(persisted->rules.size(), 102);
+        EXPECT_EQ(persisted->groups, QStringList{renamed});
+        EXPECT_EQ(persisted->rules.front().trigger, "fixture-rule-0");
+        EXPECT_EQ(persisted->rules[1].kind, Kind::RewardTimeout);
+        EXPECT_EQ(persisted->rules.front().group, renamed);
+        EXPECT_EQ(persisted->rules.back().group, renamed);
+        const auto matching = match(*persisted, "hello FixtureEmote!", {});
+        ASSERT_TRUE(matching);
+        EXPECT_TRUE(isWordDelete(*matching));
+        EXPECT_FALSE(match(*persisted, "FixtureEmoteExtra", {}));
+
+        filter->setCurrentIndex(filter->findText(renamed));
+        auto *removeGroup = groupAction("AutoModerationRemoveGroup");
+        ASSERT_TRUE(removeGroup && removeGroup->isEnabled());
+        removeGroup->trigger();
+        EXPECT_EQ(filter->count(), 2);
+        EXPECT_EQ(words->rowCount(), 101);
+        save->click();
+        const auto ungrouped = readSaved();
+        ASSERT_TRUE(ungrouped);
+        EXPECT_TRUE(ungrouped->groups.isEmpty());
+        ASSERT_EQ(ungrouped->rules.size(), 102);
+        EXPECT_TRUE(ungrouped->rules.front().group.isEmpty());
+        EXPECT_TRUE(ungrouped->rules.back().group.isEmpty());
+        EXPECT_TRUE(isWordDelete(ungrouped->rules.back()));
+    });
+    openAutoModeration(nullptr, [&](const QString &name, auto success, auto) {
+        GqlChannelPointRewards result;
+        result.channelId = name == first->getName() ? first->roomId() : second->roomId();
+        success(std::move(result));
+    });
 }
 
 TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)

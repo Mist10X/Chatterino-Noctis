@@ -121,6 +121,11 @@ private:
         std::vector<int> widths;
         for (int column = 0; column < this->columnCount(); ++column)
         {
+            if (this->isColumnHidden(column))
+            {
+                widths.push_back(0);
+                continue;
+            }
             const auto *item = this->horizontalHeaderItem(column);
             const int caption = item ? metrics.horizontalAdvance(item->text()) : 0;
             widths.push_back(std::max(header->minimumSectionSize(), caption + 18));

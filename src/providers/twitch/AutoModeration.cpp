@@ -20,7 +20,9 @@
 #include "singletons/Settings.hpp"
 #include "singletons/Theme.hpp"
 #include "widgets/dialogs/MoltorinoDialogTheme.hpp"
+#include "widgets/helper/MenuStyle.hpp"
 
+#include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -31,9 +33,12 @@
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QHBoxLayout>
+#include <QInputDialog>
+#include <QItemSelectionModel>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
@@ -687,9 +692,25 @@ void openAutoModeration(QWidget *parent,
     };
     auto *wordPage = setupPage(bundle.label("words","Words"));
     auto *wordHint = new QLabel(bundle.label("word_hint","Choose how each rule matches, ignoring letter case. Whole word: p matches a separate p, not apple. Permanent bans also apply to messages held by AutoMod."),&dialog);
+    wordHint->setText(wordHint->text() + u'\n' +
+        uiText("For an emote, enter its code and choose Whole word and Delete message."));
     wordHint->setTextFormat(Qt::PlainText);
     wordHint->setWordWrap(true);
     wordPage->addWidget(wordHint);
+    auto *groupControls = new QHBoxLayout;
+    auto *groupFilter = new QComboBox(&dialog);
+    groupFilter->setObjectName("AutoModerationWordGroup");
+    groupFilter->setAccessibleName(uiText("Filter word rules by group"));
+    groupFilter->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    groupFilter->setMinimumContentsLength(12);
+    auto *manageGroups = new QPushButton(uiText("Groups"), &dialog);
+    manageGroups->setObjectName("AutoModerationGroups");
+    auto *groupMenu = new QMenu(manageGroups);
+    groupMenu->setObjectName("AutoModerationGroupMenu");
+    manageGroups->setMenu(groupMenu);
+    groupControls->addWidget(groupFilter, 1);
+    groupControls->addWidget(manageGroups);
+    wordPage->addLayout(groupControls);
     auto *words = new AutoModerationTable(7,&dialog);
     words->setObjectName("AutoModerationWords");
     words->setHorizontalHeaderLabels({uiText("Enabled"),bundle.label("word_pattern","Word or phrase"),uiText("Action"),uiText("Timeout duration"),uiText("Reason"),uiText("Parameters"),bundle.label("word_match_mode","Matching mode")});
@@ -709,12 +730,20 @@ void openAutoModeration(QWidget *parent,
         wordModes.append(matcher.title.localized());
     words->setComboCaptions(6, wordModes);
     wordPage->addWidget(words,1);
-    auto *wordButtons = new QHBoxLayout;
+    // Rules can be edited even when the scroll area cannot display the entire form.
+    const auto makeRuleButtons = [&] {
+        auto *footer = new QWidget(&dialog);
+        auto *row = new QHBoxLayout(footer);
+        row->setContentsMargins(0, 0, 0, 0);
+        rootLayout->addWidget(footer);
+        return row;
+    };
+    auto *wordButtons = makeRuleButtons();
     auto *addWord = new QPushButton(uiText("Add rule"),&dialog);
     addWord->setObjectName("AutoModerationAddWord");
     auto *removeWord = new QPushButton(uiText("Remove selected"),&dialog);
+    removeWord->setObjectName("AutoModerationRemoveWord");
     wordButtons->addWidget(addWord);wordButtons->addWidget(removeWord);wordButtons->addStretch();
-    wordPage->addLayout(wordButtons);
     auto *rewardPage = setupPage(bundle.label("rewards","Rewards"));
     auto *rewardHint = new QLabel(uiText("Enter the target nickname first. Additional text is allowed; only the first nickname is used. Untimeout requires a confirmed active timeout; known permanent bans are excluded."),&dialog);
     rewardHint->setWordWrap(true);
@@ -725,14 +754,14 @@ void openAutoModeration(QWidget *parent,
     rewards->setColumnHidden(5,true);
     rewards->setComboCaptions(2, {uiText("Timeout"), uiText("Remove timeout")});
     rewardPage->addWidget(rewards,1);
-    auto *rewardButtons = new QHBoxLayout;
+    auto *rewardButtons = makeRuleButtons();
     auto *refreshRewards = new QPushButton(uiText("Refresh rewards"),&dialog);
     refreshRewards->setObjectName("AutoModerationRefreshRewards");
     auto *addReward = new QPushButton(uiText("Add rule"),&dialog);
     addReward->setObjectName("AutoModerationAddReward");
     auto *removeReward = new QPushButton(uiText("Remove selected"),&dialog);
+    removeReward->setObjectName("AutoModerationRemoveReward");
     rewardButtons->addWidget(refreshRewards);rewardButtons->addWidget(addReward);rewardButtons->addWidget(removeReward);rewardButtons->addStretch();
-    rewardPage->addLayout(rewardButtons);
     auto *historyPage = setupPage(bundle.label("history","History"));
     const QHash<QString,QWidget *> pageById{{"words",wordPage->parentWidget()},
         {"rewards",rewardPage->parentWidget()},{"history",historyPage->parentWidget()}};
@@ -757,7 +786,14 @@ void openAutoModeration(QWidget *parent,
     auto *eventFooter = eventReplies->footer();
     rootLayout->addWidget(eventFooter);
     eventFooter->hide();
+    const auto updateRuleButtons = [&] {
+        const auto *page = tabs->currentWidget();
+        wordButtons->parentWidget()->setVisible(page == wordPage->parentWidget());
+        rewardButtons->parentWidget()->setVisible(page == rewardPage->parentWidget());
+    };
+    QObject::connect(tabs, &QTabWidget::currentChanged, &dialog, updateRuleButtons);
     tabs->setCurrentIndex(0);
+    updateRuleButtons();
     auto *history = new AutoModerationTable(4,&dialog);
     history->setObjectName("AutoModerationHistory");
     history->setHorizontalHeaderLabels({uiText("Time"),uiText("Action"),uiText("User"),uiText("Status")});
@@ -786,10 +822,44 @@ void openAutoModeration(QWidget *parent,
         table->setAlternatingRowColors(true);
         table->setShowGrid(false);
     }
+    words->setSelectionMode(QAbstractItemView::ExtendedSelection);
     QHash<QString,Config> draft = s->configs;
     QHash<QString,QList<std::pair<QString,QString>>> rewardChoices;
     QSet<QString> loadingRewards;
     QString selected;
+    constexpr int wordGroupRole = Qt::UserRole;
+    constexpr int ruleOrderRole = Qt::UserRole + 1;
+    int nextRuleOrder = 0;
+    const auto setWordGroup = [&](int row, const QString &group) {
+        auto *item = words->item(row, 1);
+        item->setData(wordGroupRole, group);
+        item->setToolTip(group.isEmpty() ? QString{} : uiText("Group: %1").arg(group));
+    };
+    const auto activeWordGroup = [&] {
+        return groupFilter->currentData().toString();
+    };
+    const auto filterWordRows = [&] {
+        const auto group = activeWordGroup();
+        const bool all = groupFilter->currentIndex() == 0;
+        const auto current = words->currentRow();
+        if (current >= 0 && !all && words->item(current, 1)->data(wordGroupRole).toString() != group)
+            words->setCurrentItem(nullptr);
+        words->clearSelection();
+        for (int row = 0; row < words->rowCount(); ++row)
+            words->setRowHidden(row, !all && words->item(row, 1)->data(wordGroupRole).toString() != group);
+    };
+    const auto updateGroupFilter = [&](const QString &active = {}, bool ungrouped = false) {
+        const QSignalBlocker blocker(groupFilter);
+        groupFilter->clear();
+        groupFilter->addItem(uiText("All word rules"));
+        groupFilter->addItem(uiText("Ungrouped"), QString{});
+        for (const auto &group : draft.value(selected).groups)
+            groupFilter->addItem(group, group);
+        groupFilter->setCurrentIndex(active.isEmpty()
+            ? (ungrouped ? 1 : 0) : std::max(0, groupFilter->findData(active)));
+        filterWordRows();
+    };
+    QObject::connect(groupFilter, &QComboBox::currentIndexChanged, &dialog, filterWordRows);
     auto populateRewardCombo = [&](QComboBox *combo,const QString &name,const QString &id,const QString &title) {
         const QSignalBlocker blocker(combo);
         combo->clear();
@@ -913,7 +983,9 @@ void openAutoModeration(QWidget *parent,
     };
     auto appendWord = [&](const Rule &r) {
         const int row=words->rowCount();words->insertRow(row);checkCell(words,row,r.enabled);
+        words->item(row, 0)->setData(ruleOrderRole, nextRuleOrder++);
         words->setItem(row,1,new QTableWidgetItem(r.trigger));
+        setWordGroup(row, r.group);
         auto *mode = new QComboBox(words);
         mode->setObjectName("AutoModerationMatchMode");
         mode->addItem(bundle.label("word_substring","Contains phrase"),int(MatchMode::Substring));
@@ -948,6 +1020,7 @@ void openAutoModeration(QWidget *parent,
     };
     auto appendReward = [&](const Rule &r) {
         const int row=rewards->rowCount();rewards->insertRow(row);checkCell(rewards,row,r.enabled);
+        rewards->item(row, 0)->setData(ruleOrderRole, nextRuleOrder++);
         auto *picker=new QComboBox(rewards);
         populateRewardCombo(picker,selected,r.trigger,r.title);
         rewards->setCellWidget(row,1,picker);
@@ -960,16 +1033,19 @@ void openAutoModeration(QWidget *parent,
         config.enabled = enabled->isChecked();
         config.dryRun = dryRun->isChecked();
         config.exceptions = exceptions->text().simplified().toLower().split(u' ',Qt::SkipEmptyParts);
-        config.rules.clear();
+        QList<std::pair<int, Rule>> ordered;
+        ordered.reserve(words->rowCount() + rewards->rowCount());
         for(int row=0; row<words->rowCount();++row)
         {
             auto *action=qobject_cast<QComboBox *>(words->cellWidget(row,2));
             auto *mode=qobject_cast<QComboBox *>(words->cellWidget(row,6));
-            config.rules.append(Rule{Kind::Words,words->item(row,1)->text().trimmed(),{},
+            ordered.emplaceBack(words->item(row, 0)->data(ruleOrderRole).toInt(),
+                Rule{Kind::Words,words->item(row,1)->text().trimmed(),{},
                 qobject_cast<QSpinBox *>(words->cellWidget(row,3))->value(), words->item(row,4)->text().trimmed(),
                 words->item(row,0)->checkState()==Qt::Checked, action->currentData(Qt::UserRole+1).toString(),
                 words->cellWidget(row,5)->property("moduleParams").value<QJsonObject>(),
-                MatchMode(mode->currentData().toInt()),mode->currentData(Qt::UserRole+1).toString()});
+                MatchMode(mode->currentData().toInt()),mode->currentData(Qt::UserRole+1).toString(),
+                words->item(row, 1)->data(wordGroupRole).toString()});
         }
         for(int row=0; row<rewards->rowCount();++row)
         {
@@ -977,12 +1053,18 @@ void openAutoModeration(QWidget *parent,
             auto *action = qobject_cast<QComboBox *>(rewards->cellWidget(row,2));
             const bool legacy=action->currentIndex()<0;
             auto *parameters=rewards->cellWidget(row,5);
-            config.rules.append(Rule{legacy?Kind::RewardTimeout:Kind(action->currentData().toInt()),picker->currentData().toString(),
+            ordered.emplaceBack(rewards->item(row, 0)->data(ruleOrderRole).toInt(),
+                Rule{legacy?Kind::RewardTimeout:Kind(action->currentData().toInt()),picker->currentData().toString(),
                 picker->currentText(),qobject_cast<QSpinBox *>(rewards->cellWidget(row,3))->value(),
                 rewards->item(row,4)->text().trimmed(),!legacy && rewards->item(row,0)->checkState()==Qt::Checked,
                 legacy?parameters->property("moduleAction").toString():QString{},
                 parameters->property("moduleParams").value<QJsonObject>()});
         }
+        std::ranges::sort(ordered, {}, [](const auto &entry) { return entry.first; });
+        config.rules.clear();
+        config.rules.reserve(ordered.size());
+        for (auto &entry : ordered)
+            config.rules.append(std::move(entry.second));
     };
     QList<QStringList> displayedHistory;
     auto showHistory = [&] {
@@ -1079,25 +1161,132 @@ void openAutoModeration(QWidget *parent,
     auto load = [&](const QString &name) {
         collect();
         selected=name;
+        nextRuleOrder=0;
         words->setRowCount(0);rewards->setRowCount(0);
-        Config config=draft.value(name);config.roomId=rooms.value(name);
+        Config config=draft.value(name);
+        if (!config.roomId.isEmpty() && config.roomId!=rooms.value(name)) config=Config{};
+        config.roomId=rooms.value(name);
+        draft.insert(name,config);
         enabled->setChecked(config.enabled);dryRun->setChecked(config.dryRun);
         exceptions->setText(config.exceptions.join(u' '));
         for(const auto &r:config.rules)
             if(r.kind==Kind::Words) appendWord(r);else appendReward(r);
+        updateGroupFilter();
         showHistory();
         if(tabs->currentWidget()==rewardPage->parentWidget()) requestRewards(false);
     };
     QObject::connect(channel,&QComboBox::currentTextChanged,&dialog,load);
     QObject::connect(addWord,&QPushButton::clicked,&dialog,[&] {
-        if(words->rowCount()+rewards->rowCount()<100) {appendWord(Rule{});words->setCurrentCell(words->rowCount()-1,1);words->editItem(words->item(words->rowCount()-1,1));}
+        Rule rule;
+        rule.group=activeWordGroup();
+        appendWord(rule);
+        words->setCurrentCell(words->rowCount()-1,1);
+        words->editItem(words->item(words->rowCount()-1,1));
     });
-    QObject::connect(removeWord,&QPushButton::clicked,&dialog,[&] {if(words->currentRow()>=0)words->removeRow(words->currentRow());});
+    const auto selectedWordRows = [&] {
+        QList<int> rows;
+        for (const auto &index : words->selectionModel()->selectedRows())
+            if (!words->isRowHidden(index.row()))
+                rows.append(index.row());
+        return rows;
+    };
+    QObject::connect(removeWord,&QPushButton::clicked,&dialog,[&] {
+        auto rows = selectedWordRows();
+        std::ranges::sort(rows, std::greater<int>{});
+        for (const auto row : rows)
+            words->removeRow(row);
+    });
     QObject::connect(addReward,&QPushButton::clicked,&dialog,[&] {
-        if(words->rowCount()+rewards->rowCount()<100) appendReward(Rule{Kind::RewardTimeout});
+        appendReward(Rule{Kind::RewardTimeout});
         requestRewards(false);
     });
     QObject::connect(removeReward,&QPushButton::clicked,&dialog,[&] {if(rewards->currentRow()>=0)rewards->removeRow(rewards->currentRow());});
+    const auto editGroup = [&](const QString &oldName) {
+        const auto room = selected;
+        QInputDialog input(&dialog);
+        input.setObjectName("AutoModerationGroupName");
+        input.setFont(dialog.font());
+        input.setWindowTitle(oldName.isEmpty() ? uiText("Create group") : uiText("Rename group"));
+        input.setLabelText(uiText("Group name"));
+        input.setTextValue(oldName);
+        input.setOkButtonText(uiText("Save"));
+        input.setCancelButtonText(uiText("Cancel"));
+        if (automationdialog::run(input) != QDialog::Accepted ||
+            room != selected || activeUid() != uid || !dialog.isVisible())
+            return;
+
+        const auto name = input.textValue().trimmed();
+        if (!validGroupName(name))
+        {
+            status->setText(uiText("Enter a group name of up to 64 characters."));
+            return;
+        }
+        auto &groups = draft[selected].groups;
+        const auto key = groupKey(name);
+        if (std::ranges::any_of(groups, [&](const auto &other) {
+                return other != oldName && groupKey(other) == key;
+            }))
+        {
+            status->setText(uiText("A group with this name already exists."));
+            return;
+        }
+        if (oldName.isEmpty())
+            groups.append(name);
+        else
+        {
+            const auto groupIndex = groups.indexOf(oldName);
+            if (groupIndex < 0)
+                return;
+            groups[groupIndex] = name;
+            for (int row = 0; row < words->rowCount(); ++row)
+                if (words->item(row, 1)->data(wordGroupRole).toString() == oldName)
+                    setWordGroup(row, name);
+        }
+        status->clear();
+        updateGroupFilter(name);
+    };
+    QObject::connect(groupMenu, &QMenu::aboutToShow, &dialog, [&] {
+        delete groupMenu->findChild<QMenu *>("AutoModerationMoveToGroup",
+                                            Qt::FindDirectChildrenOnly);
+        groupMenu->clear();
+        const auto current = activeWordGroup();
+        auto *createGroup = groupMenu->addAction(uiText("Create group"));
+        createGroup->setObjectName("AutoModerationCreateGroup");
+        QObject::connect(createGroup, &QAction::triggered, &dialog, [&] { editGroup({}); });
+        auto *renameGroup = groupMenu->addAction(uiText("Rename group"));
+        renameGroup->setObjectName("AutoModerationRenameGroup");
+        renameGroup->setEnabled(!current.isEmpty());
+        QObject::connect(renameGroup, &QAction::triggered, &dialog, [&, current] { editGroup(current); });
+        auto *removeGroup = groupMenu->addAction(uiText("Remove group"));
+        removeGroup->setObjectName("AutoModerationRemoveGroup");
+        removeGroup->setEnabled(!current.isEmpty());
+        QObject::connect(removeGroup, &QAction::triggered, &dialog, [&, current] {
+            draft[selected].groups.removeAll(current);
+            for (int row = 0; row < words->rowCount(); ++row)
+                if (words->item(row, 1)->data(wordGroupRole).toString() == current)
+                    setWordGroup(row, {});
+            updateGroupFilter({}, true);
+            status->setText(uiText("Group removed. Its rules are now ungrouped."));
+        });
+        auto *move = groupMenu->addMenu(uiText("Move selected to group"));
+        move->setObjectName("AutoModerationMoveToGroup");
+        move->menuAction()->setObjectName("AutoModerationMoveToGroup");
+        move->setEnabled(!selectedWordRows().isEmpty());
+        const auto addMoveAction = [&](const QString &label, const QString &name) {
+            auto *action = move->addAction(label);
+            action->setData(name);
+            QObject::connect(action, &QAction::triggered, &dialog, [&, name] {
+                for (const auto row : selectedWordRows())
+                    setWordGroup(row, name);
+                filterWordRows();
+            });
+        };
+        addMoveAction(uiText("Ungrouped"), {});
+        for (const auto &name : draft.value(selected).groups)
+            addMoveAction(name, name);
+        styleMenu(move);
+        styleMenu(groupMenu);
+    });
     QObject::connect(refreshRewards,&QPushButton::clicked,&dialog,[&] {requestRewards(true);});
     QObject::connect(tabs,&QTabWidget::currentChanged,&dialog,[&](int index) {
         const bool commandTab = commands && tabs->widget(index)==commands;
@@ -1117,6 +1306,12 @@ void openAutoModeration(QWidget *parent,
     QObject::connect(saveButton,&QPushButton::clicked,&dialog,[&] {
         collect();
         if(activeUid()!=uid || !s->healthy) {status->setText(uiText("Unable to save rules."));return;}
+        const auto moderationSettings = [](Config config) {
+            config.groups.clear();
+            for (auto &rule : config.rules)
+                rule.group.clear();
+            return encode(config);
+        };
         bool confirm=false;
         for(auto it=draft.cbegin();it!=draft.cend();++it)
         {
@@ -1126,7 +1321,7 @@ void openAutoModeration(QWidget *parent,
             if(!tc || !permittedAutoModeration(*tc) || tc->roomId()!=c.roomId || !validate(c))
             {status->setText(uiText("Check moderation rules for %1: incomplete or duplicate rules.").arg(it.key()));return;}
             const auto old=s->configs.value(it.key());
-            if(c.enabled && !c.dryRun && encode(c)!=encode(old)) confirm=true;
+            if(c.enabled && !c.dryRun && moderationSettings(c)!=moderationSettings(old)) confirm=true;
         }
         if(confirm)
         {
