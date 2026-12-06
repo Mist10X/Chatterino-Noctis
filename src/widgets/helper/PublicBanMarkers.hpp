@@ -27,7 +27,7 @@ public:
     std::optional<qint64> cachedCount(const QString &uid) const;
     qint64 markerCount(const QString &uid) const;
     std::optional<qint64> requestCount(const QString &uid);
-    void setVisibleAuthors(QWidget *view, QStringList authors);
+    void setVisibleAuthors(QWidget *view, QList<VisibleBanAuthor> authors);
     bool reviewed(const QString &uid) const;
     void markReviewed(const QString &uid);
 
@@ -42,7 +42,7 @@ private:
 
     struct Viewport {
         QPointer<QWidget> view;
-        QStringList authors;
+        QList<VisibleBanAuthor> authors;
     };
 
     void pump();

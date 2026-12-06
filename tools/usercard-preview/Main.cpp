@@ -850,13 +850,14 @@ std::vector<EmotePtr> fixtureBadgeCollection(int count)
         return icons;
     }();
     std::vector<EmotePtr> badges;
-    for (int i = 0; i < std::min(count, int(pixmaps.size())); ++i)
+    for (int i = 0; i < count; ++i)
     {
+        const auto icon = size_t(i) % pixmaps.size();
         badges.push_back(std::make_shared<Emote>(Emote{
             .name = EmoteName{QStringLiteral("Synthetic badge %1").arg(i + 1)},
-            .images = ImageSet{Image::fromResourcePixmap(pixmaps[size_t(i)], .5),
-                Image::fromResourcePixmap(pixmaps[size_t(i)], .5),
-                Image::fromResourcePixmap(largePixmaps[size_t(i)], .25)},
+            .images = ImageSet{Image::fromResourcePixmap(pixmaps[icon], .5),
+                Image::fromResourcePixmap(pixmaps[icon], .5),
+                Image::fromResourcePixmap(largePixmaps[icon], .25)},
             .tooltip = Tooltip{QStringLiteral("Synthetic badge %1<br>ACQUISITION SENTINEL").arg(i + 1)},
             .id = EmoteId{QStringLiteral("fixture-earned-%1").arg(i + 1)},
         }));
@@ -1281,6 +1282,8 @@ int main(int argc, char **argv)
         {{QStringLiteral("roles-checks")},
          QStringLiteral("Exercise the actual role page and provider against a "
                         "process-owned synthetic local server")},
+        {{QStringLiteral("large-badge-checks")},
+         QStringLiteral("Verify large badge collections fit and scroll in the actual user card")},
         {{QStringLiteral("scripted-checks")},
          QStringLiteral(
              "Exercise A-B-A, empty/long and responsive actual widgets")},
@@ -1444,24 +1447,39 @@ int main(int argc, char **argv)
               BanHistoryMarker::label(1000, false) == QStringLiteral("999+"));
 
         PublicBanBatchQueue pendingAuthors;
-        QStringList authors;
+        QList<VisibleBanAuthor> authors;
+        QStringList latest;
         for (int id = 100; id < 135; ++id)
-            authors.append(QString::number(id));
-        authors.prepend(QStringLiteral("100"));
-        const auto firstBatch = pendingAuthors.take(authors, 0, 16);
-        check("The first viewport sends a full batch of unique visible authors",
-              firstBatch == authors.mid(1, 16));
-        authors = authors.mid(17);
-        authors.removeFirst();  // This author scrolled out before the request.
-        authors.prepend(QStringLiteral("999"));
-        const auto secondBatch = pendingAuthors.take(authors, 160, 16);
-        check("Queued visible authors keep priority and scrolled-out authors are skipped",
-              secondBatch == authors.mid(1, 16));
-        authors = authors.mid(17);
-        authors.append(QStringLiteral("999"));
-        check("An exhausted background burst waits for credit and then serves the older author",
-              pendingAuthors.take(authors, 2499, 16).isEmpty() &&
-                  pendingAuthors.take(authors, 2500, 16) == QStringList{QStringLiteral("133")});
+        {
+            const auto loginId = QString::number(id);
+            authors.append({loginId, id});
+            if (id >= 120)
+                latest.append(loginId);
+        }
+        // An older author has also just posted in a second viewport.
+        authors.append({QStringLiteral("100"), 200});
+        latest.prepend(QStringLiteral("100"));
+        check("The first viewport batch prioritizes the latest message per author",
+              pendingAuthors.take(authors, 0, 16) == latest);
+
+        QList<VisibleBanAuthor> next;
+        QStringList expected;
+        for (int id = 200; id < 215; ++id)
+        {
+            const auto loginId = QString::number(id);
+            next.append({loginId, id});
+            expected.append(loginId);
+        }
+        next.append({QStringLiteral("999"), 250});
+        expected.append(QStringLiteral("999"));
+        check("A new viewport skips scrolled-out authors and sorts IDs for signing",
+              pendingAuthors.take(next, 160, 16) == expected);
+        next = {{QStringLiteral("100"), 200},
+                {QStringLiteral("777"), 300},
+                {QStringLiteral("888"), 250}};
+        check("The exhausted burst refills at the new rate and checks the newest visible author",
+              pendingAuthors.take(next, 1669, 16).isEmpty() &&
+                  pendingAuthors.take(next, 1670, 16) == QStringList{QStringLiteral("777")});
 #endif
 
         // Activate the page in an isolated signed-out profile. Application
@@ -1519,14 +1537,16 @@ int main(int argc, char **argv)
                   history->findChildren<QLabel *>("UsercardBanTime").size() == 2 &&
                   history->findChildren<QLabel *>("ChannelIdentityAvatar").size() == 2 &&
                   statuses.size() == 1 && statuses.front()->text().startsWith(uiText("Unban observed")));
-        check("An AutoMod ban never shows its held message",
-              messagesBefore.size() == 2 &&
+        const auto badges = history->findChildren<QLabel *>("BanAutoModContext");
+        check("AutoMod appears as separate context and hides the held message",
+              messagesBefore.size() == 1 &&
                   messagesBefore[0]->text() == uiText("Message unavailable") &&
-                  messagesBefore[1]->text() == uiText("Ban after AutoMod"));
+                  badges.size() == 1 && badges.front()->text() ==
+                      uiText("Ban after AutoMod"));
         const auto banTime = history->findChildren<QLabel *>("UsercardBanTime");
         const auto *banChannel = history->findChild<QLabel *>("UsercardBanChannel");
         check("Channel, context, status and timestamp share the archive-style semibold font",
-              banChannel && banTime.size() == 2 && messagesBefore.size() == 2 && statuses.size() == 1 &&
+              banChannel && banTime.size() == 2 && messagesBefore.size() == 1 && statuses.size() == 1 &&
                   messagesBefore.front()->font().weight() >= QFont::DemiBold &&
                   banTime.front()->font() == messagesBefore.front()->font() &&
                   statuses.front()->font() == messagesBefore.front()->font() &&
@@ -1543,7 +1563,7 @@ int main(int argc, char **argv)
         QApplication::processEvents();
         const auto contexts = history->findChildren<QLabel *>("UsercardBanContext");
         check("Later pages keep previous bans and display preceding messages verbatim",
-              contexts.size() == 3 && contexts.back()->text() == longContext &&
+              contexts.size() == 2 && contexts.back()->text() == longContext &&
                   contexts.back()->textFormat() == Qt::PlainText);
         auto *historyScroll = history->findChild<QScrollArea *>("UsercardBanScroll");
         const auto scrollWithThreeCards =
@@ -1595,7 +1615,7 @@ int main(int argc, char **argv)
                 metrics["clippedLabels"] = badGeometry();
             checks.replace(checks.size() - 1, metrics);
         }
-        if (historyScroll && contexts.size() == 3)
+        if (historyScroll && contexts.size() == 2)
         {
             historyScroll->ensureWidgetVisible(contexts.back(), 0, 0);
             QApplication::processEvents();
@@ -2468,6 +2488,90 @@ int main(int argc, char **argv)
     const auto report = parser.value(QStringLiteral("report"));
     QJsonArray checks;
     bool checksPassed = true;
+
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+    if (parser.isSet(QStringLiteral("large-badge-checks")))
+    {
+        QTimer::singleShot(240, &popup, [&] {
+            auto *strip = popup.findChild<QWidget *>("UsercardObservedBadges");
+            auto *profile = popup.findChild<QScrollArea *>("UsercardProfileScroll");
+            auto *badgeScroll = popup.findChild<QScrollArea *>("UsercardBadgeScroll");
+            auto *facts = popup.findChild<QWidget *>("UsercardFacts");
+            auto *actions = popup.findChild<QWidget *>("UsercardQuickActions");
+            const auto check = [&](QString name, bool pass) {
+                checks.append(QJsonObject{{"name", std::move(name)}, {"pass", pass}});
+                checksPassed &= pass;
+            };
+            const bool found = strip && profile && badgeScroll && facts && actions;
+            check("production badge scroll area is separate from the profile facts and actions",
+                  found && badgeScroll->widget() == strip &&
+                      !badgeScroll->isAncestorOf(facts) && !badgeScroll->isAncestorOf(actions));
+            if (found)
+            {
+                const auto screenshot = parser.value(QStringLiteral("screenshot"));
+                const auto available = popup.screen()->availableGeometry();
+                for (const int count : {325, 1000})
+                {
+                    current.earnedBadges = fixtureBadgeCollection(count);
+                    popup.setOfflinePreviewData(current);
+                    popup.resize(width, height);
+                    owntimeout::pump(200);
+                    const int collapsed = strip->height();
+                    const auto label = QString::number(count);
+                    check(label + " badges retained while collapsed",
+                          strip->property("badgeCount").toInt() == count &&
+                              !strip->property("expanded").toBool());
+                    clickBadgeChip(strip, popup.scale());
+                    owntimeout::pump(2260);
+                    const bool expanded = strip->property("expanded").toBool() &&
+                        strip->property("badgeRevealProgress").toDouble() == 1 &&
+                        strip->height() > collapsed;
+                    const bool fitsScreen = available.contains(popup.frameGeometry());
+                    if (!expanded || !fitsScreen)
+                        qWarning() << "Badge expansion" << count << expanded
+                                   << popup.frameGeometry() << available;
+                    check(label + " badges expanded within the screen", expanded && fitsScreen);
+                    const auto factsAt = facts->mapTo(profile->viewport(), QPoint{});
+                    const auto actionsAt = actions->mapTo(profile->viewport(), QPoint{});
+                    auto *bar = badgeScroll->verticalScrollBar();
+                    bar->setValue(bar->maximum());
+                    owntimeout::pump(120);
+                    const QPoint lastRow = strip->mapTo(badgeScroll->viewport(),
+                        QPoint(3, strip->height() - collapsed / 2));
+                    check(label + " badges can scroll to the final row",
+                          bar->maximum() > 0 &&
+                              badgeScroll->viewport()->rect().contains(lastRow));
+                    const auto viewport = profile->viewport()->rect();
+                    const bool fixed = facts->isVisible() && actions->isVisible() &&
+                        factsAt == facts->mapTo(profile->viewport(), QPoint{}) &&
+                        actionsAt == actions->mapTo(profile->viewport(), QPoint{}) &&
+                        viewport.contains(QRect(factsAt, facts->size())) &&
+                        viewport.contains(QRect(actionsAt, actions->size()));
+                    if (!fixed)
+                        qWarning() << "Fixed profile blocks" << count << viewport
+                                   << QRect(factsAt, facts->size()) << QRect(actionsAt, actions->size())
+                                   << profile->verticalScrollBar()->maximum();
+                    check(label + " badges scroll without moving or clipping facts and actions", fixed);
+                    if (!screenshot.isEmpty() && count == 325)
+                    {
+                        check("scrolled collection screenshot saved",
+                              popup.grab().save(screenshot));
+                    }
+                    bar->setValue(0);
+                    owntimeout::pump(80);
+                    clickBadgeChip(strip, popup.scale());
+                    owntimeout::pump(2050);
+                    check(label + " badges collapse back to a single row",
+                          !strip->property("expanded").toBool() &&
+                              strip->height() == collapsed);
+                }
+            }
+            if (!report.isEmpty())
+                checksPassed &= writeReport(report, app, current, popup, checks);
+            qapp.exit(checksPassed ? 0 : 30);
+        });
+    }
+#endif
     const bool checkCountdown = parser.isSet(QStringLiteral("usercard-timeout-countdown-check"));
     const bool checkQuickActions = parser.isSet(QStringLiteral("usercard-quick-actions-fit-check"));
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW

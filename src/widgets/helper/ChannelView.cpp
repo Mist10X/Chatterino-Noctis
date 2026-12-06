@@ -1760,7 +1760,7 @@ void ChannelView::layoutVisibleMessages(
 #ifdef NOCTIS_PUBLIC_RELAY
     auto *banMarkers = this->showsBanHistoryMarkers() && this->context_ == Context::None && this->split_
         ? &publicBanMarkers() : nullptr;
-    QStringList visibleAuthors;
+    QList<VisibleBanAuthor> visibleAuthors;
     const bool showBanMarkers = banMarkers && this->isVisible() &&
         !getApp()->getStreamerMode()->shouldHideModActions() && banMarkers->updateSession();
 #endif
@@ -1810,7 +1810,10 @@ void ChannelView::layoutVisibleMessages(
             y += message->getHeight();
 #ifdef NOCTIS_PUBLIC_RELAY
             if (eligible && y > 0)
-                visibleAuthors.append(author->userID);
+            {
+                const auto &time = author->serverReceivedTime;
+                visibleAuthors.append({author->userID, time.isValid() ? time.toMSecsSinceEpoch() : 0});
+            }
 #endif
 
             if (y > this->height())

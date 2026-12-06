@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/irc/IrcProxy.hpp"
-#include "providers/twitch/AutoReplyAttemptHistory.hpp"
+#if __has_include("providers/twitch/AutoReplyAttemptHistory.hpp")
+#    include "providers/twitch/AutoReplyAttemptHistory.hpp"
+#endif
 #include "providers/twitch/IrcWriteRecovery.hpp"
 #include "providers/twitch/ChatDeliveryEvidence.hpp"
 
@@ -168,6 +170,7 @@ void writeRecoveryTests()
     check("account invalidation clears old timeouts and prevents sending",
           !recovery.canSend("100", true) && !recovery.hasPending());
 
+#if __has_include("providers/twitch/AutoReplyAttemptHistory.hpp")
     // Reserve event IDs before even invoking the sender so that the result
     // of dispatch (preflight error, success or uncertainty) is immaterial.
     chatterino::AutoReplyAttemptHistory attempts;
@@ -192,6 +195,7 @@ void writeRecoveryTests()
         attempts.reserve(QString::number(i));
     check("auto-reply event history has a bounded retention limit",
           attempts.reserve("mention-1"));
+#endif
 
     chatterino::ChatDeliveryEvidence evidence;
     evidence.watch("100", now);

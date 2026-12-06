@@ -6,6 +6,7 @@
 #include "common/UiLanguage.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "singletons/Fonts.hpp"
+#include "widgets/helper/BanAutoModContext.hpp"
 #include "widgets/helper/ChannelAvatarLabel.hpp"
 #include "widgets/helper/UsercardChrome.hpp"
 
@@ -185,6 +186,8 @@ void PublicBanHistoryWidget::updateTheme(bool light, float scale)
              light ? QStringLiteral("#3d2a6b") : QStringLiteral("#ddd3f7")));
     for (auto *label : this->findChildren<QLabel *>())
         label->setFont(compact);
+    for (auto *label : this->findChildren<QLabel *>("BanAutoModContext"))
+        styleBanAutoModContext(label, light);
     this->moreButton_->setFont(compact);
     for (auto *icon : this->findChildren<QLabel *>("UsercardBanIcon"))
         setBanIcon(icon, light, scale);
@@ -269,14 +272,22 @@ void PublicBanHistoryWidget::appendRows(
         identity->addWidget(channel, 1);
         body->addLayout(identity);
 
-        auto *message = wrappedLabel(card, "UsercardBanContext");
-        message->setFont(compact);
-        message->setProperty("hasContext", ban.automod || !ban.lastMessage.isEmpty());
-        message->setText(ban.automod ? uiText("Ban after AutoMod")
-                         : ban.lastMessage.isEmpty() ? uiText("Message unavailable")
-                         : ban.lastMessage);
-        message->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        body->addWidget(message);
+        if (ban.automod)
+        {
+            auto *context = makeBanAutoModContext(card, this->light_);
+            context->setFont(compact);
+            body->addWidget(context);
+        }
+        else
+        {
+            auto *message = wrappedLabel(card, "UsercardBanContext");
+            message->setFont(compact);
+            message->setProperty("hasContext", !ban.lastMessage.isEmpty());
+            message->setText(ban.lastMessage.isEmpty() ? uiText("Message unavailable")
+                                                       : ban.lastMessage);
+            message->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            body->addWidget(message);
+        }
 
         if (resolved)
         {

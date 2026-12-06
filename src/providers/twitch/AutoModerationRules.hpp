@@ -50,6 +50,11 @@ inline bool isWordDelete(const Rule &rule)
     return rule.kind == Kind::Words && rule.moduleAction == WordDeleteAction;
 }
 
+inline bool isBuiltInAction(const Rule &rule)
+{
+    return rule.moduleAction.isEmpty() || isWordBan(rule) || isWordDelete(rule);
+}
+
 inline QString login(QString value)
 {
     value = value.trimmed();
@@ -198,9 +203,8 @@ inline std::optional<Rule> match(const Config &c, const QString &text, const QSt
     for (const auto &rule : c.rules)
     {
         if (!rule.enabled || !validRule(rule)) continue;
-        // Old custom reward presets remain in the profile for manual
-        // conversion, but can no longer trigger invisible actions.
-        if (rule.kind != Kind::Words && !rule.moduleAction.isEmpty()) continue;
+        // Legacy actions stay in the profile until the user chooses a built-in action.
+        if (!isBuiltInAction(rule)) continue;
         if (!reward.isEmpty())
         {
             if (rule.kind != Kind::Words && rule.trigger.compare(reward, Qt::CaseInsensitive) == 0)
@@ -208,15 +212,6 @@ inline std::optional<Rule> match(const Config &c, const QString &text, const QSt
         }
         else if (rule.kind == Kind::Words)
         {
-            // A normal mute or delete rule cannot consume a held event
-            // before a later rule which explicitly handles AutoMod.
-            if(source==QStringLiteral("held") && !isWordBan(rule) &&
-               (rule.moduleAction.isEmpty() || isWordDelete(rule)))continue;
-            if(bundle && !rule.moduleAction.isEmpty() && !isWordBan(rule) && !isWordDelete(rule))
-            {
-                const auto action=bundle->rewardAction(rule.moduleAction);
-                if(!action || !action->sources.contains(source))continue;
-            }
             if (!rule.moduleMatcher.isEmpty())
             {
                 const auto matcher=bundle?bundle->wordMatcher(rule.moduleMatcher):std::nullopt;

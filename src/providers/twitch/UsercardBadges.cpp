@@ -132,10 +132,6 @@ void requestUsercardBadges(
         QString{},
         [key](QVector<GqlBadge> badges) {
             postToThread([key, badges = std::move(badges)]() mutable {
-                if (badges.size() > 256)
-                {
-                    badges.resize(256);
-                }
                 finish(key, std::move(badges), {});
             });
         },

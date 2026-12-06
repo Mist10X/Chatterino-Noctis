@@ -216,9 +216,12 @@ TEST(ModeratorExtension, V3SignedModesAndEventActionsUpdateWithoutChangingRules)
     EXPECT_TRUE(row["matcherEnabled"].toBool());
     ASSERT_TRUE(decode(saved));
     EXPECT_EQ(encode(*decode(saved)),saved);
-    EXPECT_TRUE(match(c," p ",{},&store.active(),"held"));
-    EXPECT_FALSE(match(c,"P",{},&store.active(),"held"));
-    EXPECT_FALSE(match(c,"p",{},&store.active(),"message"));
+    EXPECT_FALSE(match(c," p ",{},&store.active(),"held"));
+    auto builtIn = c;
+    builtIn.rules[0].moduleAction = WordBanAction;
+    EXPECT_TRUE(match(builtIn," p ",{},&store.active(),"held"));
+    EXPECT_FALSE(match(builtIn,"P",{},&store.active(),"held"));
+    EXPECT_TRUE(match(builtIn,"p",{},&store.active(),"message"));
     EXPECT_FALSE(match(c,"p",{})); // missing bundle never falls back
     const auto heldAction=store.active().rewardAction("held-ban");
     ASSERT_TRUE(heldAction);
@@ -245,7 +248,7 @@ TEST(ModeratorExtension, V3SignedModesAndEventActionsUpdateWithoutChangingRules)
     EXPECT_EQ(deletion->operation,Operation::DeleteMessage);
     EXPECT_FALSE(decide(*newAction,{},{{"source","held"}}));
     c.rules[0].moduleMatcher="any-word";
-    c.rules[0].moduleAction="delete-rule";
+    c.rules[0].moduleAction=WordDeleteAction;
     c.rules[0].trigger="p ping";
     EXPECT_TRUE(match(c,"hello p!",{},&store.active()));
     EXPECT_FALSE(match(c,"apple apples",{},&store.active()));
@@ -330,9 +333,12 @@ TEST(ModeratorExtension, V3ModerationPackageUsesExistingModesAndHeldAction)
             {Kind::Words,trigger,{},600,{},true,"held-only-ban",{},mode}
         }};
         const auto encoded=encode(config);
-        EXPECT_TRUE(match(config,yes,{},&bundle,"held"));
-        EXPECT_FALSE(match(config,no,{},&bundle,"held"));
-        EXPECT_FALSE(match(config,yes,{},&bundle,"message"));
+        EXPECT_FALSE(match(config,yes,{},&bundle,"held"));
+        auto builtIn = config;
+        builtIn.rules[0].moduleAction = WordBanAction;
+        EXPECT_TRUE(match(builtIn,yes,{},&bundle,"held"));
+        EXPECT_FALSE(match(builtIn,no,{},&bundle,"held"));
+        EXPECT_TRUE(match(builtIn,yes,{},&bundle,"message"));
         EXPECT_FALSE(match(config,yes,"some-reward",&bundle,"held"));
         EXPECT_EQ(encode(config),encoded);
         const auto saved=decode(encoded);

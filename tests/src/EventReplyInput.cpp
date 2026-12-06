@@ -30,21 +30,27 @@ std::optional<Event> notice(const QByteArray &type, const QByteArray &tags = {},
 
 }  // namespace
 
-TEST(EventReplyInput, PaidSubscriptionRequiresNewNonGiftPaidTier)
+TEST(EventReplyInput, PaidSubscriptionAcceptsNewAndReturningNonGiftPaidTiers)
 {
-    for (const auto *plan : {"1000", "2000", "3000"})
+    for (const auto *kind : {"sub", "resub"})
     {
-        const auto result = notice("sub", QByteArray(";msg-param-sub-plan=") + plan);
-        ASSERT_TRUE(result);
-        EXPECT_EQ(result->kind, Kind::PaidSubscription);
-        EXPECT_EQ(result->id, EVENT);
-        EXPECT_EQ(result->user, QStringLiteral("viewer"));
+        for (const auto *plan : {"1000", "2000", "3000"})
+        {
+            const auto tags = QByteArray(";msg-param-was-gifted=false;msg-param-sub-plan=") + plan;
+            const auto result = notice(kind, tags);
+            ASSERT_TRUE(result);
+            EXPECT_EQ(result->kind, Kind::PaidSubscription);
+            EXPECT_EQ(result->id, EVENT);
+            EXPECT_EQ(result->user, QStringLiteral("viewer"));
+        }
+        EXPECT_FALSE(notice(kind, ";msg-param-sub-plan=Prime"));
+        EXPECT_FALSE(notice(kind));
+        EXPECT_FALSE(notice(kind, ";msg-param-sub-plan=1000;msg-param-was-gifted=true"));
+        EXPECT_FALSE(notice(kind, ";msg-param-sub-plan=1000;msg-param-recipient-id=123"));
     }
-    EXPECT_FALSE(notice("sub", ";msg-param-sub-plan=Prime"));
-    EXPECT_FALSE(notice("sub"));
-    EXPECT_FALSE(notice("sub", ";msg-param-sub-plan=1000;msg-param-was-gifted=true"));
-    EXPECT_FALSE(notice("sub", ";msg-param-sub-plan=1000;msg-param-recipient-id=123"));
-    EXPECT_FALSE(notice("resub", ";msg-param-sub-plan=1000"));
+    EXPECT_TRUE(notice("resub", ";msg-param-sub-plan=1000"));
+    EXPECT_FALSE(notice("resub", ";msg-param-sub-plan=1000;msg-param-gift-month-being-redeemed=2"));
+    EXPECT_FALSE(notice("sharedchatnotice", ";source-msg-id=resub;msg-param-sub-plan=1000"));
     EXPECT_FALSE(notice("subgift", ";msg-param-sub-plan=1000;msg-param-community-gift-id=123"));
 }
 

@@ -168,6 +168,8 @@ private:
     void setBadgeScrollbarSuppressed(bool suppressed);
     void scheduleExpandedBadgeFit();
     void ensureExpandedBadgeFit();
+    int profileHeightWithoutBadges() const;
+    void fitBadgeViewport();
     void fitVerticalProfile();
     void resetUsercardMessageLoader();
     bool canLoadMoreUsercardMessages() const;
@@ -442,6 +444,7 @@ private:
         QWidget *identityHeader = nullptr;
         QWidget *profileFacts = nullptr;
         QLabel *banner = nullptr;
+        QScrollArea *badgeScroll = nullptr;
         QWidget *badgeStrip = nullptr;
         QWidget *quickActions = nullptr;
         QWidget *localModerationHost = nullptr;

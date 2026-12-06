@@ -29,20 +29,22 @@ inline std::optional<Event> fromUserNotice(Communi::TagsRef tags,
                                            const QString &roomId, qint64 now)
 {
     const auto type = tags.getOrEmpty("msg-id");
-    if ((type != u"sub" && type != u"submysterygift" && type != u"raid") ||
+    if ((type != u"sub" && type != u"resub" && type != u"submysterygift" &&
+         type != u"raid") ||
         !liveIrcEvent(tags, roomId, now))
     {
         return std::nullopt;
     }
 
     const auto id = tags.getOrEmpty("id").toLower();
-    if (type == u"sub")
+    if (type == u"sub" || type == u"resub")
     {
         const auto plan = tags.getOrEmpty("msg-param-sub-plan");
         const auto gifted = tags.getOrEmpty("msg-param-was-gifted");
         if ((plan != u"1000" && plan != u"2000" && plan != u"3000") ||
             (!gifted.isEmpty() && gifted != u"false" && gifted != u"0") ||
-            tags.has("msg-param-recipient-id"))
+            tags.has("msg-param-recipient-id") ||
+            tags.has("msg-param-gift-month-being-redeemed"))
         {
             return std::nullopt;
         }

@@ -102,18 +102,29 @@ TEST(AutoModeration, HeldTimestampPreservesMillisecondPrecision)
     EXPECT_FALSE(heldTimestamp("2025-02-28T16:15:15").isValid());
     EXPECT_FALSE(heldTimestamp("invalid").isValid());
 }
-TEST(AutoModeration, HeldMessageSkipsInapplicableChatRules)
+TEST(AutoModeration, BuiltInWordActionsUseTheSameMatchingForChatAndAutoMod)
 {
-    const Config c{"111",true,false,{},{
-        {Kind::Words,"test",{},60,"",true},
-        {Kind::Words,"test word",{},60,"",true,WordDeleteAction,{}},
-        {Kind::Words,"word",{},60,"",true,WordBanAction,{},MatchMode::WholeWord}
-    }};
-    const auto result=match(c,"test word",{},nullptr,"held");
-    ASSERT_TRUE(result);
-    EXPECT_TRUE(isWordBan(*result));
-    EXPECT_FALSE(isWordBan(*match(c,"test word",{})));
+    Rule timeout{Kind::Words,"word",{},60,"",true,{}, {}, MatchMode::WholeWord};
+    Rule ban = timeout;
+    ban.moduleAction = WordBanAction;
+    Rule deletion = timeout;
+    deletion.moduleAction = WordDeleteAction;
+    Rule legacy = timeout;
+    legacy.moduleAction = "held-only-ban";
+    for (const auto &selected : {timeout, ban, deletion})
+    {
+        const Config config{"111", true, true, {}, {legacy, selected}};
+        for (const auto *source : {"message", "held"})
+        {
+            EXPECT_FALSE(match(config, "keyword", {}, nullptr, QString::fromLatin1(source)));
+            const auto result = match(config, "this word!", {}, nullptr, QString::fromLatin1(source));
+            ASSERT_TRUE(result);
+            EXPECT_EQ(result->moduleAction, selected.moduleAction);
+            EXPECT_EQ(result->seconds, 60);
+        }
+    }
 }
+
 TEST(AutoModeration, ValidatesNicknameRolesAndFiniteTimeout)
 {
     EXPECT_EQ(login("  @ExAmPlE_1 "), "example_1");

@@ -654,6 +654,11 @@ public:
         return {0, this->currentHeight()};
     }
 
+    int collapsedHeight() const
+    {
+        return this->badges_.empty() ? 0 : this->stride();
+    }
+
     void setBadgeScale(float scale)
     {
         if (this->scale_ == scale)
@@ -862,7 +867,13 @@ protected:
             painter.drawPolyline(QPolygonF{center + QPointF(-2.5 * this->scale_, -h / 2),
                                             center + QPointF(0, h / 2),
                                             center + QPointF(2.5 * this->scale_, -h / 2)});
-            for (size_t i = shown; i < total && this->progress_ > 0; ++i)
+            // Traverse only rows intersecting the repaint, even when the
+            // scroll area contains several hundred badges.
+            const auto firstRow = std::max(1, event->rect().top() / stride);
+            const auto lastRow = std::max(0, event->rect().bottom() / stride);
+            const auto firstBadge = shown + size_t(firstRow - 1) * columns;
+            const auto endBadge = std::min(total, shown + size_t(lastRow) * columns);
+            for (size_t i = firstBadge; i < endBadge && this->progress_ > 0; ++i)
             {
                 const auto offset = i - shown;
                 const auto row = int(offset / columns);
@@ -1219,6 +1230,65 @@ private:
     int motionDuration_ = 1;
     pajlada::Signals::SignalHolder connections_;
 };
+
+class UsercardBadgeScroll final : public QScrollArea
+{
+public:
+    explicit UsercardBadgeScroll(QWidget *parent) : QScrollArea(parent)
+    {
+        this->setObjectName("UsercardBadgeScroll");
+        this->viewport()->setObjectName("UsercardBadgeViewport");
+        this->viewport()->setAutoFillBackground(false);
+        this->setFrameShape(QFrame::NoFrame);
+        this->setWidgetResizable(true);
+        this->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        this->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        this->setFixedHeight(0);
+    }
+
+    QSize sizeHint() const override
+    {
+        return {0, this->minimumHeight()};
+    }
+
+    void setHeightBudget(int available)
+    {
+        this->heightBudget_ = available;
+        this->syncHeight();
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        auto *strip = static_cast<UsercardBadgeStrip *>(this->widget());
+        return {0, strip ? strip->collapsedHeight() : 0};
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        const auto result = QScrollArea::eventFilter(watched, event);
+        if (watched == this->widget() && event->type() == QEvent::Resize)
+        {
+            this->syncHeight();
+        }
+        return result;
+    }
+
+private:
+    void syncHeight()
+    {
+        const auto *strip = static_cast<UsercardBadgeStrip *>(this->widget());
+        if (!strip)
+            return;
+        const int cap = std::max(this->heightBudget_, strip->collapsedHeight());
+        const int height = std::min(strip->sizeHint().height(), cap);
+        if (height != this->minimumHeight())
+            this->setFixedHeight(height);
+    }
+
+    int heightBudget_ = 0;
+};
+
 
 QString chatVaultTwitchChannelUrl(const QString &login)
 {
@@ -3138,19 +3208,20 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         }
     }
 
-    this->ui_.badgeStrip = new UsercardBadgeStrip(this->ui_.profile);
+    auto *badgesHost = new QWidget(this->ui_.profile);
+    this->ui_.badgeScroll = new UsercardBadgeScroll(badgesHost);
+    this->ui_.badgeStrip = new UsercardBadgeStrip(this->ui_.badgeScroll);
     auto *badgeStrip = static_cast<UsercardBadgeStrip *>(this->ui_.badgeStrip);
     badgeStrip->onStarted = [this](bool expanded, int height) { this->beginBadgeFit(expanded, height); };
     badgeStrip->onHeightChanged = [this](qreal fraction) { this->applyBadgeFit(fraction); };
     badgeStrip->onFinished = [this](bool expanded) { this->finishBadgeFit(expanded); };
     this->ui_.badgeStrip->setObjectName("UsercardObservedBadges");
-    this->ui_.badgeStrip->hide();
-    auto *badgesHost = new QWidget(this->ui_.profile);
-    // The strip shrinks before the host receives its layout event. Leave any
-    // temporary spare height below the badges so the first row never shifts.
+    this->ui_.badgeScroll->setWidget(badgeStrip);
+    badgeStrip->setAutoFillBackground(false);
+    badgeStrip->hide();
     auto *badgesLayout = new QHBoxLayout(badgesHost);
     badgesLayout->setContentsMargins(14, 4, 14, 8);
-    badgesLayout->addWidget(badgeStrip, 1, Qt::AlignTop);
+    badgesLayout->addWidget(this->ui_.badgeScroll);
     layout->addWidget(badgesHost);
     auto *facts = new QWidget(this->ui_.profile);
     this->ui_.profileFacts = facts;
@@ -3733,7 +3804,8 @@ void UserInfoPopup::themeChangedEvent()
         const auto &border = colors.border;
         const auto &accent = colors.accent;
         this->ui_.profileScroll->setStyleSheet(
-            QString("QScrollArea#UsercardProfileScroll, QWidget#UsercardProfileViewport { background: transparent; "
+            QString("QScrollArea#UsercardProfileScroll, QWidget#UsercardProfileViewport, "
+                    "QScrollArea#UsercardBadgeScroll, QWidget#UsercardBadgeViewport { background: transparent; "
                     "border: 0; }"
                     "QScrollArea#UsercardProfileScroll QScrollBar:vertical { "
                     "background: transparent; width: 7px; margin: 2px 0; border: 0; }"
@@ -4126,6 +4198,26 @@ void UserInfoPopup::hideEvent(QHideEvent *event)
     DraggablePopup::hideEvent(event);
 }
 
+int UserInfoPopup::profileHeightWithoutBadges() const
+{
+    const auto *layout = this->ui_.profile->layout();
+    const int natural = std::max(layout->sizeHint().height(),
+        layout->totalHeightForWidth(this->ui_.profileScroll->viewport()->width()));
+    return natural - this->ui_.badgeScroll->sizeHint().height();
+}
+
+void UserInfoPopup::fitBadgeViewport()
+{
+    auto *badgeScroll = static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll);
+    if (!badgeScroll || !this->ui_.profileScroll || !this->ui_.profile)
+        return;
+
+    // Reserve room for the rest of the profile before exposing more badge rows.
+    const int available = this->ui_.profileScroll->viewport()->height() -
+                          this->profileHeightWithoutBadges();
+    badgeScroll->setHeightBudget(std::max(0, available - 2));
+}
+
 void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
 {
     auto *strip = this->ui_.badgeStrip;
@@ -4141,19 +4233,14 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
     }
     this->badgeFitInProgress_ = true;
     this->ui_.profile->layout()->activate();
-    const auto *profileLayout = this->ui_.profile->layout();
-    const int natural = std::max({profileLayout->minimumSize().height(),
-        profileLayout->totalHeightForWidth(scroll->viewport()->width()),
-        scroll->verticalScrollBar()->maximum() > 0
-            ? scroll->viewport()->height() + scroll->verticalScrollBar()->maximum() : 0});
+    const int withoutBadges = this->profileHeightWithoutBadges();
+    const int minimumProfile = withoutBadges + this->ui_.badgeScroll->minimumSizeHint().height() + 2;
     bool predictedFits = false;
     if (expanded)
     {
         // A wrapped activity label adds height at the actual viewport width;
         // the width-independent minimum size alone would underestimate this.
-        const int required = natural -
-                             strip->height() + expandedBadgeHeight + 2;
-        this->badgeFitTargetProfileHeight_ = std::max(required, this->badgeFitBaseProfileHeight_);
+        const int required = withoutBadges + expandedBadgeHeight + 2;
         int overhead = this->height() - scroll->viewport()->height();
         if (this->ui_.columns->orientation() == Qt::Vertical)
         {
@@ -4167,12 +4254,14 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
         const int cap = std::min(this->maximumHeight(), available.height());
         this->badgeFitTargetHeight_ = std::clamp(required + overhead,
             this->badgeFitBase_->height(), std::max(this->badgeFitBase_->height(), cap));
-        predictedFits = required + overhead <= cap;
+        const int profileCap = std::max(0, cap - overhead);
+        this->badgeFitTargetProfileHeight_ = std::max(this->badgeFitBaseProfileHeight_,
+            std::min(required, profileCap));
+        predictedFits = minimumProfile <= profileCap;
     }
     else
     {
-        const int collapsed = std::max(1, int(24 * this->scale()));
-        predictedFits = natural - strip->height() + collapsed <= this->badgeFitBaseProfileHeight_ + 2;
+        predictedFits = minimumProfile <= this->badgeFitBaseProfileHeight_ + 2;
     }
     // AsNeeded can see the transient mismatch between geometry and content
     // even when both endpoints fit. Keep the policy stable until the final
@@ -4211,7 +4300,9 @@ void UserInfoPopup::applyBadgeFit(qreal fraction)
     const bool opening = this->ui_.badgeStrip->property("expanded").toBool();
     const int h = opening ? std::max(this->height(), interpolated) : interpolated;
     const int y = std::clamp(this->geometry().top(), available.top(), std::max(available.top(), available.bottom() - h + 1));
-    const QRect desired(this->geometry().left(), y, this->width(), h);
+    const int x = std::clamp(this->geometry().left(), available.left(),
+        std::max(available.left(), available.right() - this->width() + 1));
+    const QRect desired(x, y, this->width(), h);
     if (desired != this->geometry())
     {
         this->badgeFitExpectedSize_ = desired.size();
@@ -4222,9 +4313,12 @@ void UserInfoPopup::applyBadgeFit(qreal fraction)
         const int profileHeight = qRound(this->badgeFitBaseProfileHeight_ +
             (this->badgeFitTargetProfileHeight_ - this->badgeFitBaseProfileHeight_) * fraction);
         const int total = this->ui_.columns->height() - this->ui_.columns->handleWidth();
-        if (this->ui_.profileScroll->height() != profileHeight)
-            this->ui_.columns->setSizes({profileHeight, std::max(1, total - profileHeight)});
+        const int rightMin = this->ui_.rightColumn->minimumHeight();
+        const int fit = std::min(profileHeight, std::max(0, total - rightMin));
+        if (this->ui_.profileScroll->height() != fit)
+            this->ui_.columns->setSizes({fit, total - fit});
     }
+    this->fitBadgeViewport();
     this->badgeFitApplying_ = false;
 }
 
@@ -4257,9 +4351,8 @@ void UserInfoPopup::finishBadgeFit(bool expanded)
 
 void UserInfoPopup::scheduleExpandedBadgeFit()
 {
-    const bool expanded = this->badgeFitBase_ && this->ui_.badgeStrip && this->ui_.badgeStrip->property("expanded").toBool();
     if (this->badgeFitTimer_ && !this->badgeFitInProgress_ && !this->badgeFitApplying_ &&
-        this->isVisible() && (expanded || !this->manualProfileSize_ || this->badgeScrollbarSuppressed_) &&
+        this->isVisible() &&
         !this->badgeFitTimer_->isActive())
         this->badgeFitTimer_->start();
 }
@@ -4269,6 +4362,7 @@ void UserInfoPopup::ensureExpandedBadgeFit()
     const bool expanded = this->badgeFitBase_ && this->ui_.badgeStrip && this->ui_.badgeStrip->property("expanded").toBool();
     if (this->badgeFitInProgress_ || this->badgeFitApplying_ || !this->ui_.profileScroll || !this->ui_.profile)
         return;
+    this->fitBadgeViewport();
     if (!this->isVisible() || (!expanded && this->manualProfileSize_))
     {
         this->setBadgeScrollbarSuppressed(false);
@@ -4281,8 +4375,8 @@ void UserInfoPopup::ensureExpandedBadgeFit()
     const int desired = std::max(profileLayout->minimumSize().height(),
         profileLayout->totalHeightForWidth(scroll->viewport()->width()));
     const int extra = std::max(scroll->verticalScrollBar()->maximum(), desired - scroll->viewport()->height());
-    const auto available = this->screen()->availableGeometry();
-    const int cap = available.height();
+    const auto available = this->availableContentGeometry();
+    const int cap = std::min(this->maximumHeight(), available.height());
     if (extra <= 0 || this->height() >= cap)
     {
         this->setBadgeScrollbarSuppressed(false);
@@ -4327,9 +4421,10 @@ void UserInfoPopup::fitVerticalProfile()
     const int desired = std::max(profileLayout->minimumSize().height(),
         profileLayout->totalHeightForWidth(scroll->viewport()->width())) + 2;
     const int total = columns->height() - columns->handleWidth();
-    const int right = std::max(this->ui_.rightColumn->minimumSizeHint().height(), int(110 * this->scale()));
-    if (scroll->height() < desired && total >= desired + right)
-        columns->setSizes({desired, total - desired});
+    const int right = this->ui_.rightColumn->minimumHeight();
+    const int fit = std::min(desired, std::max(0, total - right));
+    if (scroll->height() < fit)
+        columns->setSizes({fit, total - fit});
 }
 
 void UserInfoPopup::updateUsercardCorners()
@@ -4558,9 +4653,13 @@ bool UserInfoPopup::eventFilter(QObject *watched, QEvent *event)
         this->updateMessagesHeadingLayout();
     if (this->ui_.profileScroll &&
         watched == this->ui_.profileScroll->viewport() &&
-        event->type() == QEvent::Resize &&
-        static_cast<QResizeEvent *>(event)->size().width() != static_cast<QResizeEvent *>(event)->oldSize().width())
-        this->updateQuickActionLayout();
+        event->type() == QEvent::Resize)
+    {
+        const auto *resize = static_cast<QResizeEvent *>(event);
+        if (resize->size().width() != resize->oldSize().width())
+            this->updateQuickActionLayout();
+        this->scheduleExpandedBadgeFit();
+    }
     if (this->ui_.latestMessages &&
         (watched == this->ui_.latestMessages ||
          watched == &this->ui_.latestMessages->getScrollBar()) &&
@@ -4630,6 +4729,8 @@ void UserInfoPopup::updateResponsiveLayout()
     this->ui_.profileScroll->setMinimumHeight(int(125 * scale));
     this->ui_.profileScroll->setMaximumHeight(QWIDGETSIZE_MAX);
     this->ui_.rightColumn->setMinimumWidth(narrow ? 0 : int(195 * scale));
+    // Chat stays scrollable when the stacked profile needs more room.
+    this->ui_.rightColumn->setMinimumHeight(narrow ? int(145 * scale) : 0);
     // Keep the columns equal until the user drags the handle.
     if (orientationChanged || (!narrow && !this->columnsBalanced_))
     {

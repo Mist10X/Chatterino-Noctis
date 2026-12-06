@@ -51,7 +51,7 @@ public:
         this->channel_->setMinimumContentsLength(12);
         scope->addRow(uiText("Channel"), this->channel_);
         auto *hint = new QLabel(
-            uiText("Enable auto-replies and keep the channel open to respond to live events."), this);
+            uiText("Enable the rule and keep the channel open to respond to live events."), this);
         hint->setObjectName("MutedText");
         hint->setWordWrap(true);
         scope->addRow(hint);
@@ -294,7 +294,7 @@ private:
         switch (kind)
         {
             case Kind::Reward: return uiText("Reward redemption");
-            case Kind::PaidSubscription: return uiText("New paid subscription");
+            case Kind::PaidSubscription: return uiText("Paid subscription");
             case Kind::GiftBatch: return uiText("Community gift");
             case Kind::Raid: return uiText("Incoming raid");
         }

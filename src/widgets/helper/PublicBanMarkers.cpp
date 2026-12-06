@@ -98,7 +98,6 @@ bool PublicBanMarkers::updateSession()
         this->installation_ = installation;
         ++this->scope_;
         this->viewports_.clear();
-        this->visibleQueue_.clear();
         this->onDemand_.clear();
         this->manualRetry_.clear();
         this->manualInFlight_.clear();
@@ -147,7 +146,7 @@ std::optional<qint64> PublicBanMarkers::requestCount(const QString &uid)
     return old ? std::optional(old->count) : std::nullopt;
 }
 
-void PublicBanMarkers::setVisibleAuthors(QWidget *view, QStringList authors)
+void PublicBanMarkers::setVisibleAuthors(QWidget *view, QList<VisibleBanAuthor> authors)
 {
     if (!this->generation_ || authors.isEmpty())
     {
@@ -224,7 +223,7 @@ void PublicBanMarkers::pumpVisible()
         getApp()->getStreamerMode()->shouldHideModActions())
         return;
 
-    QStringList visible;
+    QList<VisibleBanAuthor> visible;
     for (auto it = this->viewports_.begin(); it != this->viewports_.end();)
     {
         if (!it->view || !it->view->isVisible())
@@ -232,17 +231,19 @@ void PublicBanMarkers::pumpVisible()
             it = this->viewports_.erase(it);
             continue;
         }
-        for (const auto &uid : it->authors)
+        // On equal timestamps, prefer the row closer to the live edge.
+        for (auto author = it->authors.crbegin(); author != it->authors.crend(); ++author)
         {
+            const auto &uid = author->id;
             if (uid == this->manualInFlight_ || this->onDemand_.contains(uid) || !twitchId(uid))
                 continue;
             const auto *old = this->results_.object(uid);
             if (!old || old->expires <= now)
-                visible.append(uid);
+                visible.append(*author);
         }
         ++it;
     }
-    this->batchInFlight_ = this->visibleQueue_.take(visible, now, noctis::PUBLIC_BAN_COUNTS_LIMIT);
+    this->batchInFlight_ = this->visibleQueue_.take(std::move(visible), now, noctis::PUBLIC_BAN_COUNTS_LIMIT);
     if (this->batchInFlight_.isEmpty())
         return;
 

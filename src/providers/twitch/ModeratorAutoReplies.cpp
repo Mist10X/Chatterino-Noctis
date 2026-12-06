@@ -824,7 +824,7 @@ void ModeratorAutoReplies::observeEvent(TwitchChannel &channel,
         if (isAppAboutToQuit())
             return false;
         const auto &s = *impl_;
-        if (!s.enabled || s.account != uid || target.roomId() != room ||
+        if (s.account != uid || target.roomId() != room ||
             s.roles.value(target.getName()) != room || !s.permittedChannel(target))
             return false;
         const auto &restriction = target.ownRestrictionOf(uid);
@@ -1027,7 +1027,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
         const int tab=primary->addTab(bundle.label(id,titles[page]));
         primary->setTabData(tab,page);
     }
-    auto *enabled = new QCheckBox(uiText("Enable auto-replies"), &dialog);
+    auto *enabled = new QCheckBox(uiText("Enable replies to chat messages"), &dialog);
     auto *help = new QPushButton(uiText("Help"), &dialog);
     help->setObjectName("ModeratorHelpButton");
     QObject::connect(help, &QPushButton::clicked, &dialog, [&dialog, font] { openModeratorHelp(dialog, font); });
