@@ -56,3 +56,29 @@ TEST(NoctisDefaults, NewProfileUsesIrcAndNoctisTheme)
     EXPECT_EQ(app.theme.themeName.getValue(),"Noctis-Dark");
     EXPECT_EQ(app.settings.chatSendProtocol.getEnum(),ChatSendProtocol::IRC);
 }
+
+TEST(NoctisDefaults, UnlistedSevenTvEmotesAreEnabledByDefault)
+{
+    mock::BaseApplication app;
+    app.settings.disableSave();
+    EXPECT_TRUE(app.settings.showUnlistedSevenTVEmotes.getValue());
+}
+
+TEST(NoctisDefaults, ExistingProfileEnablesUnlistedSevenTvEmotes)
+{
+    mock::BaseApplication app(
+        QStringLiteral(R"({"emotes":{"showUnlistedSevenTVEmotes":false}})"),
+        true);
+    app.settings.disableSave();
+    EXPECT_TRUE(app.settings.showUnlistedSevenTVEmotes.getValue());
+}
+
+TEST(NoctisDefaults, UnlistedSevenTvOptOutSurvivesAfterMigration)
+{
+    mock::BaseApplication app(
+        QStringLiteral(
+            R"({"emotes":{"showUnlistedSevenTVEmotes":false,"showUnlistedEmotes":true},"misc":{"noctisUnlistedSevenTVDefaultApplied":true}})"),
+        true);
+    app.settings.disableSave();
+    EXPECT_FALSE(app.settings.showUnlistedSevenTVEmotes.getValue());
+}

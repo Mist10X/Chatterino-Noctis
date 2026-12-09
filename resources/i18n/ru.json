@@ -1090,6 +1090,8 @@
   "Moderation": "Модерация",
   "Noctis Server": "Сервер Noctis",
   "Noctis Server connected": "Сервер Noctis подключён",
+  "Maintenance": "Техработы",
+  "Show Noctis Server notice": "Показать уведомление сервера Noctis",
   "Automatically request Noctis Server access": "Автоматически подавать заявку на сервер Noctis",
   "Noctis Server helps load 7TV, chat history and link previews without a VPN. It also provides access to the ban database (test). To apply, sign in to Twitch and enable participation in the Noctis users list.": "Сервер Noctis помогает загружать 7TV, историю чата и предпросмотр ссылок без VPN. Доступна и база банов (тест). Для подачи заявки войдите в Twitch и включите участие в списке пользователей Noctis.",
   "Submit an application for the signed-in Twitch account when participation in the Noctis users list is enabled. Access starts after approval.": "Подавать заявку для активного аккаунта Twitch при включённом участии в списке Noctis. Доступ появляется после одобрения заявки.",

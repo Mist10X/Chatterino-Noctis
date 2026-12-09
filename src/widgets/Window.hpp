@@ -19,6 +19,7 @@ class Theme;
 class UpdateDialog;
 class SplitNotebook;
 class Channel;
+class SvgButton;
 
 /**
  * @exposeenum c2.WindowType
@@ -65,6 +66,7 @@ private:
     std::vector<boost::signals2::scoped_connection> bSignals_;
 
     PixmapButton *streamerModeTitlebarIcon_ = nullptr;
+    SvgButton *serverNoticeButton_ = nullptr;
     void updateStreamerModeIcon();
 
     std::optional<size_t> popupID_;

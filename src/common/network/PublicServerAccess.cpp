@@ -5,6 +5,7 @@
 #include "common/network/PublicBanHistoryProtocol.hpp"
 #include "common/network/PublicServerAccessPolicy.hpp"
 #include "common/network/PublicServerIntro.hpp"
+#include "common/network/PublicServerNoticeProtocol.hpp"
 
 #include "Application.hpp"
 #include "common/Args.hpp"
@@ -14,6 +15,7 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "singletons/Paths.hpp"
 #include "singletons/Settings.hpp"
+#include "util/PostToThread.hpp"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -35,10 +37,14 @@
 #include <QTimer>
 #include <QUuid>
 
+#include <boost/signals2/signal.hpp>
+
 #include <windows.h>
 #include <wincrypt.h>
 
 #include <array>
+#include <limits>
+#include <memory>
 
 namespace chatterino::noctis {
 namespace {
@@ -48,6 +54,7 @@ std::optional<PublicServerCredential> lease;
 std::optional<PublicServerCredential> policyCredential;
 QDeadlineTimer leaseExpiry;
 bool leasePending = false;
+boost::signals2::signal<void()> publicNoticeChanged;
 
 enum class CredentialState { Missing, Unavailable, Unreadable };
 
@@ -189,6 +196,11 @@ public:
         QObject::connect(&this->timer_, &QTimer::timeout, this, [this] {
             this->update(false);
         });
+        this->noticeTimer_.setSingleShot(true);
+        this->noticeTimer_.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&this->noticeTimer_, &QTimer::timeout, this, [this] {
+            this->updateNoticeExpiry(QDateTime::currentMSecsSinceEpoch());
+        });
         this->connection_ = getApp()->getAccounts()->twitch.currentUserChanged.connect([this] {
             this->update(false);
         });
@@ -240,6 +252,7 @@ public:
             this->applicationRetryQueued_ = false;
             this->applicationRetries_ = 0;
             this->timer_.setInterval(25000);
+            this->setNotice(std::nullopt);
         }
         if (uid.isEmpty())
         {
@@ -281,6 +294,23 @@ public:
     QString status() const
     {
         return this->status_;
+    }
+
+    std::optional<PublicServerNotice> notice() const
+    {
+        if (this->notice_ &&
+            this->notice_->expiresAtMs > QDateTime::currentMSecsSinceEpoch())
+        {
+            return this->notice_;
+        }
+        return std::nullopt;
+    }
+
+    void clearRejectedNotice(quint64 generation)
+    {
+        // A queued relay denial must not clear a newly approved session.
+        if (generation == this->generation_ && !publicServerCredential())
+            this->setNotice(std::nullopt);
     }
 
     bool shouldShowPrompt() const
@@ -340,6 +370,38 @@ public:
     }
 
 private:
+    void setNotice(std::optional<PublicServerNotice> notice)
+    {
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        if (notice && notice->expiresAtMs <= now)
+            notice.reset();
+        if (this->notice_ == notice)
+            return;
+
+        this->notice_ = std::move(notice);
+        this->noticeTimer_.stop();
+        if (this->notice_)
+            this->updateNoticeExpiry(now);
+        publicNoticeChanged();
+    }
+
+    void updateNoticeExpiry(qint64 now)
+    {
+        if (!this->notice_)
+            return;
+
+        const auto expiry = this->notice_->expiresAtMs;
+        if (expiry <= now)
+        {
+            this->setNotice(std::nullopt);
+            return;
+        }
+
+        constexpr int maxInterval = std::numeric_limits<int>::max();
+        this->noticeTimer_.start(expiry - maxInterval > now ? maxInterval
+                                                            : int(expiry - now));
+    }
+
     template <typename Result, typename ReadResponse>
     void requestBanData(const QString &targetId, std::optional<QString> cursor,
                         QObject *caller,
@@ -503,6 +565,8 @@ private:
         request.setRawHeader("X-Noctis-Key", credential.key);
         request.setRawHeader("X-Noctis-Twitch", credential.twitchId);
         request.setRawHeader("X-Noctis-Version", MIST1X_VERSION);
+        if (path == QStringLiteral("/client/status"))
+            request.setRawHeader("X-Noctis-Notice", "1");
         if (path == QStringLiteral("/client/status") ||
             path == QStringLiteral("/client/start"))
         {
@@ -563,6 +627,11 @@ private:
             if ((status == QStringLiteral("approved") || status == QStringLiteral("pending")) &&
                 (code != 200 || reply->error() != QNetworkReply::NoError))
                 status.clear();
+            if (recognized && (code == 401 || code == 403 ||
+                (!transientPublicStatus(status) && status != QStringLiteral("approved"))))
+            {
+                this->setNotice(std::nullopt);
+            }
             if (transientPublicStatus(status) && route == 0 &&
                 (!automatic || autoApplicationEnabled()))
             {
@@ -664,6 +733,15 @@ private:
             this->status_ = transientPublicStatus(status) && stillAuthorized
                 ? QStringLiteral("reconnecting")
                 : status.isEmpty() || status == QStringLiteral("verify") ? QStringLiteral("unavailable") : status;
+            if (!application && status == QStringLiteral("approved"))
+            {
+                this->setNotice(readPublicServerNotice(result.value("notice"),
+                                                       QDateTime::currentMSecsSinceEpoch()));
+            }
+            else if (!transientPublicStatus(status))
+            {
+                this->setNotice(std::nullopt);
+            }
             this->requestCode_.clear();
             if (status == QStringLiteral("pending"))
             {
@@ -677,6 +755,8 @@ private:
 
     QNetworkAccessManager manager_;
     QTimer timer_;
+    QTimer noticeTimer_;
+    std::optional<PublicServerNotice> notice_;
     QPointer<QNetworkReply> reply_;
     boost::signals2::scoped_connection connection_;
     std::optional<PublicServerCredential> credential_;
@@ -786,12 +866,32 @@ bool publicServerLeasePending()
 
 void rejectPublicServerLease(quint64 generation)
 {
-    QMutexLocker guard(&leaseMutex);
-    if (lease && lease->generation == generation)
     {
+        QMutexLocker guard(&leaseMutex);
+        if (!lease || lease->generation != generation)
+            return;
         lease.reset();
         leasePending = false;
     }
+    postToThread([generation] {
+        if (controller)
+            controller->clearRejectedNotice(generation);
+    });
+}
+
+std::optional<PublicServerNotice> publicServerNotice()
+{
+    return controller ? controller->notice() : std::nullopt;
+}
+
+void watchPublicServerNotice(QObject *lifetime, std::function<void()> changed)
+{
+    if (!lifetime || !changed)
+        return;
+    auto subscription = std::make_shared<boost::signals2::scoped_connection>(
+        publicNoticeChanged.connect(std::move(changed)));
+    QObject::connect(lifetime, &QObject::destroyed,
+                     [subscription] { subscription->disconnect(); });
 }
 
 void requestPublicBanSummary(const QString &userId, QObject *caller,

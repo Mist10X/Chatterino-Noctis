@@ -3,12 +3,81 @@
 #include "common/network/PublicBanHistoryProtocol.hpp"
 #include "common/network/PublicContentPath.hpp"
 #include "common/network/PublicServerAccessPolicy.hpp"
+#include "common/network/PublicServerNoticeProtocol.hpp"
 #include "common/network/SeventvRelayMedia.hpp"
 #include "providers/recentmessages/RetryPolicy.hpp"
 #include "providers/links/ImagePreview.hpp"
 #include "Test.hpp"
 
 using namespace chatterino::noctis;
+
+namespace {
+
+QJsonObject noticePayload(const QString &text)
+{
+    return QJsonObject{
+        {"id", QStringLiteral("c39040fe-c93e-4e31-b785-e584cf35f826")},
+        {"type", QStringLiteral("maintenance")},
+        {"text", text},
+        {"expires_at_ms", 1860001800000LL},
+    };
+}
+
+}  // namespace
+
+TEST(PublicServerNotice, ParsesCanonicalPayloadAndPreservesPlainText)
+{
+    const auto text = QStringLiteral("<b>Перезапуск</b>\nРаботы через 5 минут.");
+    auto payload = noticePayload(text);
+    const auto notice = readPublicServerNotice(payload, 1860000000000LL);
+    ASSERT_TRUE(notice);
+    EXPECT_EQ(notice->id, payload["id"].toString());
+    EXPECT_EQ(notice->type, QStringLiteral("maintenance"));
+    EXPECT_EQ(notice->text, text);
+    EXPECT_EQ(notice->expiresAtMs, 1860001800000LL);
+    payload["type"] = QStringLiteral("info");
+    EXPECT_TRUE(readPublicServerNotice(payload, 1860000000000LL));
+}
+
+TEST(PublicServerNotice, RejectsInvalidIdsTypesExpiriesAndUnexpectedFields)
+{
+    constexpr qint64 now = 1860000000000LL;
+    const auto valid = noticePayload(QStringLiteral("Maintenance"));
+    for (const auto &id : {QStringLiteral("c39040fe-c93e-4e31-B785-e584cf35f826"),
+                           QStringLiteral("{c39040fe-c93e-4e31-b785-e584cf35f826}"),
+                           QStringLiteral("00000000-0000-0000-0000-000000000000")})
+    {
+        auto payload = valid;
+        payload["id"] = id;
+        EXPECT_FALSE(readPublicServerNotice(payload, now));
+    }
+
+    auto payload = valid;
+    payload["expires_at_ms"] = now;
+    EXPECT_FALSE(readPublicServerNotice(payload, now));
+    payload["expires_at_ms"] = now + 0.5;
+    EXPECT_FALSE(readPublicServerNotice(payload, now));
+    payload["expires_at_ms"] = QStringLiteral("1860001800000");
+    EXPECT_FALSE(readPublicServerNotice(payload, now));
+    payload = valid;
+    payload["type"] = QStringLiteral("dialog");
+    EXPECT_FALSE(readPublicServerNotice(payload, now));
+    payload = valid;
+    payload["url"] = QStringLiteral("https://example.test");
+    EXPECT_FALSE(readPublicServerNotice(payload, now));
+    EXPECT_FALSE(readPublicServerNotice(QJsonValue(QJsonValue::Null), now));
+    EXPECT_FALSE(readPublicServerNotice(QJsonValue(QJsonValue::Undefined), now));
+}
+
+TEST(PublicServerNotice, UsesTheUnicodeCodepointLimitAndRejectsControls)
+{
+    constexpr qint64 now = 1860000000000LL;
+    const auto emoji = QStringLiteral("\U0001F642");
+    EXPECT_TRUE(readPublicServerNotice(noticePayload(emoji.repeated(280)), now));
+    for (const auto &invalid : {emoji.repeated(281), QStringLiteral(" \n "),
+                                QStringLiteral("control\x01"), QString(QChar(0xD800))})
+        EXPECT_FALSE(readPublicServerNotice(noticePayload(invalid), now));
+}
 
 TEST(PublicBanCounts, RequestIdsMustBeCanonicalDistinctAndLexicographicallySorted)
 {

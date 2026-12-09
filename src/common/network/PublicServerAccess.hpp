@@ -23,6 +23,15 @@ struct PublicServerCredential {
     quint64 generation = 0;
 };
 
+struct PublicServerNotice {
+    QString id;
+    QString type;
+    QString text;
+    qint64 expiresAtMs;
+
+    bool operator==(const PublicServerNotice &) const = default;
+};
+
 struct PublicBanSummary {
     QString userId;
     qint64 banCount;
@@ -77,6 +86,10 @@ std::optional<PublicServerCredential> publicServerCredential();
 std::optional<PublicServerCredential> publicServerPolicyCredential();
 bool publicServerLeasePending();
 void rejectPublicServerLease(quint64 generation);
+
+// GUI thread only. Watchers are disconnected when their context is destroyed.
+std::optional<PublicServerNotice> publicServerNotice();
+void watchPublicServerNotice(QObject *lifetime, std::function<void()> changed);
 
 // Requests one aggregate for display by a future consumer. Call on the GUI
 // thread with a lifetime owner. Unavailable or denied requests produce no data.

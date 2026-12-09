@@ -713,12 +713,7 @@ public:
         EmoteTooltipScale::Medium,
     };
     BoolSetting showUnlistedSevenTVEmotes = {
-        "/emotes/showUnlistedSevenTVEmotes", false};
-    /**
-     * This setting is kept for backwards compatibility.
-     */
-    BoolSetting showUnlistedEmotesDontUse = {"/emotes/showUnlistedEmotes",
-                                             false};
+        "/emotes/showUnlistedSevenTVEmotes", true};
 
     EnumStringSetting<EmojiStyle> emojiSet = {
         "/emotes/emojiSet",
@@ -1523,6 +1518,8 @@ private:
         "/misc/settingsVersion",
         0,
     };
+    BoolSetting noctisUnlistedSevenTVDefaultApplied = {
+        "/misc/noctisUnlistedSevenTVDefaultApplied", false};
     BoolSetting noctisFontDefaultsApplied = {
         "/misc/noctisFontDefaultsApplied", false};
     BoolSetting noctisThemeIrcDefaultsApplied = {

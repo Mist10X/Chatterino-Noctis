@@ -1644,7 +1644,8 @@ if (WIN32)
     if (NOCTIS_PUBLIC_RELAY)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp
             widgets/helper/PublicBanHistoryWidget.cpp
-            widgets/helper/PublicBanMarkers.cpp)
+            widgets/helper/PublicBanMarkers.cpp
+            widgets/helper/PublicServerNoticeBanner.cpp)
         target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
         set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
             providers/recentmessages/Api.cpp widgets/settingspages/MoltorinoPage.cpp

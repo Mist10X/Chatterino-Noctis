@@ -70,6 +70,10 @@
 #    include "messages/layouts/BanHistoryMarker.hpp"
 #    include "widgets/helper/PublicBanBatchQueue.hpp"
 #    include "widgets/helper/PublicBanMarkers.hpp"
+#    ifdef NOCTIS_PUBLIC_RELAY
+#        include "widgets/helper/PublicServerNoticeBanner.hpp"
+#        include <QTemporaryDir>
+#    endif
 #    include "widgets/TooltipWidget.hpp"
 #    include <QHoverEvent>
 #    include <QGraphicsOpacityEffect>
@@ -1659,6 +1663,7 @@ int main(int argc, char **argv)
         {{QStringLiteral("noctis-tooltip-checks")}, QStringLiteral("Verify styled text and media captions offline")},
         {{QStringLiteral("service-health-checks")}, QStringLiteral("Check service indicator with a local endpoint")},
         {{QStringLiteral("badge-picker-check")}, QStringLiteral("Render and check the badge picker hover preview")},
+        {{QStringLiteral("server-notice-check")}, QStringLiteral("Check the Noctis Server notice above the selected workspace")},
         {{QStringLiteral("emote-picker-check")}, QStringLiteral("Check the emote picker title, search and motion")},
         {{QStringLiteral("emote-picker-size-check")}, QStringLiteral("Check the emote picker initial and retained sizes")},
         {{QStringLiteral("usercard-timeout-countdown-check")}, QStringLiteral("Check the usercard moderation countdown")},
@@ -2555,6 +2560,81 @@ int main(int argc, char **argv)
         return emotePickerSizing::run(parser.value(QStringLiteral("scale")).toFloat(),
                                       parser.value(QStringLiteral("report")),
                                       parser.value(QStringLiteral("screenshot"))) ? 0 : 43;
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (parser.isSet(QStringLiteral("server-notice-check")))
+    {
+        QTemporaryDir directory;
+        if (!directory.isValid())
+            return 82;
+        const auto dismissal = directory.filePath(QStringLiteral("dismissed-notice"));
+        Notebook notebook(nullptr);
+        notebook.resize(480, 420);
+        auto *first = new QWidget(&notebook);
+        auto *second = new QWidget(&notebook);
+        auto *input = new QLineEdit(first);
+        notebook.addPage(first, QStringLiteral("kopsteep"), true);
+        notebook.addPage(second, QStringLiteral("morphe_ya"), false);
+        bool reopenAvailable = false;
+        auto *banner = new PublicServerNoticeBanner(&notebook, dismissal, [&](bool available) {
+            reopenAvailable = available;
+            notebook.refresh();
+        });
+        notebook.setWorkspaceBanner(banner);
+        notebook.show();
+        notebook.activateWindow();
+        input->setFocus();
+        QApplication::processEvents();
+        const int withoutBanner = first->y();
+        const noctis::PublicServerNotice notice{
+            QStringLiteral("27be6e91-3fce-4a2d-bbf1-ea68762ded5a"),
+            QStringLiteral("maintenance"),
+            QStringLiteral("Через 10 минут перезапустим сервер. Во время перезапуска 7TV и история чата могут быть недоступны на 1–2 минуты. <b>Текст</b>"),
+            QDateTime::currentMSecsSinceEpoch() + 300000};
+        banner->setNotice(notice);
+        QApplication::processEvents();
+        auto *body = banner->findChild<QLabel *>("NoctisServerNoticeBody");
+        auto *close = banner->findChild<QPushButton *>("NoctisDismissServerNotice");
+        const bool appeared = banner->isVisible() && first->y() > withoutBanner &&
+            first->y() == banner->geometry().bottom() + 1 &&
+            body && body->textFormat() == Qt::PlainText && body->text() == notice.text &&
+            input->hasFocus() && !reopenAvailable;
+        notebook.select(second, false);
+        notebook.resize(330, 420);
+        QApplication::processEvents();
+        const bool reflowed = banner->isVisible() && second->y() == banner->geometry().bottom() + 1 &&
+            body && body->height() >= body->heightForWidth(body->width());
+        banner->setNotice(notice);
+        const auto path = parser.value(QStringLiteral("screenshot"));
+        if (!path.isEmpty())
+            notebook.grab().save(path);
+        if (close)
+            close->click();
+        QApplication::processEvents();
+        const bool dismissed = banner->isHidden() && reopenAvailable &&
+            second->y() < banner->geometry().bottom();
+        {
+            PublicServerNoticeBanner restored(&notebook, dismissal, [](bool) {});
+            restored.setNotice(notice);
+            if (!restored.isHidden())
+                return 83;
+        }
+        banner->reopen();
+        const bool reopened = banner->isVisible() && !reopenAvailable;
+        for (const auto location : {NotebookTabLocation::Bottom, NotebookTabLocation::Left,
+                                    NotebookTabLocation::Right})
+        {
+            notebook.setTabLocation(location);
+            if (second->y() != banner->geometry().bottom() + 1 ||
+                second->x() != banner->x() || second->width() != banner->width())
+                return 84;
+        }
+        banner->setNotice(std::nullopt);
+        const bool revoked = banner->isHidden() && !reopenAvailable;
+        std::fprintf(stderr, "server notice: shown=%d reflow=%d dismissed=%d reopened=%d revoked=%d\n",
+                     appeared, reflowed, dismissed, reopened, revoked);
+        return appeared && reflowed && dismissed && reopened && revoked ? 0 : 85;
+    }
+#endif
     if (parser.isSet(QStringLiteral("badge-picker-check")))
     {
         NetworkManager::init();

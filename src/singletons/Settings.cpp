@@ -142,6 +142,11 @@ bool Settings::isHighlightedUser(const QString &username)
 void Settings::migrate(bool isTest)
 {
     Q_UNUSED(isTest);
+    if (!this->noctisUnlistedSevenTVDefaultApplied)
+    {
+        this->showUnlistedSevenTVEmotes = true;
+        this->noctisUnlistedSevenTVDefaultApplied = true;
+    }
     if (!this->noctisFontDefaultsApplied)
     {
         this->chatFontFamily = QStringLiteral(DEFAULT_FONT_FAMILY);
@@ -555,15 +560,6 @@ Settings::Settings(const Modes &modes, const Args &args,
         },
         false);
 #endif
-
-    // migration for `/emotes/showUnlistedEmotes` -> `/emotes/showUnlistedSevenTVEmotes`
-    if (this->showUnlistedEmotesDontUse && !this->showUnlistedSevenTVEmotes)
-    {
-        this->showUnlistedSevenTVEmotes.setValue(true);
-        // reset to default, so it doesn't appear in the config
-        settingsInstance->removeSetting(
-            this->showUnlistedEmotesDontUse.getPath());
-    }
 
     // migration for `/appearance/badges/homies`
     // -> `/appearance/badges/homies/supporter` and

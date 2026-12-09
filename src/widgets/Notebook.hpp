@@ -30,6 +30,7 @@ class DrawnButton;
 class NotebookTab;
 class SplitContainer;
 class Split;
+class SvgButton;
 
 using TabVisibilityFilter = std::function<bool(const NotebookTab *)>;
 
@@ -112,6 +113,8 @@ public:
     virtual void addNotebookActionsToMenu(QMenu *menu);
 
     void refresh();
+    void setWorkspaceBanner(QWidget *banner);
+    SvgButton *addWorkspaceNotificationButton();
 
 protected:
     bool getShowTabs() const;
@@ -185,6 +188,7 @@ private:
 
     void performHorizontalLayout(const LayoutContext &ctx, bool animated);
     void performVerticalLayout(const LayoutContext &ctx, bool animated);
+    void layoutWorkspace(QRect bounds);
 
     void showTabVisibilityInfoPopup();
 
@@ -204,6 +208,7 @@ private:
     QList<Item> items_;
     QMenu *menu_ = nullptr;
     QWidget *selectedPage_ = nullptr;
+    QWidget *workspaceBanner_ = nullptr;
 
     TabHistory tabHistory_;
 

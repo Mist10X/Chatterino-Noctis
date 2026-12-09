@@ -896,6 +896,38 @@ void Notebook::showTabVisibilityInfoPopup()
     }
 }
 
+void Notebook::setWorkspaceBanner(QWidget *banner)
+{
+    Q_ASSERT(banner == nullptr || banner->parentWidget() == this);
+    this->workspaceBanner_ = banner;
+    this->refresh();
+}
+
+SvgButton *Notebook::addWorkspaceNotificationButton()
+{
+    return this->addCustomButton<SvgButton>(
+        SvgButton::Src{.dark = ":/settings/topic-notifications.svg", .light = {}});
+}
+
+void Notebook::layoutWorkspace(QRect bounds)
+{
+    if (this->workspaceBanner_ && !this->workspaceBanner_->isHidden())
+    {
+        auto *banner = this->workspaceBanner_;
+        const int preferredHeight = banner->hasHeightForWidth()
+            ? banner->heightForWidth(bounds.width()) : banner->sizeHint().height();
+        const int height = std::clamp(preferredHeight, 0, std::max(0, bounds.height()));
+        banner->setGeometry(bounds.x(), bounds.y(), bounds.width(), height);
+        banner->raise();
+        bounds.setTop(bounds.top() + height);
+    }
+    if (this->selectedPage_)
+    {
+        this->selectedPage_->setGeometry(bounds);
+        this->selectedPage_->raise();
+    }
+}
+
 void Notebook::refresh()
 {
     if (this->refreshPaused_)
@@ -1140,12 +1172,7 @@ void Notebook::performHorizontalLayout(const LayoutContext &ctx, bool animated)
         }
 
         // set page bounds
-        if (this->selectedPage_ != nullptr)
-        {
-            this->selectedPage_->move(0, 0);
-            this->selectedPage_->resize(this->width(), tabsStart);
-            this->selectedPage_->raise();
-        }
+        this->layoutWorkspace({0, 0, this->width(), tabsStart});
     }
     else
     {
@@ -1161,12 +1188,7 @@ void Notebook::performHorizontalLayout(const LayoutContext &ctx, bool animated)
         y += int(2 * ctx.scale);
 
         // set page bounds
-        if (this->selectedPage_ != nullptr)
-        {
-            this->selectedPage_->move(0, y);
-            this->selectedPage_->resize(this->width(), this->height() - y);
-            this->selectedPage_->raise();
-        }
+        this->layoutWorkspace({0, y, this->width(), this->height() - y});
     }
 }
 
@@ -1330,12 +1352,7 @@ void Notebook::performVerticalLayout(const LayoutContext &ctx, bool animated)
         }
 
         // set page bounds
-        if (this->selectedPage_ != nullptr)
-        {
-            this->selectedPage_->move(0, 0);
-            this->selectedPage_->resize(tabsStart, this->height());
-            this->selectedPage_->raise();
-        }
+        this->layoutWorkspace({0, 0, tabsStart, this->height()});
     }
     else
     {
@@ -1348,12 +1365,7 @@ void Notebook::performVerticalLayout(const LayoutContext &ctx, bool animated)
         }
 
         // set page bounds
-        if (this->selectedPage_ != nullptr)
-        {
-            this->selectedPage_->move(x, 0);
-            this->selectedPage_->resize(this->width() - x, this->height());
-            this->selectedPage_->raise();
-        }
+        this->layoutWorkspace({x, 0, this->width() - x, this->height()});
     }
 }
 

@@ -14,6 +14,10 @@
 #include "common/Version.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "common/network/PublicServerAccess.hpp"
+#    include "singletons/Paths.hpp"
+#    include "widgets/buttons/SvgButton.hpp"
+#    include "widgets/helper/PublicServerNoticeBanner.hpp"
+#    include <QDir>
 #    include <QPainter>
 #endif
 #include "controllers/accounts/AccountController.hpp"
@@ -243,6 +247,44 @@ void Window::addLayout()
 
     this->notebook_->setAllowUserTabManagement(true);
     this->notebook_->setShowAddButton(true);
+
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (this->type_ == WindowType::Main)
+    {
+        const auto dismissalPath = getApp()->getArgs().dontSaveSettings
+            ? QString{}
+            : QDir(getApp()->getPaths().miscDirectory)
+                .filePath(QStringLiteral("dismissed-server-notice"));
+        SvgButton *reopen = nullptr;
+        auto *banner = new PublicServerNoticeBanner(
+            this->notebook_, dismissalPath, [this](bool available) {
+                if (this->serverNoticeButton_)
+                    this->serverNoticeButton_->setVisible(available);
+                this->notebook_->refresh();
+            });
+        if (this->hasCustomWindowFrame())
+        {
+            reopen = this->addTitleBarButton<SvgButton>(
+                [banner] { banner->reopen(); },
+                SvgButton::Src{.dark = ":/settings/topic-notifications.svg", .light = {}});
+        }
+        else
+        {
+            reopen = this->notebook_->addWorkspaceNotificationButton();
+            QObject::connect(reopen, &SvgButton::leftClicked, banner,
+                             [banner] { banner->reopen(); });
+        }
+        this->serverNoticeButton_ = reopen;
+        reopen->setObjectName("NoctisReopenServerNotice");
+        reopen->setAccessibleName(uiText("Show Noctis Server notice"));
+        reopen->setToolTip(reopen->accessibleName());
+        reopen->hide();
+        this->notebook_->setWorkspaceBanner(banner);
+        const auto refresh = [banner] { banner->setNotice(noctis::publicServerNotice()); };
+        noctis::watchPublicServerNotice(banner, refresh);
+        refresh();
+    }
+#endif
 }
 
 void Window::addCustomTitlebarButtons()
