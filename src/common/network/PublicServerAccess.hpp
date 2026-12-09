@@ -54,12 +54,14 @@ struct PublicBanHistoryRow {
     std::optional<qint64> liftedAtMs;
     QString lastMessage;
     bool automod;
+    std::optional<qint64> banCount;
 };
 
 struct PublicBanHistoryPage {
     QString userId;
     QList<PublicBanHistoryRow> rows;
     QString nextCursor;
+    std::optional<qint64> totalBans;
 };
 
 using PublicBanHistoryCallback =
@@ -85,6 +87,7 @@ void requestPublicBanSummary(const QString &userId, QObject *caller,
 void requestPublicBanCounts(const QStringList &userIds, QObject *caller,
                             PublicBanCountsCallback callback);
 void requestPublicBanHistory(const QString &userId, QString cursor, QObject *caller,
-                             PublicBanHistoryCallback callback);
+                             PublicBanHistoryCallback callback,
+                             const QString &channel = {});
 
 }  // namespace chatterino::noctis

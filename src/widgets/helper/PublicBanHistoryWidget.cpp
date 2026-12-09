@@ -13,10 +13,12 @@
 #include <QDateTime>
 #include <QFontDatabase>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
 #include <QScrollArea>
+#include <QResizeEvent>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -46,6 +48,55 @@ void setOptionalText(QLabel *label, const QString &text)
         label->setText(text);
     label->setVisible(!text.isEmpty());
 }
+
+class ChannelBanHeading final : public QWidget
+{
+public:
+    ChannelBanHeading(QLabel *channel, ChannelAvatarLabel *avatar, QToolButton *count,
+                      QWidget *parent)
+        : QWidget(parent)
+        , channel_(channel)
+        , avatar_(avatar)
+        , count_(count)
+        , layout_(new QGridLayout(this))
+    {
+        this->setObjectName("UsercardBanChannelHeading");
+        this->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        this->layout_->setContentsMargins(0, 0, 0, 0);
+        this->layout_->setHorizontalSpacing(5);
+        this->layout_->setVerticalSpacing(2);
+        this->layout_->setColumnStretch(1, 1);
+        this->layout_->addWidget(avatar, 0, 0, Qt::AlignTop);
+        this->layout_->addWidget(channel, 0, 1);
+        if (count)
+            this->layout_->addWidget(count, 0, 2, Qt::AlignTop);
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QWidget::resizeEvent(event);
+        if (!this->count_)
+            return;
+        const int inlineWidth = this->avatar_->sizeHint().width() +
+            this->channel_->fontMetrics().horizontalAdvance(this->channel_->text()) +
+            this->count_->sizeHint().width() + 2 * this->layout_->horizontalSpacing();
+        const bool stacked = inlineWidth > event->size().width();
+        if (stacked == this->stacked_)
+            return;
+        this->stacked_ = stacked;
+        this->layout_->removeWidget(this->count_);
+        this->layout_->addWidget(this->count_, stacked ? 1 : 0, stacked ? 1 : 2,
+                                 Qt::AlignLeft | Qt::AlignTop);
+    }
+
+private:
+    QLabel *channel_;
+    ChannelAvatarLabel *avatar_;
+    QToolButton *count_;
+    QGridLayout *layout_;
+    bool stacked_ = false;
+};
 
 QString timestamp(qint64 atMs)
 {
@@ -119,6 +170,7 @@ PublicBanHistoryWidget::PublicBanHistoryWidget(QWidget *parent)
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     page->addWidget(scroll);
     auto *content = new QWidget;
     content->setObjectName("UsercardBanContent");
@@ -137,6 +189,8 @@ PublicBanHistoryWidget::PublicBanHistoryWidget(QWidget *parent)
     scroll->setWidget(content);
     auto *footer = new QHBoxLayout;
     footer->setContentsMargins(10, 5, 10, 8);
+    this->progress_ = wrappedLabel(this, "UsercardBanChannelProgress");
+    footer->addWidget(this->progress_, 1);
     this->moreButton_ = new QToolButton(this);
     this->moreButton_->setObjectName("UsercardMoreBanHistory");
     this->moreButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -179,6 +233,7 @@ void PublicBanHistoryWidget::updateTheme(bool light, float scale)
         "QToolButton#UsercardMoreBanHistory:disabled { color: %3; }"
         "QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 0; border: 0; }"
         "QScrollBar::handle:vertical { background: %9; min-height: 24px; border-radius: 3px; }"
+        "QScrollBar::handle:vertical:disabled { background: transparent; }"
         "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }")
         .arg(colors.messages, colors.foreground, colors.muted, unresolved, resolved,
@@ -188,7 +243,14 @@ void PublicBanHistoryWidget::updateTheme(bool light, float scale)
         label->setFont(compact);
     for (auto *label : this->findChildren<QLabel *>("BanAutoModContext"))
         styleBanAutoModContext(label, light);
-    this->moreButton_->setFont(compact);
+    for (auto *button : this->findChildren<QToolButton *>())
+    {
+        button->setFont(compact);
+        if (auto *chip = dynamic_cast<ChannelBanButton *>(button))
+            chip->updatePalette(light);
+    }
+    for (auto *panel : this->findChildren<QWidget *>("ChannelBanTimeline"))
+        styleChannelBanTimeline(panel, light);
     for (auto *icon : this->findChildren<QLabel *>("UsercardBanIcon"))
         setBanIcon(icon, light, scale);
 }
@@ -207,6 +269,7 @@ void PublicBanHistoryWidget::clearRows()
         delete item;
     }
     this->setPageStatus({});
+    setOptionalText(this->progress_, {});
     this->setMore({}, false);
 }
 
@@ -225,6 +288,11 @@ void PublicBanHistoryWidget::setMore(const QString &text, bool enabled)
     this->moreButton_->setText(text);
     this->moreButton_->setEnabled(enabled);
     this->moreButton_->setVisible(!text.isEmpty());
+}
+
+void PublicBanHistoryWidget::setChannelLoader(ChannelLoader loader)
+{
+    this->channelLoader_ = std::move(loader);
 }
 
 void PublicBanHistoryWidget::appendRows(
@@ -266,11 +334,17 @@ void PublicBanHistoryWidget::appendRows(
         channel->setFont(compact);
         auto *avatar = new ChannelAvatarLabel(channel, card);
         avatar->setChannel(ban.channel, loadAvatars);
-        auto *identity = new QHBoxLayout;
-        identity->setSpacing(5);
-        identity->addWidget(avatar, 0, Qt::AlignTop);
-        identity->addWidget(channel, 1);
-        body->addLayout(identity);
+        QToolButton *count = nullptr;
+        if (ban.banCount)
+        {
+            count = new ChannelBanButton(true, this->light_, card);
+            count->setObjectName("UsercardBanChannelCount");
+            count->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            count->setEnabled(bool(this->channelLoader_));
+            count->setFont(compact);
+            count->setText(uiText("Channel bans: %1").arg(*ban.banCount));
+        }
+        body->addWidget(new ChannelBanHeading(channel, avatar, count, card));
 
         if (ban.automod)
         {
@@ -308,8 +382,18 @@ void PublicBanHistoryWidget::appendRows(
             status->setText(details);
             body->addWidget(status);
         }
+        if (count && this->channelLoader_)
+        {
+            addChannelBanTimeline(count, body,
+                [this, name = ban.channel](QJsonValue cursor, QObject *caller,
+                                           ChannelBanTimelineReply done) {
+                    this->channelLoader_(name, cursor, caller, std::move(done));
+                }, this->light_);
+        }
         this->rows_->addWidget(card);
     }
+    setOptionalText(this->progress_, this->rows_->count()
+        ? uiText("Channels shown: %1").arg(this->rows_->count()) : QString{});
 }
 
 }  // namespace chatterino

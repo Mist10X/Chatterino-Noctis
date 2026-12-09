@@ -2764,6 +2764,43 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
 #ifdef NOCTIS_PUBLIC_RELAY
     auto *banPage = new PublicBanHistoryWidget(this->ui_.contentTabs);
     this->ui_.banSummaryPage = banPage;
+    if (!this->offlinePreview_)
+    {
+        banPage->setChannelLoader([this](const QString &channel, QJsonValue cursor,
+                                          QObject *caller, ChannelBanTimelineReply done) {
+            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+            const auto generation = this->banSummaryGeneration_;
+            if (!account || !this->isCurrentPublicBanHistory(generation, account->getUserId()))
+            {
+                done(std::nullopt);
+                return;
+            }
+            noctis::requestPublicBanHistory(this->userId_, cursor.toString(), caller,
+                [this, generation, accountId = account->getUserId(), done = std::move(done)](
+                    std::optional<noctis::PublicBanHistoryPage> result) {
+                    if (!result || !this->isCurrentPublicBanHistory(generation, accountId))
+                    {
+                        done(std::nullopt);
+                        return;
+                    }
+                    using Status = noctis::PublicBanHistoryStatus;
+                    ChannelBanTimelinePage page;
+                    if (!result->nextCursor.isEmpty())
+                        page.next = result->nextCursor;
+                    for (const auto &ban : result->rows)
+                    {
+                        const auto date = QDateTime::fromMSecsSinceEpoch(ban.atMs)
+                                              .toString(QStringLiteral("dd.MM.yyyy HH:mm"));
+                        const auto status = ban.status == Status::Unresolved ? uiText("Ban")
+                            : ban.status == Status::Superseded ? uiText("Ban replaced")
+                                                              : uiText("Ban lifted");
+                        page.events.append({date, status, ban.lastMessage,
+                                               ban.status != Status::Unresolved, ban.automod});
+                    }
+                    done(std::move(page));
+                }, channel);
+        });
+    }
     QObject::connect(banPage->moreButton(), &QToolButton::clicked, this,
                      &UserInfoPopup::requestMorePublicBanHistory);
     const auto banTab = this->ui_.contentTabs->addTab(banPage, uiText("Bans"));
@@ -6227,6 +6264,7 @@ void UserInfoPopup::setPublicBanCount(std::optional<qint64> count)
 
 void UserInfoPopup::clearPublicBanCount()
 {
+    this->publicBanHistoryCount_.reset();
     this->setPublicBanCount({});
 }
 
@@ -6239,6 +6277,11 @@ void UserInfoPopup::refreshPublicBanCount()
 {
     if (!this->ui_.banSummaryPage->isVisible() || this->offlinePreview_)
         return;
+    if (this->publicBanHistoryCount_)
+    {
+        this->setPublicBanCount(this->publicBanHistoryCount_);
+        return;
+    }
     auto &markers = publicBanMarkers();
     this->setPublicBanCount(markers.updateSession() && !this->userName_.isEmpty()
         ? markers.requestCount(this->userId_) : std::nullopt);
@@ -6253,6 +6296,7 @@ void UserInfoPopup::clearPublicBanSummary()
     this->banHistoryLoaded_ = false;
     this->banHistoryLoading_ = false;
     this->banHistoryRestart_ = false;
+    this->publicBanHistoryCount_.reset();
     this->ui_.banSummaryPage->clear();
 }
 
@@ -6343,6 +6387,9 @@ void UserInfoPopup::requestMorePublicBanHistory()
             const bool empty = (!this->banHistoryLoaded_ || replacing) && page->rows.isEmpty();
             if (replacing)
                 this->ui_.banSummaryPage->clearRows();
+            this->publicBanHistoryCount_ = page->totalBans;
+            if (page->totalBans)
+                this->setPublicBanCount(page->totalBans);
             this->banHistoryLoaded_ = true;
             this->banHistoryRestart_ = false;
             this->banHistoryCursor_ = std::move(page->nextCursor);
@@ -6351,7 +6398,7 @@ void UserInfoPopup::requestMorePublicBanHistory()
                 publicBanMarkers().markReviewed(this->userId_);
             this->ui_.banSummaryPage->setPageStatus(empty ? uiText("No recorded bans.") : QString{});
             this->ui_.banSummaryPage->setMore(
-                this->banHistoryCursor_.isEmpty() ? QString{} : uiText("Show more bans"), true);
+                this->banHistoryCursor_.isEmpty() ? QString{} : uiText("Show more channels"), true);
         });
 }
 #endif

@@ -306,14 +306,14 @@ public:
     }
 
     void requestBanHistory(const QString &targetId, QString cursor, QObject *caller,
-                           PublicBanHistoryCallback callback)
+                           PublicBanHistoryCallback callback, const QString &channel)
     {
-        const auto readPage = [cursor](const QJsonObject &response,
+        const auto readPage = [cursor, channel](const QJsonObject &response,
                                        const QString &userId, qint64 nowMs) {
-            return ban_history::readPage(response, userId, cursor, nowMs);
+            return ban_history::readPage(response, userId, cursor, nowMs, channel);
         };
         this->requestBanData(targetId, std::move(cursor), caller, std::move(callback),
-                             readPage);
+                             readPage, channel);
     }
 
     void requestBanCounts(const QStringList &userIds, QObject *caller,
@@ -344,10 +344,11 @@ private:
     void requestBanData(const QString &targetId, std::optional<QString> cursor,
                         QObject *caller,
                         std::function<void(std::optional<Result>)> callback,
-                        ReadResponse readResponse)
+                        ReadResponse readResponse, const QString &channel = {})
     {
         if (!ban_summary::validUserId(targetId) ||
-            (cursor && !ban_history::validCursor(*cursor)))
+            (cursor && !ban_history::validCursor(*cursor)) ||
+            (!channel.isEmpty() && !ban_history::validChannel(channel)))
         {
             callback(std::nullopt);
             return;
@@ -358,14 +359,14 @@ private:
                    : QStringLiteral("/client/ban-summary"),
             cursor ? ban_history::MaxReplyBytes : ban_summary::MaxReplyBytes,
             caller, std::move(callback),
-            [targetId, cursor](QByteArrayView clientId) {
-                return cursor ? ban_history::targetBody(clientId, targetId, *cursor)
+            [targetId, cursor, channel](QByteArrayView clientId) {
+                return cursor ? ban_history::targetBody(clientId, targetId, *cursor, channel)
                               : ban_summary::targetBody(clientId, targetId);
             },
-            [targetId, cursor](QByteArrayView keyHash, QByteArrayView clientId,
+            [targetId, cursor, channel](QByteArrayView keyHash, QByteArrayView clientId,
                                QByteArrayView nonce) {
                 return cursor
-                    ? ban_history::proofBody(keyHash, clientId, targetId, *cursor, nonce)
+                    ? ban_history::proofBody(keyHash, clientId, targetId, *cursor, nonce, channel)
                     : ban_summary::proofBody(keyHash, clientId, targetId, nonce);
             },
             [targetId, readResponse = std::move(readResponse)](
@@ -457,8 +458,10 @@ private:
                               const QJsonObject &body, int maxReplyBytes,
                               QObject *caller)
     {
-        const auto request = ban_summary::makeRequest(
-            publicServerUrl(route, path), PublicStatusTimeoutMs);
+        const auto url = publicServerUrl(route, path);
+        const auto request = path == QStringLiteral("/client/ban-history")
+            ? ban_history::makeRequest(url, PublicStatusTimeoutMs, body.contains("channel"))
+            : ban_summary::makeRequest(url, PublicStatusTimeoutMs);
 
         auto *reply = this->manager_.post(
             request, QJsonDocument(body).toJson(QJsonDocument::Compact));
@@ -807,7 +810,7 @@ void requestPublicBanSummary(const QString &userId, QObject *caller,
 }
 
 void requestPublicBanHistory(const QString &userId, QString cursor, QObject *caller,
-                             PublicBanHistoryCallback callback)
+                             PublicBanHistoryCallback callback, const QString &channel)
 {
     if (!caller || !callback)
         return;
@@ -816,7 +819,7 @@ void requestPublicBanHistory(const QString &userId, QString cursor, QObject *cal
         callback(std::nullopt);
         return;
     }
-    controller->requestBanHistory(userId, std::move(cursor), caller, std::move(callback));
+    controller->requestBanHistory(userId, std::move(cursor), caller, std::move(callback), channel);
 }
 
 void requestPublicBanCounts(const QStringList &userIds, QObject *caller,

@@ -1,4 +1,5 @@
 {
+  "Show older bans": "Показать более ранние баны",
   "For an emote, enter its code and choose Whole word and Delete message.": "Укажите код смайлика и выберите «Отдельное слово» и «Удалить сообщение».",
   "Filter word rules by group": "Отфильтровать правила по группе",
   "Groups": "Группы",
@@ -1113,6 +1114,9 @@
   "Reload ban history": "Обновить историю банов",
   "No recorded bans.": "Банов не найдено.",
   "Show more bans": "Показать ещё баны",
+  "Show more channels": "Ещё каналы",
+  "Channels shown: %1": "Показано каналов: %1",
+  "Channel bans: %1": "Банов: %1",
   "Available after approval. May be unavailable during server outages.": "Откроется после одобрения. При сбое сервера поиск банов может быть недоступен.",
   "You need server approval and Twitch moderation rights. After approval, auto-replies keep working during server outages.": "Нужны разрешение сервера и права модератора Twitch. При сбое автоответы продолжают работать.",
   "If you disconnect in settings or lose access, you need server approval again.": "После отключения в настройках или отзыва доступа понадобится новое разрешение.",

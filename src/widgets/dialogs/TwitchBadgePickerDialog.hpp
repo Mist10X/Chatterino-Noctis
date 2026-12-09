@@ -34,6 +34,7 @@ class SvgButton;
 class Button;
 class TwitchAccount;
 class TwitchChannel;
+class UsercardResizeGrip;
 
 struct EventBadge {
     QString id;
@@ -93,7 +94,7 @@ private:
     void updatePreview();
     [[nodiscard]] QString resolveSelfDisplayName(const TwitchAccount &user) const;
     [[nodiscard]] MessagePtr buildPreviewMessage() const;
-    void applyPreviewDialogWidth(int contentPixelWidth);
+    void resizePreview();
     [[nodiscard]] int badgeGridColumns() const;
 
     std::shared_ptr<TwitchChannel> channel_;
@@ -116,6 +117,9 @@ private:
     QLabel *statusLabel_{};
     QWidget *previewWidget_{};
     MessageView *previewView_{};
+    UsercardResizeGrip *resizeGrip_{};
+    int previewContentWidth_ = 0;
+    bool manuallyResized_ = false;
 
     View view_ = View::GlobalBadges;
     GqlChatSettingsBadges badges_;

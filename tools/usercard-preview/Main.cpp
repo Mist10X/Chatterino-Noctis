@@ -124,6 +124,7 @@
 #include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QPlainTextEdit>
+#include <QResizeEvent>
 #include <QTableWidget>
 #include <QLabel>
 #include <QMenu>
@@ -137,6 +138,7 @@
 #include <QVBoxLayout>
 #include <QSaveFile>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSplitter>
@@ -163,6 +165,345 @@
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
 namespace chatterino {
 #ifdef NOCTIS_PUBLIC_RELAY
+class BanTimelineMotionTrace final : public QObject
+{
+public:
+    BanTimelineMotionTrace(QWidget &popup, ChannelBanTimelineViewport &panel, QWidget &chip,
+                           QScrollArea &scroll)
+        : popup_(popup)
+        , panel_(panel)
+        , chip_(chip)
+        , viewport_(*scroll.viewport())
+        , scrollbar_(*scroll.verticalScrollBar())
+        , initialGeometry_(popup.geometry())
+        , initialFrame_(popup.frameGeometry())
+        , initialChipY_(chip.mapTo(&this->viewport_, QPoint()).y())
+        , minimumChipY_(this->initialChipY_)
+        , maximumChipY_(this->initialChipY_)
+        , paintedMinimumY_(this->initialChipY_)
+        , paintedMaximumY_(this->initialChipY_)
+    {
+        this->popup_.installEventFilter(this);
+        this->panel_.installEventFilter(this);
+        this->viewport_.installEventFilter(this);
+        this->chip_.installEventFilter(this);
+        scroll.widget()->installEventFilter(this);
+        connect(&this->scrollbar_, &QScrollBar::valueChanged, this, [this] {
+            this->checkChipPosition();
+        });
+        this->startPhase(QStringLiteral("loading"));
+    }
+
+    void startPhase(QString name, bool opening = false)
+    {
+        if (!this->phaseName_.isEmpty())
+            this->phases_.append(this->phaseMetrics());
+        this->phaseName_ = std::move(name);
+        this->phaseStartY_ = this->chipY();
+        this->phaseMinimumY_ = this->phaseStartY_;
+        this->phaseMaximumY_ = this->phaseStartY_;
+        this->phaseStartScroll_ = this->scrollbar_.value();
+        this->phaseStartRange_ = this->scrollbar_.maximum();
+        this->phasePaintCount_ = 0;
+        this->phasePaintedMinY_ = this->phaseStartY_;
+        this->phasePaintedMaxY_ = this->phaseStartY_;
+        this->heights_ = {this->shownHeight()};
+        this->lastRawHeight_ = this->panel_.height();
+        this->largestStep_ = 0;
+        this->committedHiddenExtent_ = false;
+        this->opening_ = opening;
+        this->overlay_.clear();
+        this->openingPaintTimes_.clear();
+        this->timerTicks_.clear();
+        this->overlayPaints_.clear();
+        this->stableOpeningGeometry_ = true;
+        this->openingClock_.start();
+    }
+
+    int shownHeight() const
+    {
+        return this->clipHeight(this->panel_.displayedHeight());
+    }
+
+    bool observeOpeningOverlay()
+    {
+        const auto overlays = this->viewport_.findChildren<QWidget *>(
+            QStringLiteral("ChannelBanOpeningOverlay"), Qt::FindDirectChildrenOnly);
+        const auto visible = std::find_if(overlays.begin(), overlays.end(), [](const auto *overlay) {
+            return overlay->isVisible();
+        });
+        if (visible == overlays.end())
+            return false;
+        this->overlay_ = *visible;
+        this->openingGeometry_ = this->panel_.geometry();
+        this->openingRange_ = this->scrollbar_.maximum();
+        this->overlay_->installEventFilter(this);
+        if (auto *timer = this->overlay_->findChild<QTimer *>(Qt::FindDirectChildrenOnly))
+            timer->installEventFilter(this);
+#ifdef Q_OS_WIN
+        if (auto *notifier = this->overlay_->findChild<QWinEventNotifier *>(Qt::FindDirectChildrenOnly))
+            notifier->installEventFilter(this);
+#endif
+        return true;
+    }
+
+    void sampleSettledHeight()
+    {
+        this->sampleHeight(this->shownHeight());
+    }
+
+    QPixmap grabPresentation()
+    {
+        const QScopedValueRollback guard(this->grabbing_, true);
+        return this->popup_.grab();
+    }
+
+    bool atStartHeight() const
+    {
+        return this->heights_.size() == 1 && this->shownHeight() == this->heights_.front();
+    }
+
+    bool grewSmoothly() const
+    {
+        return this->heights_.size() >= 4 && this->largestStep_ <= MaxVisibleStep &&
+               std::is_sorted(this->heights_.begin(), this->heights_.end());
+    }
+
+    bool shrankSmoothly() const
+    {
+        return this->heights_.size() >= 4 && this->largestStep_ <= MaxVisibleStep &&
+               std::is_sorted(this->heights_.rbegin(), this->heights_.rend());
+    }
+
+    int largestVisibleStep() const
+    {
+        return this->largestStep_;
+    }
+
+    bool committedHiddenExtent() const
+    {
+        return this->committedHiddenExtent_;
+    }
+
+    bool openingWithoutReflow() const
+    {
+        return this->openingPaintTimes_.size() >= 4 && this->stableOpeningGeometry_;
+    }
+
+    bool pacedOpening() const
+    {
+        return this->openingPaintTimes_.size() >= 14 &&
+               this->medianOpeningGapMs() < 25 && this->maxOpeningGapMs() < 100;
+    }
+
+    QJsonObject openingMetrics() const
+    {
+        return {{"paintedFrames", this->openingPaintTimes_.size()},
+                {"medianPaintGapMs", this->medianOpeningGapMs()},
+                {"maxPaintGapMs", this->maxOpeningGapMs()},
+                {"constantLayout", this->stableOpeningGeometry_},
+                {"timerTicks", this->timerTicks_.size()},
+                {"rawOverlayPaints", this->overlayPaints_.size()},
+                {"medianTimerMs", medianGapMs(this->timerTicks_)},
+                {"medianRawPaintMs", medianGapMs(this->overlayPaints_)}};
+    }
+
+    bool stationaryChip() const
+    {
+        return this->paintCount_ > 0 && this->paintedMinimumY_ == this->initialChipY_ &&
+               this->paintedMaximumY_ == this->initialChipY_ && this->chipY() == this->initialChipY_;
+    }
+
+    QJsonObject anchorMetrics() const
+    {
+        auto phases = this->phases_;
+        phases.append(this->phaseMetrics());
+        const int endY = this->chipY();
+        return {{"initialY", this->initialChipY_}, {"finalY", endY},
+                {"minY", std::min(this->minimumChipY_, endY)},
+                {"maxY", std::max(this->maximumChipY_, endY)},
+                {"paintedMinY", this->paintedMinimumY_}, {"paintedMaxY", this->paintedMaximumY_},
+                {"paints", this->paintCount_},
+                {"viewportHeight", this->viewport_.height()}, {"phases", std::move(phases)}};
+    }
+
+    bool stationaryPopup() const
+    {
+        return !this->popupChanged_ && this->popup_.geometry() == this->initialGeometry_ &&
+               this->popup_.frameGeometry() == this->initialFrame_;
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (this->opening_ && this->overlay_ && watched->parent() == this->overlay_.data() &&
+            (event->type() == QEvent::Timer || event->type() == QEvent::WinEventAct))
+            this->timerTicks_.append(this->openingClock_.nsecsElapsed());
+        if (event->type() == QEvent::Paint && !this->grabbing_ && watched != &this->popup_ &&
+            (!this->opening_ || watched == this->overlay_.data()))
+        {
+            const int y = this->chipY();
+            this->paintedMinimumY_ = this->paintCount_ ? std::min(this->paintedMinimumY_, y) : y;
+            this->paintedMaximumY_ = this->paintCount_ ? std::max(this->paintedMaximumY_, y) : y;
+            this->phasePaintedMinY_ = this->phasePaintCount_ ? std::min(this->phasePaintedMinY_, y) : y;
+            this->phasePaintedMaxY_ = this->phasePaintCount_ ? std::max(this->phasePaintedMaxY_, y) : y;
+            ++this->paintCount_;
+            ++this->phasePaintCount_;
+            if (this->opening_)
+            {
+                this->overlayPaints_.append(this->openingClock_.nsecsElapsed());
+                this->stableOpeningGeometry_ &= this->panel_.geometry() == this->openingGeometry_ &&
+                                                this->scrollbar_.maximum() == this->openingRange_;
+                // This event precedes the overlay's paintEvent; displayedHeight
+                // reports the preceding completed presentation, not a timer tick.
+                if (this->sampleHeight(this->shownHeight()))
+                    this->openingPaintTimes_.append(this->openingClock_.nsecsElapsed());
+            }
+        }
+        else if (watched == &this->popup_ &&
+            (event->type() == QEvent::Move || event->type() == QEvent::Resize))
+        {
+            this->popupChanged_ = true;
+        }
+        else if (watched == &this->panel_ && event->type() == QEvent::Resize)
+        {
+            this->checkChipPosition();
+            const int rawHeight = static_cast<QResizeEvent *>(event)->size().height();
+            // Opening prepares the live geometry before painting the
+            // transition. The overlay, not this resize, is the next frame.
+            if (!this->opening_)
+            {
+                const int height = this->shownHeight();
+                if (std::abs(rawHeight - this->lastRawHeight_) > this->viewport_.height() &&
+                    std::abs(height - this->heights_.back()) <= 1)
+                {
+                    this->committedHiddenExtent_ = true;
+                }
+                this->sampleHeight(height);
+            }
+            this->lastRawHeight_ = rawHeight;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    static constexpr int MaxVisibleStep = 65;
+
+    int clipHeight(int extent) const
+    {
+        const int top = this->panel_.mapTo(&this->viewport_, QPoint()).y();
+        const int bottom = std::min(this->viewport_.height(), top + extent);
+        return std::max(0, bottom - std::max(0, top));
+    }
+
+    bool sampleHeight(int height)
+    {
+        const int step = std::abs(height - this->heights_.back());
+        this->largestStep_ = std::max(this->largestStep_, step);
+        if (step == 0)
+            return false;
+        this->heights_.append(height);
+        return true;
+    }
+
+    QList<qint64> openingGaps() const
+    {
+        QList<qint64> gaps;
+        for (qsizetype i = 1; i < this->openingPaintTimes_.size(); ++i)
+            gaps.append(this->openingPaintTimes_[i] - this->openingPaintTimes_[i - 1]);
+        return gaps;
+    }
+
+    static qreal medianGapMs(const QList<qint64> &samples)
+    {
+        QList<qint64> gaps;
+        for (qsizetype i = 1; i < samples.size(); ++i)
+            gaps.append(samples[i] - samples[i - 1]);
+        if (gaps.isEmpty())
+            return 0;
+        std::sort(gaps.begin(), gaps.end());
+        return gaps[gaps.size() / 2] / 1e6;
+    }
+
+    qreal medianOpeningGapMs() const
+    {
+        return medianGapMs(this->openingPaintTimes_);
+    }
+
+    qreal maxOpeningGapMs() const
+    {
+        const auto gaps = this->openingGaps();
+        return gaps.isEmpty() ? 0 : *std::max_element(gaps.begin(), gaps.end()) / 1e6;
+    }
+
+    void checkChipPosition()
+    {
+        const int y = this->chipY();
+        this->minimumChipY_ = std::min(this->minimumChipY_, y);
+        this->maximumChipY_ = std::max(this->maximumChipY_, y);
+        this->phaseMinimumY_ = std::min(this->phaseMinimumY_, y);
+        this->phaseMaximumY_ = std::max(this->phaseMaximumY_, y);
+    }
+
+    int chipY() const
+    {
+        return this->chip_.mapTo(&this->viewport_, QPoint()).y();
+    }
+
+    QJsonObject phaseMetrics() const
+    {
+        const int endY = this->chipY();
+        return {{"phase", this->phaseName_},
+                {"startY", this->phaseStartY_}, {"endY", endY},
+                {"minY", std::min(this->phaseMinimumY_, endY)},
+                {"maxY", std::max(this->phaseMaximumY_, endY)},
+                {"paintedMinY", this->phasePaintedMinY_}, {"paintedMaxY", this->phasePaintedMaxY_},
+                {"paints", this->phasePaintCount_},
+                {"opening", this->openingMetrics()},
+                {"scrollStart", this->phaseStartScroll_}, {"scrollEnd", this->scrollbar_.value()},
+                {"rangeStart", this->phaseStartRange_}, {"rangeEnd", this->scrollbar_.maximum()}};
+    }
+
+    QWidget &popup_;
+    ChannelBanTimelineViewport &panel_;
+    QWidget &chip_;
+    QWidget &viewport_;
+    QScrollBar &scrollbar_;
+    QRect initialGeometry_;
+    QRect initialFrame_;
+    int initialChipY_;
+    int minimumChipY_;
+    int maximumChipY_;
+    int paintedMinimumY_;
+    int paintedMaximumY_;
+    int paintCount_ = 0;
+    QString phaseName_;
+    QJsonArray phases_;
+    int phaseStartY_ = 0;
+    int phaseMinimumY_ = 0;
+    int phaseMaximumY_ = 0;
+    int phaseStartScroll_ = 0;
+    int phaseStartRange_ = 0;
+    int phasePaintCount_ = 0;
+    int phasePaintedMinY_ = 0;
+    int phasePaintedMaxY_ = 0;
+    QList<int> heights_;
+    int lastRawHeight_ = 0;
+    int largestStep_ = 0;
+    bool committedHiddenExtent_ = false;
+    bool opening_ = false;
+    QPointer<QWidget> overlay_;
+    QElapsedTimer openingClock_;
+    QList<qint64> openingPaintTimes_;
+    QList<qint64> timerTicks_;
+    QList<qint64> overlayPaints_;
+    QRect openingGeometry_;
+    int openingRange_ = 0;
+    bool stableOpeningGeometry_ = true;
+    bool grabbing_ = false;
+    bool popupChanged_ = false;
+};
+
 struct PublicBanMarkersTestAccess {
     static bool resolvedHistoryHidesBadge()
     {
@@ -600,8 +941,51 @@ struct BadgePickerPreviewCheck {
             dialog->grab().save(path + ".event.png");
             std::fprintf(stderr, "picker: rounded=%d hover=%d closed=%d animation=%d/%d translated=%d font=%d event=%d tab=%d/%d 32-price-labels-fit=%d columns=%d\n",
                          rounded, shown, previewClosed, applying, applied, translated, fontMatches, eventTranslated, tabAnimation, finished, priceFits, dialog->badgeGridColumns());
+            const auto drag = [&](QPoint edge, QPoint delta) {
+                auto *grip = dialog->childAt(edge);
+                if (grip != dialog->resizeGrip_)
+                    return false;
+                const auto global = grip->mapToGlobal(edge);
+                QMouseEvent press(QEvent::MouseButtonPress, edge, global,
+                                  Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(grip, &press);
+                QMouseEvent move(QEvent::MouseMove, edge + delta, global + delta,
+                                 Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(grip, &move);
+                QMouseEvent release(QEvent::MouseButtonRelease, edge + delta, global + delta,
+                                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(grip, &release);
+                owntimeout::pump(70);
+                return true;
+            };
+            const auto initial = dialog->geometry();
+            const auto initialViewport = dialog->scrollArea_->viewport()->size();
+            const auto columns = dialog->badgeGridColumns();
+            const bool grabbed = drag(dialog->rect().bottomRight(), QPoint(155, 95));
+            const auto enlarged = dialog->geometry();
+            const auto enlargedViewport = dialog->scrollArea_->viewport()->size();
+            const bool expanded = grabbed && enlarged.topLeft() == initial.topLeft() &&
+                enlarged.width() > initial.width() && enlarged.height() > initial.height() &&
+                enlargedViewport.width() > initialViewport.width() &&
+                enlargedViewport.height() > initialViewport.height();
+            const bool reflowed = dialog->badgeGridColumns() > columns &&
+                dialog->lastBadgeGridColumns_ == dialog->badgeGridColumns();
+            if (expanded)
+                dialog->grab().save(path + ".expanded.png");
+            const bool grabbedTopLeft = drag(QPoint(2, 2), QPoint(300, 240));
+            const auto shrunk = dialog->geometry();
+            const auto closePoint = dialog->closeButton_->mapTo(dialog, dialog->closeButton_->rect().center());
+            const bool reduced = grabbedTopLeft && shrunk.bottomRight() == enlarged.bottomRight() &&
+                shrunk.width() < initial.width() && shrunk.height() < initial.height() &&
+                dialog->childAt(closePoint) == dialog->closeButton_;
+            dialog->switchView(TwitchBadgePickerDialog::View::GlobalBadges);
+            owntimeout::pump(200);
+            const bool keptSize = dialog->geometry() == shrunk && dialog->manuallyResized_;
+            std::fprintf(stderr, "picker resize: expanded=%d reflow=%d reduced=%d retained=%d\n",
+                         expanded, reflowed, reduced, keptSize);
             const bool ok = rounded && shown && previewClosed && applying && applied &&
-                translated && fontMatches && eventTranslated && priceFits && tabAnimation && finished;
+                translated && fontMatches && eventTranslated && priceFits && tabAnimation && finished &&
+                expanded && reflowed && reduced && keptSize;
             delete dialog.data();
             return ok;
         }
@@ -1514,21 +1898,39 @@ int main(int argc, char **argv)
         const auto now = QDateTime::currentMSecsSinceEpoch();
         using BanStatus = noctis::PublicBanHistoryStatus;
         history->setAccessStatus({});
+        QStringList channelRequests;
+        history->setChannelLoader([&](const QString &channel, QJsonValue cursor, QObject *,
+                                       ChannelBanTimelineReply done) {
+            channelRequests.append(channel);
+            const bool first = cursor.isNull();
+            ChannelBanTimelineEvent event{
+                QStringLiteral("08.12.2026 22:08"),
+                uiText(first ? "Ban" : "Ban lifted"),
+                first ? QStringLiteral("Last message saved before this ban.") : QStringLiteral("Earlier message."),
+                !first, false};
+            done(ChannelBanTimelinePage{{std::move(event)}, first ? QJsonValue("older") : QJsonValue{}});
+
+        });
         UserInfoPopupTestAccess::setBanCount(card, 0);
         check("A confirmed zero appears in the Bans heading",
               headerTitle->text() == uiText("Total bans: %1").arg(QStringLiteral("0")));
-        UserInfoPopupTestAccess::setBanCount(card, 11);
+        UserInfoPopupTestAccess::setBanCount(card, 60);
         history->appendRows({
-            {now, QStringLiteral("ban_channel"), BanStatus::Unresolved, {}, {}, false},
+            {now, QStringLiteral("ban_channel"), BanStatus::Unresolved, {}, {}, false, 45},
             {now - 1000, QStringLiteral("automod_channel"), BanStatus::Unbanned,
-             now, QStringLiteral("held text must stay hidden"), true},
+             now, QStringLiteral("held text must stay hidden"), true, 7},
         }, false);
-        history->setMore(uiText("Show more bans"), true);
+        history->setMore(uiText("Show more channels"), true);
         QApplication::processEvents();
         const auto rows = history->findChildren<QWidget *>("UsercardBanHistoryCard");
-        check("The exact count remains eleven when only two bans are displayed",
+        check("The exact total remains sixty when only two channel cards are displayed",
               rows.size() == 2 &&
-                  headerTitle->text() == uiText("Total bans: %1").arg(QStringLiteral("11")));
+                  headerTitle->text() == uiText("Total bans: %1").arg(QStringLiteral("60")));
+        const auto channelCounts = history->findChildren<QToolButton *>("UsercardBanChannelCount");
+        check("Each channel shows all of its bans including a resolved channel",
+              channelCounts.size() == 2 &&
+                  channelCounts[0]->text() == uiText("Channel bans: %1").arg(45) &&
+                  channelCounts[1]->text() == uiText("Channel bans: %1").arg(7));
         const auto messagesBefore = history->findChildren<QLabel *>("UsercardBanContext");
         const auto statuses = history->findChildren<QLabel *>("UsercardBanEnd");
         check("Ban cards show timestamps, channel avatars and distinct observed statuses",
@@ -1557,8 +1959,8 @@ int main(int argc, char **argv)
             card.grab().save(screenshot + QStringLiteral(".history.png"));
         const auto longContext = QStringLiteral("A public message with context. ").repeated(17).trimmed();
         history->appendRows({
-            {now - 2000, QStringLiteral("return_channel"), BanStatus::Returned, now,
-             longContext, false},
+            {now - 2000, QStringLiteral("long_channel_name_12345678"), BanStatus::Returned, now,
+             longContext, false, 5},
         }, false);
         QApplication::processEvents();
         const auto contexts = history->findChildren<QLabel *>("UsercardBanContext");
@@ -1572,9 +1974,15 @@ int main(int argc, char **argv)
         // ban to exercise scrolling separately from text wrapping.
         history->appendRows({
             {now - 3000, QStringLiteral("previous_channel"), BanStatus::Superseded,
-             now, QStringLiteral("Earlier public message"), false},
+             now, QStringLiteral("Earlier public message"), false, 3},
         }, false);
         QApplication::processEvents();
+        check("Four channel cards preserve a total of sixty and later-page channel counts",
+              history->findChildren<QWidget *>("UsercardBanHistoryCard").size() == 4 &&
+                  history->findChildren<QToolButton *>("UsercardBanChannelCount").size() == 4 &&
+                  headerTitle->text() == uiText("Total bans: %1").arg(60) &&
+                  history->findChild<QLabel *>("UsercardBanChannelProgress")->text() ==
+                      uiText("Channels shown: %1").arg(4));
         const auto badGeometry = [&] {
             QJsonArray bad;
             const auto allCards = history->findChildren<QWidget *>("UsercardBanHistoryCard");
@@ -1582,7 +1990,7 @@ int main(int argc, char **argv)
             {
                 for (const auto *label : row->findChildren<QLabel *>())
                 {
-                    if (label->text().isEmpty())
+                    if (!label->isVisibleTo(row) || label->text().isEmpty())
                         continue;
                     const int height = label->wordWrap()
                         ? label->heightForWidth(label->width())
@@ -1622,6 +2030,290 @@ int main(int argc, char **argv)
             if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
                 card.grab().save(screenshot + QStringLiteral(".overflow.png"));
         }
+        const auto originalSize = card.size();
+        card.resize(std::max(card.minimumWidth(), qRound(580.F * card.scale())), card.height());
+        const bool narrowFits = publiclogchecks::waitUntil([&] {
+            if (!badGeometry().isEmpty())
+                return false;
+            for (const auto *row : history->findChildren<QWidget *>("UsercardBanHistoryCard"))
+            {
+                const auto *channel = row->findChild<QLabel *>("UsercardBanChannel");
+                const auto *count = row->findChild<QToolButton *>("UsercardBanChannelCount");
+                if (!channel || !count ||
+                    channel->fontMetrics().horizontalAdvance(channel->text()) > channel->contentsRect().width() ||
+                    count->fontMetrics().horizontalAdvance(count->text()) > count->contentsRect().width())
+                    return false;
+                const QRect nameRect(channel->mapTo(row, QPoint{}), channel->size());
+                const QRect countRect(count->mapTo(row, QPoint{}), count->size());
+                if (nameRect.intersects(countRect))
+                    return false;
+            }
+            return true;
+        }, 500);
+        check("Narrow channel cards keep the full channel count and wrapped context readable",
+              narrowFits && history->findChildren<QToolButton *>("UsercardBanChannelCount").size() == 4);
+        if (rows.size() == 2 && channelCounts.size() == 2)
+        {
+            if (historyScroll)
+            {
+                historyScroll->verticalScrollBar()->setValue(
+                    rows[0]->mapTo(historyScroll->widget(), QPoint()).y());
+                QApplication::processEvents();
+            }
+            const auto cardSize = card.size();
+            channelCounts[0]->click();
+            auto *timeline = static_cast<ChannelBanTimelineViewport *>(
+                rows[0]->findChild<QWidget *>("ChannelBanTimeline"));
+            check("Opening starts a clipped reveal", timeline && timeline->displayedHeight() == 0);
+            check("Clicking the count loads the chosen channel in the same card",
+                  timeline && timeline->window() == &card &&
+                  channelRequests == QStringList{"ban_channel"} &&
+                  rows[1]->findChild<QWidget *>("ChannelBanTimeline")->isHidden());
+            if (timeline)
+            {
+                check("The first page finishes opening before requesting another page",
+                      publiclogchecks::waitUntil([&] { return !timeline->isAnimating(); }, 900));
+                timeline->findChild<QToolButton *>("ChannelBanTimelineMore")->click();
+                check("Older bans append inside the chosen channel",
+                      timeline->findChildren<QWidget *>("ChannelBanTimelineEvent").size() == 2 &&
+                      channelRequests == QStringList{"ban_channel", "ban_channel"});
+                const auto eventStates = timeline->findChildren<QLabel *>("ChannelBanTimelineState");
+                const auto eventMessages = timeline->findChildren<QLabel *>("ChannelBanTimelineMessage");
+                check("Events retain the message and distinguish a lifted ban",
+                      eventStates.size() == 2 && eventMessages.size() == 2 &&
+                      eventMessages[0]->text() == "Last message saved before this ban." &&
+                      eventMessages[1]->text() == "Earlier message." &&
+                      !eventStates[0]->property("resolved").toBool() &&
+                      eventStates[1]->property("resolved").toBool());
+                check("Expanded events fit inside the narrow channel card",
+                      publiclogchecks::waitUntil([&] {
+                          return timeline->isVisible() && timeline->height() >= 90 &&
+                                 !timeline->isAnimating() &&
+                                 timeline->height() == timeline->findChild<QWidget *>(
+                                     QString(), Qt::FindDirectChildrenOnly)->height() &&
+                                 badGeometry().isEmpty();
+                      }, 700));
+                if (historyScroll)
+                    historyScroll->ensureWidgetVisible(timeline, 0, 0);
+                QApplication::processEvents();
+                if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
+                    card.grab().save(screenshot + QStringLiteral(".timeline.png"));
+                channelCounts[0]->click();
+                check("The same count collapses the timeline without resizing the window",
+                      publiclogchecks::waitUntil([&] {
+                          return timeline->isHidden() && !timeline->isAnimating();
+                      }, 700) &&
+                      card.size() == cardSize);
+            }
+        }
+        if (historyScroll)
+            historyScroll->verticalScrollBar()->setValue(0);
+        QApplication::processEvents();
+        if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
+            card.grab().save(screenshot + QStringLiteral(".channels-narrow.png"));
+        {
+            card.resize(originalSize.width(),
+                        std::min(card.maximumHeight(), std::max(originalSize.height(),
+                                                                qRound(620.F * card.scale()))));
+            ChannelBanTimelineReply deferredPage;
+            history->setChannelLoader([&](const QString &, QJsonValue, QObject *,
+                                           ChannelBanTimelineReply done) {
+                deferredPage = std::move(done);
+            });
+            history->appendRows({
+                {now - 4000, QStringLiteral("tall_history"), BanStatus::Unresolved,
+                 {}, {}, false, 20},
+            }, false);
+            auto *tallRow = history->findChildren<QWidget *>("UsercardBanHistoryCard").back();
+            QList<noctis::PublicBanHistoryRow> following;
+            for (int i = 0; i < 10; ++i)
+            {
+                following.append({now - 5000 - i, QStringLiteral("history_tail_%1").arg(i),
+                                  BanStatus::Unresolved, {}, QStringLiteral("A following channel."),
+                                  false});
+            }
+            history->appendRows(following, false);
+            auto *count = tallRow->findChild<QToolButton *>("UsercardBanChannelCount");
+            auto *panel = static_cast<ChannelBanTimelineViewport *>(
+                tallRow->findChild<QWidget *>("ChannelBanTimeline"));
+            check("A realistic channel row has a disclosure and an inline panel", count && panel);
+            if (count && panel && historyScroll)
+            {
+                auto *viewport = historyScroll->viewport();
+                auto *scrollbar = historyScroll->verticalScrollBar();
+                owntimeout::pump(100);
+                scrollbar->setValue(tallRow->mapTo(historyScroll->widget(), QPoint()).y() - 8);
+                owntimeout::pump(70);
+                const int rowTop = tallRow->mapTo(viewport, QPoint()).y();
+                const int available = viewport->height() - rowTop - tallRow->height();
+                check("The tall history opens near the top of a populated viewport",
+                      rowTop >= 0 && rowTop < 40 && available > 100);
+                {
+                    auto metrics = checks.last().toObject();
+                    metrics["viewportHeight"] = viewport->height();
+                    metrics["rowTop"] = rowTop;
+                    metrics["rowHeight"] = tallRow->height();
+                    metrics["visibleSpaceBelow"] = available;
+                    metrics["scrollValue"] = scrollbar->value();
+                    metrics["scrollMaximum"] = scrollbar->maximum();
+                    checks.replace(checks.size() - 1, metrics);
+                }
+                BanTimelineMotionTrace motion(card, *panel, *count, *historyScroll);
+                const auto screenshot = parser.value(QStringLiteral("screenshot"));
+                QPixmap middleOfReveal;
+                count->click();
+                // Allow the loading state and its deferred layouts to settle
+                // before delivering a long page.
+                owntimeout::pump(360);
+                check("The first page can arrive after the loading panel settles", bool(deferredPage));
+                if (deferredPage)
+                {
+                    ChannelBanTimelinePage page;
+                    for (int i = 0; i < 20; ++i)
+                    {
+                        page.events.append({QStringLiteral("08.12.2026 22:%1").arg(i, 2, 10, QChar('0')),
+                                            uiText("Ban lifted"), longContext, true, false});
+                    }
+                    auto *content = panel->findChild<QWidget *>(QString(), Qt::FindDirectChildrenOnly);
+                    const auto fullyOpen = [panel, content] {
+                        return content && panel->isVisible() && panel->height() > 400 &&
+                               panel->height() == content->height() && !panel->isAnimating();
+                    };
+                    motion.startPhase(QStringLiteral("open"), true);
+                    QElapsedTimer revealTime;
+                    revealTime.start();
+                    deferredPage(std::move(page));
+                    const bool replyDidNotJump = motion.atStartHeight();
+                    const bool firstOverlay = motion.observeOpeningOverlay();
+                    const bool materializedAtStart = content && panel->height() == content->height() &&
+                                                     panel->height() > viewport->height();
+                    const bool opened = publiclogchecks::waitUntil(fullyOpen, 1800);
+                    motion.sampleSettledHeight();
+                    check("A delayed tall page reveals visible rows smoothly over more than 200 ms",
+                          firstOverlay && replyDidNotJump && opened && revealTime.elapsed() > 200 &&
+                          motion.grewSmoothly());
+                    {
+                        auto metrics = checks.last().toObject();
+                        metrics["largestVisibleStep"] = motion.largestVisibleStep();
+                        metrics["visibleExtent"] = motion.shownHeight();
+                        metrics["fullExtent"] = panel->height();
+                        metrics["opening"] = motion.openingMetrics();
+                        checks.replace(checks.size() - 1, metrics);
+                    }
+                    check("Opening commits the layout once and paints a smooth overlay",
+                          firstOverlay && materializedAtStart && motion.pacedOpening() &&
+                          motion.openingWithoutReflow());
+                    if (opened)
+                    {
+                        if (!screenshot.isEmpty())
+                            motion.grabPresentation().save(screenshot + QStringLiteral(".motion-open.png"));
+                        owntimeout::pump(60);
+                        const int shownHeight = motion.shownHeight();
+                        motion.startPhase(QStringLiteral("begin closing"));
+                        count->click();
+                        const bool collapseDidNotJump = motion.atStartHeight();
+                        const bool partlyClosed = publiclogchecks::waitUntil([&] {
+                            return motion.shownHeight() < shownHeight * 3 / 4 &&
+                                   motion.shownHeight() > 0;
+                        }, 1400);
+                        const bool smoothStartOfCollapse = motion.shrankSmoothly();
+                        check("Collapsing first trims the unseen tail with a stationary visible edge",
+                              collapseDidNotJump && motion.committedHiddenExtent());
+                        motion.startPhase(QStringLiteral("reverse to open"), true);
+                        count->click();
+                        const bool reversalDidNotJump = motion.atStartHeight();
+                        const bool reverseOverlay = motion.observeOpeningOverlay();
+                        const bool reopened = publiclogchecks::waitUntil(fullyOpen, 1800);
+                        motion.sampleSettledHeight();
+                        check("Reversing a partly collapsed history continues from its visible height",
+                              collapseDidNotJump && partlyClosed && smoothStartOfCollapse &&
+                              reversalDidNotJump && reverseOverlay && reopened &&
+                              motion.grewSmoothly() && motion.openingWithoutReflow());
+
+                        owntimeout::pump(60);
+                        motion.startPhase(QStringLiteral("close"));
+                        count->click();
+                        const bool restartDidNotJump = motion.atStartHeight();
+                        const auto fullyClosed = [panel] {
+                            return panel->isHidden() && !panel->isAnimating();
+                        };
+                        const bool closed = publiclogchecks::waitUntil(fullyClosed, 1800);
+                        check("A settled history closes monotonically", restartDidNotJump &&
+                              closed && motion.shrankSmoothly());
+
+                        motion.startPhase(QStringLiteral("interruptible reopen"), true);
+                        count->click();
+                        const bool interruptedStartDidNotJump = motion.atStartHeight();
+                        const bool interruptibleOverlay = motion.observeOpeningOverlay();
+                        const bool partlyOpen = publiclogchecks::waitUntil([&] {
+                            return panel->isAnimating() && motion.shownHeight() > shownHeight / 3 &&
+                                   motion.shownHeight() < shownHeight * 3 / 4;
+                        }, 1400);
+                        check("A cached opening can be observed while the reveal is running",
+                              interruptedStartDidNotJump && interruptibleOverlay && partlyOpen &&
+                              motion.openingWithoutReflow());
+                        if (partlyOpen && !screenshot.isEmpty())
+                            middleOfReveal = motion.grabPresentation();
+                        motion.startPhase(QStringLiteral("reverse to close"));
+                        count->click();
+                        const bool reverseCloseDidNotJump = motion.atStartHeight();
+                        const bool reversedClosed = publiclogchecks::waitUntil(fullyClosed, 1800);
+                        check("Reversing an opening overlay collapses from its visible edge",
+                              reverseCloseDidNotJump && reversedClosed && motion.shrankSmoothly());
+
+                        motion.startPhase(QStringLiteral("reopen"), true);
+                        count->click();
+                        const bool openDidNotJump = motion.atStartHeight();
+                        const bool restoredOverlay = motion.observeOpeningOverlay();
+                        const bool restored = publiclogchecks::waitUntil(fullyOpen, 1800);
+                        motion.sampleSettledHeight();
+                        check("Opening from the closed endpoint starts without a jump",
+                              openDidNotJump && restoredOverlay && restored &&
+                              motion.grewSmoothly() && motion.openingWithoutReflow());
+                    }
+                }
+                check("The selected channel stays anchored throughout reveal and collapse",
+                      motion.stationaryChip());
+                {
+                    auto metrics = checks.last().toObject();
+                    metrics["anchor"] = motion.anchorMetrics();
+                    checks.replace(checks.size() - 1, metrics);
+                }
+                check("The popup keeps its position and size through every animation frame",
+                      motion.stationaryPopup());
+                if (!middleOfReveal.isNull())
+                    middleOfReveal.save(screenshot + QStringLiteral(".motion-mid.png"));
+                const auto events = panel->findChildren<QWidget *>("ChannelBanTimelineEvent");
+                check("All twenty events remain in the history after the reveal", events.size() == 20);
+                if (events.size() == 20)
+                {
+                    auto *first = events.front();
+                    auto *title = first->findChild<QLabel *>("ChannelBanTimelineState");
+                    auto *message = first->findChild<QLabel *>("ChannelBanTimelineMessage");
+                    check("A wrapped ban message keeps the status and message near the top",
+                          title && message && title->mapTo(first, QPoint()).y() < 25 &&
+                          message->mapTo(first, QPoint()).y() < 55 &&
+                          message->height() > message->fontMetrics().height() * 2);
+                    auto *last = events.back();
+                    const auto previousScroll = scrollbar->value();
+                    historyScroll->ensureWidgetVisible(last, 0, 0);
+                    owntimeout::pump(70);
+                    check("The shared scroll area can reach the twentieth event",
+                          scrollbar->value() > previousScroll &&
+                          viewport->rect().intersects(QRect(last->mapTo(viewport, QPoint()),
+                                                            last->size())));
+                }
+            }
+            history->setChannelLoader({});
+        }
+        card.resize(originalSize);
+        {
+            PublicBanHistoryWidget legacy(nullptr);
+            legacy.appendRows({{now, QStringLiteral("legacy_channel"),
+                                BanStatus::Unresolved, {}, {}, false}}, false);
+            check("A legacy server does not invent one ban for each channel card",
+                  legacy.findChildren<QToolButton *>("UsercardBanChannelCount").isEmpty());
+        }
 #endif
         auto *back = card.findChild<QWidget *>("UsercardMessagesToggle");
         check("Messages can be reopened from the ban history",
@@ -1634,7 +2326,7 @@ int main(int argc, char **argv)
         data.login = QStringLiteral("another_user");
         card.setOfflinePreviewData(data);
         check("The new card does not show the previous total",
-              !headerTitle->text().startsWith(uiText("Total bans: %1").arg(QStringLiteral("11"))));
+              !headerTitle->text().startsWith(uiText("Total bans: %1").arg(QStringLiteral("60"))));
 #endif
         QFile report(parser.value(QStringLiteral("report")));
         if (!report.open(QIODevice::WriteOnly))

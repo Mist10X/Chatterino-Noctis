@@ -374,6 +374,7 @@ private:
     QString banSummaryUserId_;
     size_t banSummaryGeneration_ = 0;
     std::optional<qint64> publicBanCount_;
+    std::optional<qint64> publicBanHistoryCount_;
     QString banHistoryCursor_;
     bool banHistoryLoaded_ = false;
     bool banHistoryLoading_ = false;

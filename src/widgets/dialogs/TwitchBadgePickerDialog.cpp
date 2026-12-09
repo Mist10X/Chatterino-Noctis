@@ -34,6 +34,7 @@
 #include "widgets/helper/color/ColorButton.hpp"
 #include "widgets/helper/Line.hpp"
 #include "widgets/helper/MessageView.hpp"
+#include "widgets/helper/UsercardResizeGrip.hpp"
 
 #include <pajlada/signals/signalholder.hpp>
 #include <QColor>
@@ -879,7 +880,7 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
     this->setAttribute(Qt::WA_DeleteOnClose);
     this->setObjectName("TwitchBadgePickerDialog");
     this->setWindowTitle(uiText("Select Badge"));
-    this->setScaleIndependentSize(DEFAULT_DIALOG_SIZE);
+
 
     auto *container = this->getLayoutContainer();
     container->setObjectName("TwitchBadgePickerDialogRoot");
@@ -921,6 +922,9 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
 
     this->previewWidget_ = new QWidget(container);
     this->previewWidget_->setObjectName("TwitchBadgePickerPreview");
+    // MessageView has a fixed layout width. The preview must not turn it
+    // into the minimum width of the window.
+    this->previewWidget_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     auto *previewLayout = new QVBoxLayout(this->previewWidget_);
     previewLayout->setContentsMargins(0, scaledMetric(this->scale(), 4, 2), 0,
                                       scaledMetric(this->scale(), 4, 2));
@@ -1059,6 +1063,11 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
         });
 
     this->refreshStyle();
+    this->applySizeConstraints();
+    const auto initialSize = DEFAULT_DIALOG_SIZE * this->scale();
+    this->resize(initialSize.boundedTo(this->maximumSize()));
+    this->resizeGrip_ = new UsercardResizeGrip(this);
+    this->resizeGrip_->syncGeometry(this->scale());
     this->rebuildContent();
 }
 
@@ -1123,6 +1132,10 @@ void TwitchBadgePickerDialog::scaleChangedEvent(float scale)
     this->refreshStyle();
     this->applySizeConstraints();
     this->updatePreview();
+    if (this->resizeGrip_)
+    {
+        this->resizeGrip_->syncGeometry(scale);
+    }
     if (this->badgeGridColumns() != this->lastBadgeGridColumns_)
     {
         this->rebuildContent();
@@ -1152,7 +1165,7 @@ int TwitchBadgePickerDialog::badgeGridColumns() const
     {
         const float scale = this->scale();
         availableWidth =
-            int(std::round(float(this->scaleIndependentWidth()) * scale)) -
+            int(std::round(float(DEFAULT_DIALOG_SIZE.width()) * scale)) -
             contentHorizontalMargin(scale) * 2;
     }
 
@@ -1165,13 +1178,13 @@ void TwitchBadgePickerDialog::resizeEvent(QResizeEvent *event)
 {
     DraggablePopup::resizeEvent(event);
 
-    const int minW = this->minimumWidth();
-    const int minH = this->minimumHeight();
-    if (this->width() < minW || this->height() < minH)
+    if (!this->resizeGrip_)
     {
-        this->resize(std::max(this->width(), minW),
-                     std::max(this->height(), minH));
+        return;
     }
+    this->manuallyResized_ |= this->resizeGrip_->isResizing();
+    this->resizeGrip_->syncGeometry(this->scale());
+    this->resizePreview();
 
     if (this->badgeGridColumns() != this->lastBadgeGridColumns_)
     {
@@ -1187,6 +1200,7 @@ void TwitchBadgePickerDialog::resizeEvent(QResizeEvent *event)
 void TwitchBadgePickerDialog::showEvent(QShowEvent *event)
 {
     DraggablePopup::showEvent(event);
+    this->applySizeConstraints();
     if (!this->initialFetchDone_)
     {
         QTimer::singleShot(0, this, [this] {
@@ -2124,30 +2138,15 @@ void TwitchBadgePickerDialog::setStatus(const QString &text, bool error)
     this->statusLabel_->setStyleSheet(QStringLiteral("color: %1;").arg(color));
 }
 
-void TwitchBadgePickerDialog::applyPreviewDialogWidth(int contentPixelWidth)
+void TwitchBadgePickerDialog::resizePreview()
 {
-    const auto scale = this->scale();
-    const int chrome = contentHorizontalChrome(scale);
-    int targetPixelWidth = std::max(int(DEFAULT_DIALOG_SIZE.width() * scale),
-                                    contentPixelWidth + chrome);
-
-    if (const auto *screen = QGuiApplication::primaryScreen())
+    if (this->previewContentWidth_ <= 0)
     {
-        const int maxWidth = screen->availableGeometry().width() * 9 / 10;
-        targetPixelWidth = std::min(targetPixelWidth, maxWidth);
+        return;
     }
-
-    const int scaleIndependentWidth =
-        std::max(this->scaleIndependentWidth(),
-                 std::max(DEFAULT_DIALOG_SIZE.width(),
-                          int(std::ceil(float(targetPixelWidth) / scale))));
-
-    if (this->scaleIndependentWidth() != scaleIndependentWidth)
-    {
-        this->setScaleIndependentWidth(scaleIndependentWidth);
-    }
-
-    this->applySizeConstraints();
+    const int available = std::max(1, this->width() -
+        contentHorizontalChrome(this->scale()));
+    this->previewView_->setWidth(std::min(this->previewContentWidth_, available));
 }
 
 void TwitchBadgePickerDialog::updatePreview()
@@ -2163,15 +2162,24 @@ void TwitchBadgePickerDialog::updatePreview()
 
     if (!showPreview)
     {
+        this->previewContentWidth_ = 0;
         this->previewView_->clearMessage();
         return;
     }
 
     const auto message = this->buildPreviewMessage();
-    const int contentWidth = measureMessageContentWidth(
+    this->previewContentWidth_ = measureMessageContentWidth(
         message, this->scale(), float(this->devicePixelRatioF()));
-    this->applyPreviewDialogWidth(contentWidth);
-    this->previewView_->setWidth(contentWidth);
+    if (!this->manuallyResized_)
+    {
+        const int preferred = std::min(this->maximumWidth(),
+            this->previewContentWidth_ + contentHorizontalChrome(this->scale()));
+        if (preferred > this->width())
+        {
+            this->resize(preferred, this->height());
+        }
+    }
+    this->resizePreview();
     this->previewView_->setFullMessage(message);
 }
 
@@ -2732,21 +2740,15 @@ void TwitchBadgePickerDialog::refreshStyle()
 
 void TwitchBadgePickerDialog::applySizeConstraints()
 {
-    const int requiredW =
-        std::max(1, int(this->scaleIndependentWidth() * this->scale()));
-    const int requiredH =
-        std::max(1, int(this->scaleIndependentHeight() * this->scale()));
-
-    const int minW = std::max(this->minimumWidth(), requiredW);
-    const int minH = std::max(this->minimumHeight(), requiredH);
-
-    this->setMinimumSize(minW, minH);
-    this->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
-
-    if (this->width() < minW || this->height() < minH)
+    const auto scale = this->scale();
+    const QSize compactSize = QSize(250, 240) * scale;
+    const auto minimum = this->mainLayout_->minimumSize().expandedTo(compactSize);
+    this->setMinimumSize(minimum);
+    if (const auto *screen = this->screen())
     {
-        this->resize(std::max(this->width(), minW),
-                     std::max(this->height(), minH));
+        const int margin = scaledMetric(scale, 12, 8);
+        const QSize available = screen->availableGeometry().size() - QSize(2 * margin, 2 * margin);
+        this->setMaximumSize(available.expandedTo(minimum));
     }
 }
 

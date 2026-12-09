@@ -358,6 +358,112 @@ TEST(PublicBanHistory, AcceptsOnlyBoundedChronologicalRowsForTheRequestedUser)
     EXPECT_FALSE(decode(response(tooMany)));
 }
 
+TEST(PublicBanHistory, VersionTwoOptInKeepsTheLegacyBodyAndUsesTheExistingTransportPolicy)
+{
+    const auto request = ban_history::makeRequest(
+        QUrl("https://fixture.invalid/client/ban-history"), 12000);
+    EXPECT_EQ(request.rawHeader("X-Noctis-Ban-History"), "2");
+    EXPECT_EQ(request.header(QNetworkRequest::ContentTypeHeader).toString(), "application/json");
+    EXPECT_EQ(request.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(),
+              QNetworkRequest::ManualRedirectPolicy);
+    EXPECT_EQ(request.attribute(QNetworkRequest::CookieLoadControlAttribute).toInt(),
+              QNetworkRequest::Manual);
+    EXPECT_FALSE(ban_summary::makeRequest(request.url(), 12000)
+                     .hasRawHeader("X-Noctis-Ban-History"));
+    EXPECT_EQ(ban_history::targetBody("fixture-client", "42", "").keys(),
+              (QStringList{"client_id", "cursor", "user_id"}));
+}
+
+TEST(PublicBanHistory, ExactChannelCountsIncludeResolvedBansWithoutCountingCards)
+{
+    const qint64 now = 1760000000000;
+    const auto makeRow = [now](const char *name, int count, int age, const char *status) {
+        return QJsonObject{{"at_ms", now - age}, {"channel", name}, {"status", status},
+                           {"last_message", ""}, {"automod", false}, {"ban_count", count}};
+    };
+    const QJsonArray rows{makeRow("one", 45, 0, "unresolved"),
+                          makeRow("two", 7, 1000, "unbanned"),
+                          makeRow("three", 5, 2000, "returned"),
+                          makeRow("four", 3, 3000, "superseded")};
+    QJsonObject history{{"user_id", "42"}, {"rows", rows}, {"next_cursor", ""},
+                         {"total_bans", 60}};
+    const auto decode = [now](const QJsonObject &value, QStringView cursor = u"") {
+        return ban_history::readPage({{"status", "ok"}, {"history", value}}, "42", cursor, now);
+    };
+    auto page = decode(history);
+    ASSERT_TRUE(page);
+    EXPECT_EQ(page->totalBans, 60);
+    ASSERT_EQ(page->rows.size(), 4);
+    EXPECT_EQ(page->rows[0].banCount, 45);
+    EXPECT_EQ(page->rows[1].banCount, 7);
+    EXPECT_EQ(page->rows[2].banCount, 5);
+    EXPECT_EQ(page->rows[3].banCount, 3);
+
+    // Each later page still carries the exact total and full channel counts,
+    // not totals obtained by scanning/loading every representative card.
+    history["rows"] = QJsonArray{rows[2], rows[3]};
+    page = decode(history, u"Pg_2-z");
+    ASSERT_TRUE(page);
+    EXPECT_EQ(page->totalBans, 60);
+    EXPECT_EQ(page->rows[0].banCount, 5);
+
+    // An old server/snapshot remains readable, with unknown counts omitted.
+    history.remove("total_bans");
+    auto legacy = rows[0].toObject();
+    legacy.remove("ban_count");
+    history["rows"] = QJsonArray{legacy};
+    page = decode(history);
+    ASSERT_TRUE(page);
+    EXPECT_FALSE(page->totalBans);
+    EXPECT_FALSE(page->rows[0].banCount);
+}
+
+TEST(PublicBanHistory, VersionTwoRejectsPartialOrInconsistentCounts)
+{
+    const qint64 now = 1760000000000;
+    const QJsonObject first{{"at_ms", now}, {"channel", "one"}, {"status", "unresolved"},
+                            {"last_message", ""}, {"automod", false}, {"ban_count", 3}};
+    QJsonObject second = first;
+    second["channel"] = "two";
+    second["status"] = "unbanned";
+    const QJsonObject valid{{"user_id", "42"}, {"rows", QJsonArray{first, second}},
+                            {"next_cursor", "Pg_2-z"}, {"total_bans", 60}};
+    const auto decode = [now](QJsonObject history) {
+        return ban_history::readPage({{"status", "ok"}, {"history", history}}, "42", u"", now);
+    };
+    ASSERT_TRUE(decode(valid));
+    for (const auto &bad : {QJsonValue(-1), QJsonValue(1.5), QJsonValue("60"),
+                            QJsonValue(0), QJsonValue(5)})
+    {
+        auto value = valid;
+        value["total_bans"] = bad;
+        EXPECT_FALSE(decode(value));
+    }
+    for (const auto &bad : {QJsonValue(0), QJsonValue(-1), QJsonValue(61),
+                            QJsonValue(1.5), QJsonValue("3"), QJsonValue(QJsonValue::Null)})
+    {
+        auto row = first;
+        row["ban_count"] = bad;
+        auto value = valid;
+        value["rows"] = QJsonArray{row, second};
+        EXPECT_FALSE(decode(value));
+    }
+    auto missingRow = first;
+    missingRow.remove("ban_count");
+    auto value = valid;
+    value["rows"] = QJsonArray{missingRow, second};
+    EXPECT_FALSE(decode(value));
+    value = valid;
+    value.remove("total_bans");
+    EXPECT_FALSE(decode(value));
+    value = valid;
+    value["rows"] = QJsonArray{first, first};
+    EXPECT_FALSE(decode(value));
+    value = valid;
+    value["unexpected"] = true;
+    EXPECT_FALSE(decode(value));
+}
+
 TEST(PublicContentPath, OriginalsOnlyAllowExactFilePaths)
 {
     EXPECT_EQ(publicContentPath(QUrl("https://olrite.lol/api/files/abcdef012345"),PublicContentKind::Original),
@@ -508,4 +614,34 @@ TEST(PublicContentPath, ResolverAndThumbnailsAreReadOnlyAndFixedDestination)
         "https://olrite.lol/api/delete/key","https://example.net/image.png?token=fake","https://user@example.net/image.png"})
         EXPECT_TRUE(publicContentPath(QUrl(QString::fromLatin1(url)),PublicContentKind::Thumbnail).isEmpty()) << url;
     EXPECT_TRUE(publicContentPath(QUrl("https://example.net/chatterino/link_resolver/https://example.net"),PublicContentKind::Resolve).isEmpty());
+}
+
+TEST(PublicBanHistory, ScopedHistoryBindsChannelAndAcceptsMultipleEvents)
+{
+    constexpr qint64 now = 30'000;
+    const auto request = ban_history::makeRequest(QUrl("https://example.test/"), 100, true);
+    EXPECT_EQ(request.rawHeader("X-Noctis-Ban-History"), "3");
+    const auto proof = ban_history::proofBody(
+        "fixture-hash", "fixture-client", "42", "", "nonce", "room");
+    EXPECT_EQ(proof.value("channel"), QString("room"));
+    EXPECT_NE(proof.value("proof"), ban_history::proofBody(
+        "fixture-hash", "fixture-client", "42", "", "nonce", "another_room").value("proof"));
+
+    const QJsonObject row{{"at_ms", 10'000}, {"channel", "room"}, {"status", "unbanned"},
+                          {"last_message", ""}, {"automod", false}, {"lifted_at_ms", 12'000}};
+    QJsonObject history{{"user_id", "42"}, {"channel", "room"}, {"total_bans", 23},
+                        {"next_cursor", "older"}, {"rows", QJsonArray{row, row}}};
+    const auto read = [&history](const QString &scope) {
+        return ban_history::readPage({{"status", "ok"}, {"history", history}}, "42", u"", now, scope);
+    };
+    const auto page = read("room");
+    ASSERT_TRUE(page);
+    EXPECT_EQ(page->rows.size(), 2);
+    EXPECT_EQ(page->totalBans, 23);
+    EXPECT_FALSE(read("elsewhere"));
+    EXPECT_FALSE(read(""));
+    auto different = row;
+    different["channel"] = "elsewhere";
+    history["rows"] = QJsonArray{row, different};
+    EXPECT_FALSE(read("room"));
 }
