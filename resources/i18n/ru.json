@@ -1113,7 +1113,7 @@
   "Message unavailable": "Сообщение недоступно",
   "Unban observed": "Снят: событие разбана",
   "User wrote again": "Снят: пользователь снова пишет",
-  "Replaced by a later ban": "Заменён новым баном",
+  "Closed by a later moderation action": "Статус изменён действием модератора",
   "Loading ban history…": "Загружаем историю банов…",
   "Couldn't load ban history.": "Не удалось загрузить историю банов.",
   "Reload ban history": "Обновить историю банов",

@@ -370,7 +370,7 @@ void PublicBanHistoryWidget::appendRows(
             {
                 case BanStatus::Unbanned: details = uiText("Unban observed"); break;
                 case BanStatus::Returned: details = uiText("User wrote again"); break;
-                case BanStatus::Superseded: details = uiText("Replaced by a later ban"); break;
+                case BanStatus::Superseded: details = uiText("Closed by a later moderation action"); break;
                 case BanStatus::Unresolved: break;
             }
             if (ban.liftedAtMs)
