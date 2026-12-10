@@ -440,7 +440,7 @@ PluginRepl::PluginRepl(QString id, QWidget *parent)
             }
         });
 
-        this->ui.pin = new SvgButton(this->ui.pinDisabledSource_, this, {3, 3});
+        this->ui.pin = new SvgButton(this->ui.pinDisabledSource_, this, {1, 1});
         this->ui.pin->setScaleIndependentSize({18, 18});
         this->ui.pin->setToolTip(uiText(u"Pin Window"_s));
         QObject::connect(this->ui.pin, &Button::leftClicked, this, [this] {

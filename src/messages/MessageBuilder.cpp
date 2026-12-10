@@ -2221,7 +2221,7 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
     if (args.allowModeratorAutoReply && twitchChannel)
     {
         if (auto *moderator = ModeratorAutoReplies::existing())
-            moderator->maybeReply(*twitchChannel, tags, content);
+            moderator->maybeReply(*twitchChannel, tags, content, ircMessage->nick());
     }
 
     auto userID = tags.getOrEmpty("user-id");

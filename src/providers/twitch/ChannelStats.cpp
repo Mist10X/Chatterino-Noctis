@@ -41,9 +41,11 @@
 #include <QSaveFile>
 #include <QThreadPool>
 #include <QTimer>
+#include <QTemporaryDir>
 #include <QTimeZone>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -117,6 +119,7 @@ struct Tracked {
     bool historyIncomplete = false;
     qint64 moderationLogUntil = 0;
     QString cachePath;
+    QByteArray cacheHeader;
     QByteArray cachePending;
     // Live and backfilled IDs may already appear later in the journal being
     // replayed. Keep their order until we've checked the existing records.
@@ -381,6 +384,153 @@ std::optional<Item> decodeItem(const QByteArray &line)
     return item;
 }
 
+// One ordered queue owns journal I/O. Preparing an incoming stream and
+// appending its rows are serialized with the departing stream's final write.
+class JournalWriter
+{
+public:
+    JournalWriter()
+    {
+        this->pool_.setMaxThreadCount(1);
+    }
+
+    void append(QString path, QByteArray header, QByteArray rows)
+    {
+        const QMutexLocker lock(&this->mutex_);
+        auto &pending = this->incoming_[path];
+        if (pending.header != header)
+            pending = {std::move(header), {}};
+        pending.rows.append(rows);
+        if (!this->scheduled_)
+        {
+            this->scheduled_ = true;
+            this->pool_.start([this] { this->drain(); });
+        }
+    }
+
+    void retryFailed()
+    {
+        if (this->retryNeeded_.exchange(false))
+            this->pool_.start([this] { this->writePending(); });
+    }
+
+    void wait()
+    {
+        this->pool_.waitForDone();
+    }
+
+    void prepare(QString path, QByteArray header, std::function<void(qint64)> done)
+    {
+        // Queue the preparation behind the previous append commands. drain()
+        // takes one snapshot at a time and queues the next one after prepare.
+        this->pool_.start([this, path = std::move(path), header = std::move(header),
+                           done = std::move(done)]() mutable {
+            this->writePending();
+            const auto size = prepareFile(path, header);
+            if (size < 0)
+                this->needsHeader_.insert(path, header);
+            else
+                this->needsHeader_.remove(path);
+            done(size);
+        });
+    }
+
+    static qint64 prepareFile(const QString &path, const QByteArray &header)
+    {
+        if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+            return -1;
+        {
+            QFile file(path);
+            if (file.open(QIODevice::ReadOnly) && file.readLine() == header)
+                return file.size();
+        }
+        QSaveFile file(path);
+        if (file.open(QIODevice::WriteOnly) && file.write(header) == header.size() &&
+            file.commit())
+            return header.size();
+        return -1;
+    }
+
+private:
+    struct Batch {
+        QByteArray header;
+        QByteArray rows;
+    };
+
+    void drain()
+    {
+        QHash<QString, Batch> incoming;
+        {
+            const QMutexLocker lock(&this->mutex_);
+            incoming.swap(this->incoming_);
+            this->scheduled_ = false;
+        }
+        for (auto it = incoming.begin(); it != incoming.end(); ++it)
+        {
+            auto &pending = this->waiting_[it.key()];
+            if (pending.header != it->header)
+                pending = std::move(it.value());
+            else
+                pending.rows.append(it->rows);
+        }
+        this->writePending();
+    }
+
+    void writePending()
+    {
+        for (auto it = this->waiting_.begin(); it != this->waiting_.end();)
+        {
+            if (auto need = this->needsHeader_.find(it.key());
+                need != this->needsHeader_.end() && need.value() == it->header)
+            {
+                if (prepareFile(it.key(), it->header) < 0)
+                {
+                    ++it;
+                    continue;
+                }
+                this->needsHeader_.erase(need);
+            }
+            QFile file(it.key());
+            if (!file.open(QIODevice::ReadWrite | QIODevice::Unbuffered))
+            {
+                ++it;
+                continue;
+            }
+            if (file.read(it->header.size()) != it->header)
+            {
+                // A different stream may already own the file. Never append
+                // rows to a journal with a different header.
+                it = this->waiting_.erase(it);
+                continue;
+            }
+            const auto written = file.seek(file.size()) ? file.write(it->rows) : -1;
+            if (written > 0)
+                it->rows.remove(0, written);
+            if (it->rows.isEmpty())
+                it = this->waiting_.erase(it);
+            else
+                ++it;
+        }
+        this->retryNeeded_ = !this->waiting_.isEmpty();
+    }
+
+    QMutex mutex_;
+    QHash<QString, Batch> incoming_;
+    bool scheduled_ = false;
+    // Accessed only by the single worker. File errors retain the unwritten
+    // suffix and retry on the next flush or timer without reordering it.
+    QHash<QString, Batch> waiting_;
+    QHash<QString, QByteArray> needsHeader_;
+    std::atomic_bool retryNeeded_{false};
+    QThreadPool pool_;
+};
+
+JournalWriter &journalWriter()
+{
+    static JournalWriter writer;
+    return writer;
+}
+
 void flushCache(Tracked &entry)
 {
     if (entry.cachePath.isEmpty() || entry.cacheLoading)
@@ -395,13 +545,8 @@ void flushCache(Tracked &entry)
     entry.pendingJournalRows.clear();
     if (entry.cachePending.isEmpty())
         return;
-    QFile file(entry.cachePath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Append))
-        return;
-    const auto bytes = file.write(entry.cachePending);
-    if (bytes > 0)
-        entry.cachePending.remove(0, bytes);
-    file.flush();
+    journalWriter().append(entry.cachePath, entry.cacheHeader,
+                           std::exchange(entry.cachePending, {}));
 }
 
 void add(Tracked &entry, const Item &item, bool persist = true)
@@ -660,31 +805,39 @@ void readJournalBatch(const QString &name, int generation, JournalCursor cursor)
 void startCache(const QString &name, Tracked &entry)
 {
     const auto path = streamFile(name, QStringLiteral(".jsonl"));
-    if (path.isEmpty() || entry.streamId.isEmpty() ||
-        !QDir().mkpath(QFileInfo(path).absolutePath()))
+    if (path.isEmpty() || entry.streamId.isEmpty())
         return;
+
     const auto header = QJsonDocument(QJsonArray{QStringLiteral("noctis-stats-v1"), entry.streamId})
                             .toJson(QJsonDocument::Compact) + '\n';
-    qint64 existingSize = -1;
-    {
-        QFile file(path);
-        if (file.open(QIODevice::ReadOnly) && file.readLine() == header)
-            existingSize = file.size();
-    }
-    if (existingSize < 0)
-    {
-        QSaveFile file(path);
-        if (!file.open(QIODevice::WriteOnly) || file.write(header) != header.size() || !file.commit())
-            return;
-    }
     entry.cachePath = path;
-    if (existingSize <= header.size())
-        return;
+    entry.cacheHeader = header;
     entry.cacheLoading = true;
-    // Include the extra record which marks the capped snapshot as incomplete.
-    readJournalBatch(name, entry.generation,
-                     {path, header, entry.data.since.toMSecsSinceEpoch(),
-                      header.size(), existingSize, MAX_EVENTS + 1});
+    const auto sinceMs = entry.data.since.toMSecsSinceEpoch();
+    const auto generation = entry.generation;
+    auto complete = [name, path, header, sinceMs, generation](Tracked &current, qint64 size) {
+        if (size <= header.size())
+        {
+            current.cacheLoading = false;
+            return;
+        }
+        // Include the extra record which marks the capped snapshot as incomplete.
+        readJournalBatch(name, generation,
+                         {path, header, sinceMs, header.size(), size, MAX_EVENTS + 1});
+    };
+    if (getApp()->isTest())
+    {
+        journalWriter().wait();
+        complete(entry, JournalWriter::prepareFile(path, header));
+        return;
+    }
+    journalWriter().prepare(path, header, [name, generation, complete = std::move(complete)](qint64 size) mutable {
+        postToThread([name, generation, complete = std::move(complete), size] {
+            auto *current = find(name, generation);
+            if (current && !isAppAboutToQuit())
+                complete(*current, size);
+        });
+    });
 }
 
 void ensureCacheTimer()
@@ -695,6 +848,7 @@ void ensureCacheTimer()
     started = true;
     auto *timer = new QTimer(QCoreApplication::instance());
     QObject::connect(timer, &QTimer::timeout, [] {
+        journalWriter().retryFailed();
         for (auto it = tracked().begin(); it != tracked().end();)
         {
             auto &entry = it->second;
@@ -714,6 +868,8 @@ void ensureCacheTimer()
             entry.cacheLoading = false;
             flushCache(entry);
         }
+        journalWriter().retryFailed();
+        journalWriter().wait();
     });
     timer->start(2000);
 }
@@ -1722,6 +1878,7 @@ QJsonArray ChannelStats::fixtureChecks()
     add(journal, item);
     add(journal, second);
     flushCache(journal);
+    journalWriter().wait();
     const auto path = journal.cachePath;
     check("journal records written", !path.isEmpty() && QFileInfo(path).size() > 0 && journal.cachePending.isEmpty());
     // Cross multiple read boundaries, including a batch with no usable rows.
@@ -1771,6 +1928,7 @@ QJsonArray ChannelStats::fixtureChecks()
           journal.data.firstMessages == 1 && journal.cachePending.isEmpty());
     add(journal, second);
     check("live/log overlap after restart is deduplicated", journal.data.messages == expected);
+    journalWriter().wait();
     check("replay appends only the new live row even when an existing ID arrived during loading",
           QFileInfo(path).size() == originalBytes + encodeItem(live).size());
     startCache(name, journal);
@@ -1786,6 +1944,42 @@ QJsonArray ChannelStats::fixtureChecks()
     check("new stream does not reuse previous stream stats", !journal.cacheLoading && journal.data.messages == 0);
     journalOwner.reset();
     check("closed channel rejects old log callbacks", find(name, journal.generation) == nullptr);
+
+    // An unavailable directory forces a write to fail without depending on
+    // platform file-lock behavior. Restore access and check ordered retry.
+    QTemporaryDir retryDir;
+    if (retryDir.isValid())
+    {
+        const auto retryPath = retryDir.filePath(QStringLiteral("missing/journal.jsonl"));
+        const QByteArray firstHeader("[\"noctis-stats-v1\",\"first\"]\n");
+        journalWriter().append(retryPath, firstHeader, QByteArray("first\n"));
+        journalWriter().wait();
+        JournalWriter::prepareFile(retryPath, firstHeader);
+        journalWriter().append(retryPath, firstHeader, QByteArray("second\n"));
+        journalWriter().wait();
+        auto read = [&retryPath] {
+            QFile file(retryPath);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        check("failed journal append is retried in order",
+              read() == firstHeader + "first\nsecond\n");
+
+        const QByteArray nextHeader("[\"noctis-stats-v1\",\"second\"]\n");
+        qint64 prepared = -1;
+        journalWriter().prepare(retryPath, nextHeader, [&](qint64 size) { prepared = size; });
+        journalWriter().wait();
+        check("background preparation writes the next stream header", prepared == nextHeader.size());
+        journalWriter().append(retryPath, firstHeader, QByteArray("stale\n"));
+        journalWriter().wait();
+        journalWriter().append(retryPath, nextHeader, QByteArray("new\n"));
+        journalWriter().wait();
+        check("writer never appends stale rows to another stream",
+              read() == nextHeader + "new\n");
+    }
+    else
+    {
+        check("journal writer retry fixture has a writable temporary directory", false);
+    }
     return checks;
 }
 

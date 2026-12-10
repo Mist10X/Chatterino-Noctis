@@ -105,6 +105,11 @@ public:
         channel.mod_ = true;
     }
 
+    static void setFixtureRoomId(TwitchChannel &channel, const QString &id)
+    {
+        *channel.roomID_.access() = id;
+    }
+
     static void loadStartupHistory(TwitchChannel &channel)
     {
         channel.loadRecentMessages();

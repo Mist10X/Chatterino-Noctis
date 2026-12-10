@@ -231,6 +231,12 @@ void SeventvPaints::refreshActive()
         return;
     }
     const auto now = nowSeconds();
+    {
+        std::unique_lock lock(this->mutex_);
+        std::erase_if(this->lookupTimes_, [now](const auto &entry) {
+            return now - entry.second >= LOOKUP_AFTER_S;
+        });
+    }
     std::vector<std::pair<QString, QString>> active;
     {
         std::unique_lock lock(this->lookupMutex_);
@@ -466,7 +472,9 @@ void SeventvPaints::noteTwitchMention(const QString &login)
     this->ensureLoaded();
     {
         std::shared_lock lock(this->mutex_);
-        if (this->twitchPaintMap_.contains(key) || this->lookupTimes_.contains(key))
+        const auto it = this->lookupTimes_.find(key);
+        if (this->twitchPaintMap_.contains(key) ||
+            (it != this->lookupTimes_.end() && nowSeconds() - it->second < LOOKUP_AFTER_S))
         {
             return;
         }

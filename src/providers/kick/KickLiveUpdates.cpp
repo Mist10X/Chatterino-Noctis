@@ -10,8 +10,11 @@
 #include "providers/kick/ws/KickWebSocketManager.hpp"
 #include "singletons/Settings.hpp"
 
+#include <algorithm>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <QJsonArray>
 #include <QTimer>
+#include <QUrl>
 
 using namespace Qt::Literals;
 
@@ -19,29 +22,59 @@ namespace chatterino {
 
 namespace {
 
-FlagsEnum<KickConnectionPreference> currentPrefs()
+constexpr int NEGOTIATION_TIMEOUT_MS = 10000;
+constexpr int INITIAL_RETRY_DELAY_MS = 2000;
+constexpr int MAX_RETRY_DELAY_MS = 30000;
+
+FlagsEnum<KickConnectionPreference> requestedTransports()
 {
-    FlagsEnum<KickConnectionPreference> pref =
-        getSettings()->kickConnectionPreference;
-    if (pref == KickConnectionPreference::Default)
+    const auto preference = getSettings()->kickConnectionPreference.getEnum();
+    if (preference == KickConnectionPreference::Default)
     {
-        pref = KickConnectionPreference::Pusher;
+        return KickConnectionPreference::Any;
     }
-    return pref;
+    return preference;
 }
 
-std::unique_ptr<KickWebSocketManager> makeDefaultManager(
+bool isPusherCredential(QStringView credential)
+{
+    return !credential.isEmpty() &&
+           std::ranges::all_of(credential, [](QChar c) {
+               return c == u'_' || c == u'-' || c == u'+' ||
+                      c.isLetterOrNumber();
+           });
+}
+
+std::unique_ptr<KickWebSocketManager> makeNegotiatedManager(
+    const QJsonObject &connection, FlagsEnum<KickConnectionPreference> requested,
     const QString &clientID)
 {
-    auto prefs = currentPrefs();
-    if (prefs.has(KickConnectionPreference::Centrifugo))
+    const auto provider = connection["provider"_L1].toString();
+    const auto credentials = connection["credentials"_L1].toObject();
+    if (provider == u"pusher" && requested.has(KickConnectionPreference::Pusher))
     {
-        return std::make_unique<KickCentrifugoManager>(
-            u"wss://realtime.us-east-1.platform.kick.com/connection/websocket"_s,
-            clientID);
+        const auto appKey = credentials["app_key"_L1].toString();
+        const auto cluster = credentials["cluster"_L1].toString();
+        if (isPusherCredential(appKey) && isPusherCredential(cluster))
+        {
+            return std::make_unique<KickPusherManager>(appKey, cluster);
+        }
     }
 
-    return std::make_unique<KickPusherManager>(u"", u"");
+    if (provider == u"centrifugo" &&
+        requested.has(KickConnectionPreference::Centrifugo))
+    {
+        const auto endpoint = credentials["url"_L1].toString();
+        const QUrl url(endpoint, QUrl::StrictMode);
+        if (url.isValid() && url.scheme() == u"wss" &&
+            url.host().endsWith(".kick.com"_L1, Qt::CaseInsensitive) &&
+            url.userInfo().isEmpty())
+        {
+            return std::make_unique<KickCentrifugoManager>(endpoint, clientID);
+        }
+    }
+
+    return nullptr;
 }
 
 }  // namespace
@@ -55,6 +88,7 @@ public:
     std::unique_ptr<KickWebSocketManager> manager;
     boost::unordered_flat_set<std::pair<uint64_t, uint64_t>> backlog;
     bool requestInProgress = false;
+    int retryDelayMs = INITIAL_RETRY_DELAY_MS;
 
     QString clientID;
 
@@ -87,7 +121,7 @@ bool KickLiveUpdatesPrivate::hasManagerOrFetch()
     {
         this->requestInProgress = true;
 
-        auto pref = currentPrefs();
+        const auto pref = requestedTransports();
         QJsonArray accepted;
         if (pref.has(KickConnectionPreference::Pusher))
         {
@@ -116,8 +150,9 @@ bool KickLiveUpdatesPrivate::hasManagerOrFetch()
                     QJsonObject{{"accepted_providers"_L1, accepted}},
                 },
             })
-            .onSuccess([weak =
-                            this->weak_from_this()](const NetworkResult &res) {
+            .timeout(NEGOTIATION_TIMEOUT_MS)
+            .onSuccess([weak = this->weak_from_this(),
+                        pref](const NetworkResult &res) {
                 auto self = weak.lock();
                 if (!self)
                 {
@@ -125,38 +160,25 @@ bool KickLiveUpdatesPrivate::hasManagerOrFetch()
                 }
 
                 const auto json = res.parseJson();
-                const auto connection =
-                    json["data"_L1]["connections"_L1][0].toObject();
-                auto provider = connection["provider"_L1].toString();
-                if (provider == u"pusher" && currentPrefs().has(KickConnectionPreference::Pusher))
+                const auto connections =
+                    json["data"_L1]["connections"_L1].toArray();
+                for (const auto candidate : connections)
                 {
-                    const auto creds = connection["credentials"_L1].toObject();
-                    auto appKey = creds["app_key"_L1].toString();
-                    auto cluster = creds["cluster"_L1].toString();
-                    qCDebug(chatterinoKick)
-                        << "Using Pusher with app_key:" << appKey
-                        << "cluster:" << cluster;
-                    self->manager =
-                        std::make_unique<KickPusherManager>(appKey, cluster);
-                }
-                else if (provider == u"centrifugo" && currentPrefs().has(KickConnectionPreference::Centrifugo))
-                {
-                    const auto creds = connection["credentials"_L1].toObject();
-                    auto url = creds["url"_L1].toString();
-                    qCDebug(chatterinoKick)
-                        << "Using Centrifugo with url:" << url;
-                    self->manager = std::make_unique<KickCentrifugoManager>(
-                        url, self->clientID);
-                }
-                else
-                {
-                    qCWarning(chatterinoKick)
-                        << "Kick did not return a requested transport";
-                    self->negotiationFailed();
-                    return;
+                    self->manager = makeNegotiatedManager(candidate.toObject(),
+                                                           pref, self->clientID);
+                    if (self->manager)
+                    {
+                        qCDebug(chatterinoKick)
+                            << "Using Kick transport"
+                            << candidate.toObject()["provider"_L1].toString();
+                        self->flushBacklog();
+                        return;
+                    }
                 }
 
-                self->flushBacklog();
+                qCWarning(chatterinoKick)
+                    << "Kick did not return valid credentials for a requested transport";
+                self->negotiationFailed();
             })
             .onError([weak = this->weak_from_this()](const NetworkResult &res) {
                 auto self = weak.lock();
@@ -177,21 +199,27 @@ bool KickLiveUpdatesPrivate::hasManagerOrFetch()
 
 void KickLiveUpdatesPrivate::negotiationFailed()
 {
-    const auto preference = getSettings()->kickConnectionPreference.getEnum();
-    if (preference == KickConnectionPreference::Default ||
-        preference == KickConnectionPreference::Any)
+    if (this->backlog.empty())
     {
-        this->manager = makeDefaultManager(this->clientID);
-        this->flushBacklog();
+        this->requestInProgress = false;
+        this->retryDelayMs = INITIAL_RETRY_DELAY_MS;
         return;
     }
-    // Leave the pending joins in place while waiting for credentials for the selected transport.
-    QTimer::singleShot(5000, [weak = this->weak_from_this()] {
+
+    // One retry for all pending room joins. A disconnected route should not
+    // pin the client to a transport whose credentials were never negotiated.
+    const auto delay = this->retryDelayMs;
+    this->retryDelayMs = std::min(delay * 2, MAX_RETRY_DELAY_MS);
+    QTimer::singleShot(delay, [weak = this->weak_from_this()] {
         if (auto self = weak.lock())
         {
             self->requestInProgress = false;
-            if (!self->backlog.empty())
-                self->hasManagerOrFetch();
+            if (self->backlog.empty())
+            {
+                self->retryDelayMs = INITIAL_RETRY_DELAY_MS;
+                return;
+            }
+            self->hasManagerOrFetch();
         }
     });
 }
@@ -200,6 +228,7 @@ void KickLiveUpdatesPrivate::flushBacklog()
 {
     assertInGuiThread();
     this->requestInProgress = false;
+    this->retryDelayMs = INITIAL_RETRY_DELAY_MS;
     if (!this->manager)
     {
         assert(false);
@@ -232,7 +261,7 @@ void KickLiveUpdatesPrivate::joinImpl(uint64_t roomID, uint64_t channelID)
 
 void KickLiveUpdatesPrivate::partImpl(uint64_t roomID, uint64_t channelID)
 {
-    if (!this->hasManagerOrFetch())
+    if (!this->manager)
     {
         this->backlog.erase({roomID, channelID});
         return;

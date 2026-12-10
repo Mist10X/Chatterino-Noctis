@@ -8,6 +8,9 @@
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 
+#include "util/PostToThread.hpp"
+#include "Application.hpp"
+
 #include <QByteArray>
 #include <QJsonObject>
 
@@ -45,16 +48,15 @@ auto makeJsonSuccessCallback(SeventvJsonCallback &&onSuccess,
     return [callback = std::move(onSuccess), onError = std::move(onError)](
                const chatterino::NetworkResult &result) {
         auto json = result.parseJson();
-        if (json.isEmpty())
-        {
-            if (*onError)
+        chatterino::postToThread([json = std::move(json), callback, onError, result] {
+            if (chatterino::isAppAboutToQuit() || !chatterino::tryGetApp()) return;
+            if (json.isEmpty())
             {
-                (*onError)(result);
+                if (*onError) (*onError)(result);
+                return;
             }
-            return;
-        }
-
-        callback(json, result.getData());
+            callback(json, result.getData());
+        });
     };
 }
 
@@ -62,10 +64,10 @@ auto makeNetworkErrorCallback(std::shared_ptr<SeventvErrorCallback> onError)
 {
     return [onError =
                 std::move(onError)](const chatterino::NetworkResult &result) {
-        if (*onError)
-        {
-            (*onError)(result);
-        }
+        chatterino::postToThread([onError, result] {
+            if (!chatterino::isAppAboutToQuit() && chatterino::tryGetApp() && *onError)
+                (*onError)(result);
+        });
     };
 }
 
@@ -83,6 +85,7 @@ void SeventvAPI::getUserByTwitchID(
     Q_UNUSED(backgroundChatter);
     std::move(request)
         .timeout(CHANNEL_USER_TIMEOUT_MS)
+        .concurrent()
         .onSuccess(makeJsonSuccessCallback(std::move(onSuccess), sharedOnError))
         .onError(makeNetworkErrorCallback(std::move(sharedOnError)))
         .execute();
@@ -97,6 +100,7 @@ void SeventvAPI::getUserByKickID(
     tuneSeventvRequest(
         NetworkRequest(API_URL_KICK_USER.arg(userID), NetworkRequestType::Get))
         .timeout(CHANNEL_USER_TIMEOUT_MS)
+        .concurrent()
         .onSuccess(makeJsonSuccessCallback(std::move(onSuccess), sharedOnError))
         .onError(makeNetworkErrorCallback(std::move(sharedOnError)))
         .execute();
@@ -111,6 +115,7 @@ void SeventvAPI::getEmoteSet(
     tuneSeventvRequest(NetworkRequest(API_URL_EMOTE_SET.arg(emoteSet),
                                       NetworkRequestType::Get))
         .timeout(25000)
+        .concurrent()
         .onSuccess(makeJsonSuccessCallback(std::move(onSuccess), sharedOnError))
         .onError(makeNetworkErrorCallback(std::move(sharedOnError)))
         .execute();

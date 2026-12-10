@@ -1921,7 +1921,24 @@ void ChannelView::setVerticalOffset(int offset)
 
 void ChannelView::clearMessages()
 {
-    // Clear all stored messages in this chat widget
+    // The filtered channel belongs to this view. History updates must not
+    // restore rows cleared here or clear a sibling view of the same channel.
+    if (this->channel_)
+    {
+        this->channel_->clearMessages();
+    }
+    this->setSelection(Selection{});
+    this->doubleClickSelection_ = {};
+    if (this->pausedMessages_)
+    {
+        this->pausedMessages_->clear();
+    }
+    this->pauseMessagesUpdated_ = false;
+    this->pauseAddedAtStart_ = 0;
+    this->pauseSelectionOffset_ = 0;
+    this->pauseScrollMinimumOffset_ = 0;
+    this->pauseScrollMaximumOffset_ = 0;
+    this->messagesOnScreen_.clear();
     this->messagesGuard_.guard();
     this->messages_.clear();
     this->nukePreviewMessageIds_.clear();
@@ -2336,11 +2353,6 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
     this->channelConnections_.managedConnect(underlyingChannel->messagesCleared,
                                              [this]() {
-                                                 if (this->channel_->getType() ==
-                                                     Channel::Type::TwitchWhispers)
-                                                 {
-                                                     this->channel_->clearMessages();
-                                                 }
                                                  this->clearMessages();
                                              });
 
@@ -2410,8 +2422,8 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
     // on messages filled in
     this->channelConnections_.managedConnect(this->channel_->filledInMessages,
-                                             [this](const auto &) {
-                                                 this->messagesUpdated();
+                                             [this](const auto &added) {
+                                                 this->messagesUpdated(added);
                                              });
 
     this->updateID();
@@ -2746,48 +2758,139 @@ void ChannelView::shiftForMessagesAtStart(size_t count)
     }
 }
 
-void ChannelView::messagesUpdated()
+void ChannelView::messagesUpdated(const std::vector<MessagePtr> &added)
 {
     if (this->paused())
     {
         this->pauseMessagesUpdated_ = true;
         return;
     }
-    auto snapshot = this->channel_->getMessageSnapshot();
-
     this->messagesGuard_.guard();
-    this->messages_.clear();
-    this->scrollBar_->clearHighlights();
-    this->scrollBar_->resetBounds();
-    this->scrollBar_->setMaximum(qreal(snapshot.size()));
-    this->scrollBar_->setMinimum(0);
-    this->lastMessageHasAlternateBackground_ = false;
-    this->lastMessageHasAlternateBackgroundReverse_ = true;
 
-    for (const auto &msg : snapshot)
+    const bool highlights = this->showScrollbarHighlights();
+    const bool ignoreHighlights = this->channel_->shouldIgnoreHighlights();
+    const auto makeLayout = [&](const MessagePtr &msg, bool alternate) {
+        auto layout = std::make_shared<MessageLayout>(msg);
+        layout->flags.set(MessageLayoutFlag::AlternateBackground, alternate);
+        layout->flags.set(MessageLayoutFlag::IgnoreHighlights, ignoreHighlights);
+        return layout;
+    };
+
+    // Appending a history page is not a live notification. Only build its
+    // new layouts; prior rows and the user's reading position remain intact.
+    if (!added.empty() && !this->messages_.empty())
     {
-        auto messageLayout = std::make_shared<MessageLayout>(msg);
-
-        if (this->lastMessageHasAlternateBackground_)
+        const auto tail = this->channel_->getMessageSnapshot(added.size() + 1);
+        if (tail.size() == added.size() + 1 &&
+            tail.front() == this->messages_.back()->getMessagePtr() &&
+            std::equal(added.begin(), added.end(), tail.begin() + 1))
         {
-            messageLayout->flags.set(MessageLayoutFlag::AlternateBackground);
-        }
-        this->lastMessageHasAlternateBackground_ =
-            !this->lastMessageHasAlternateBackground_;
-
-        if (this->channel_->shouldIgnoreHighlights())
-        {
-            messageLayout->flags.set(MessageLayoutFlag::IgnoreHighlights);
-        }
-
-        this->appendMessageLayout(std::move(messageLayout));
-        if (this->showScrollbarHighlights())
-        {
-            this->scrollBar_->addHighlight(scrollbarHighlightForMessage(
-                msg, this->nukePreviewMessageIds_));
+            size_t evicted = 0;
+            for (const auto &msg : added)
+            {
+                evicted += this->appendMessageLayout(makeLayout(
+                    msg, this->lastMessageHasAlternateBackground_));
+                this->lastMessageHasAlternateBackground_ =
+                    !this->lastMessageHasAlternateBackground_;
+                if (highlights)
+                {
+                    this->scrollBar_->addHighlight(scrollbarHighlightForMessage(
+                        msg, this->nukePreviewMessageIds_));
+                }
+            }
+            this->scrollBar_->offsetMaximum(qreal(added.size()));
+            if (evicted)
+            {
+                this->scrollBar_->offsetMinimum(qreal(evicted));
+                this->selection_.shiftMessageIndex(evicted);
+                this->doubleClickSelection_.shiftMessageIndex(evicted);
+            }
+            this->queueLayout();
+            return;
         }
     }
 
+    auto snapshot = this->messageLimit_ == 0
+                        ? this->channel_->getMessageSnapshot()
+                        : this->channel_->getMessageSnapshot(this->messageLimit_);
+    const auto previousSize = this->messages_.size();
+    if (snapshot.size() > previousSize)
+    {
+        this->reserveMessageLayouts(snapshot.size() - previousSize);
+    }
+    const auto atBottom = this->scrollBar_->isAtBottom();
+    const qreal reading = this->scrollBar_->getRelativeCurrentValue();
+    const auto remap = [&](size_t oldIndex) -> std::optional<size_t> {
+        if (oldIndex >= previousSize)
+        {
+            return {};
+        }
+        const auto found = std::ranges::find(snapshot, this->messages_[oldIndex]->getMessagePtr());
+        if (found == snapshot.end())
+        {
+            return {};
+        }
+        return size_t(found - snapshot.begin());
+    };
+    const auto top = atBottom ? std::optional<size_t>{}
+                              : remap(size_t(std::max<qreal>(0, reading)));
+    const auto keepSelection = [&](Selection &selection) {
+        if (!selection.isEmpty())
+        {
+            const auto start = remap(selection.start.messageIndex);
+            const auto end = remap(selection.end.messageIndex);
+            if (start && end)
+            {
+                selection = Selection({*start, selection.start.charIndex},
+                                      {*end, selection.end.charIndex});
+            }
+            else
+            {
+                selection = {};
+            }
+        }
+    };
+    keepSelection(this->selection_);
+    keepSelection(this->doubleClickSelection_);
+
+    // A merge only inserts rows and trims the oldest ones. Walk backwards
+    // so the retained layouts, including their measured text and emote
+    // geometry, can be moved into the new order without a full layout pass.
+    MessageLayoutBuffer ordered(this->messages_.capacity());
+    auto old = previousSize;
+    for (size_t i = snapshot.size(); i > 0; --i)
+    {
+        const auto &msg = snapshot[i - 1];
+        const bool alternate = (i - 1) % 2 != 0;
+        if (old && this->messages_[old - 1]->getMessagePtr() == msg)
+        {
+            auto layout = std::move(this->messages_[--old]);
+            if (layout->flags.has(MessageLayoutFlag::AlternateBackground) != alternate)
+            {
+                layout->flags.set(MessageLayoutFlag::AlternateBackground, alternate);
+                layout->invalidateBuffer();
+            }
+            ordered.push_front(std::move(layout));
+        }
+        else
+        {
+            ordered.push_front(makeLayout(msg, alternate));
+        }
+    }
+    this->messages_.swap(ordered);
+    this->lastMessageHasAlternateBackground_ = snapshot.size() % 2 != 0;
+    this->lastMessageHasAlternateBackgroundReverse_ = true;
+    this->refreshScrollbarHighlights();
+    this->scrollBar_->resetBounds();
+    this->scrollBar_->setMaximum(qreal(snapshot.size()));
+    if (atBottom)
+    {
+        this->scrollBar_->scrollToBottom();
+    }
+    else
+    {
+        this->scrollBar_->setDesiredValue(top ? qreal(*top) + std::fmod(reading, 1.) : 0.);
+    }
     this->queueLayout();
 }
 
@@ -3222,10 +3325,10 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
     // the messages that are left at the end get their buffers reset
     for (size_t i = start; i < messagesSnapshot.size(); ++i)
     {
-        auto it = this->messagesOnScreen_.find(messagesSnapshot[i]);
-        if (it != this->messagesOnScreen_.end())
+        this->messagesOnScreen_.erase(messagesSnapshot[i]);
+        if (messagesSnapshot[i].get() == end)
         {
-            this->messagesOnScreen_.erase(it);
+            break;
         }
     }
 

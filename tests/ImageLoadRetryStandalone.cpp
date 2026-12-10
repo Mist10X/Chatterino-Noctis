@@ -57,8 +57,12 @@ void retryTests()
           retry.pending());
     check("exhausted image does not schedule polling timer",
           !retry.canSchedule());
-    check("elapsed time cannot refill exhausted generation",
-          !retry.tryStart(1, start + 24h));
+    check("exhausted window ignores early demand", !retry.tryStart(1, start + 70s));
+    auto renewed = retry;
+    check("new demand can recover on the same connection", renewed.tryStart(1, start + 75s));
+    renewed.failed(start + 76s, 2min);
+    check("a changed route still respects Retry-After", !renewed.tryStart(2, start + 90s));
+    check("Retry-After releases renewed demand", renewed.tryStart(2, start + 196s));
 
     check("new generation refills an exhausted image immediately",
           retry.tryStart(2, start + 15s));

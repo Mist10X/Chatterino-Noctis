@@ -23,6 +23,7 @@
 #include <boost/functional/hash.hpp>
 #include <pajlada/signals/scoped-connection.hpp>
 #include <QBuffer>
+#include <QDateTime>
 #include <QFile>
 #include <QImageReader>
 #include <QNetworkAccessManager>
@@ -71,6 +72,36 @@ bool isTransientImageError(const NetworkResult &result)
         default:
             return false;
     }
+}
+
+std::chrono::milliseconds imageRetryAfter(const QByteArray &header)
+{
+    const auto value = header.trimmed();
+    bool numeric = false;
+    auto seconds = value.toLongLong(&numeric);
+    if (!numeric)
+    {
+        auto date = QString::fromLatin1(value);
+        if (date.endsWith(u" GMT"))
+            date.replace(date.size() - 3, 3, QStringLiteral("+0000"));
+        const auto time = QDateTime::fromString(date, Qt::RFC2822Date);
+        if (!time.isValid()) return {};
+        seconds = (QDateTime::currentDateTimeUtc().msecsTo(time) + 999) / 1000;
+    }
+    // A longer Retry-After needs no periodic timer. Demand checks the deadline.
+    return std::chrono::seconds(std::clamp<qint64>(seconds, 0, 315360000));
+}
+
+void queueImageLayout()
+{
+    static bool queued = false;
+    if (queued || isAppAboutToQuit()) return;
+    queued = true;
+    QMetaObject::invokeMethod(qApp, [] {
+        queued = false;
+        if (auto *app = tryGetApp())
+            app->getWindows()->forceLayoutChannelViews();
+    }, Qt::QueuedConnection);
 }
 
 std::pair<QSize, bool> limitedAutoScaleSize(
@@ -291,6 +322,8 @@ int64_t Frames::memoryUsage() const
 void Frames::clear()
 {
     assertInGuiThread();
+    if (this->animated())
+        DebugCount::decrease(DebugObject::AnimatedImage);
     if (!this->empty())
     {
         DebugCount::decrease(DebugObject::LoadedImage);
@@ -365,8 +398,6 @@ QList<Frame> readFrames(QImageReader &reader, const Url &url,
 
 void assignFrames(std::weak_ptr<Image> weak, QList<Frame> parsed)
 {
-    static bool isPushQueued;
-
     auto cb = [parsed = std::move(parsed), weak = std::move(weak)]() mutable {
         auto shared = weak.lock();
         if (!shared)
@@ -391,22 +422,7 @@ void assignFrames(std::weak_ptr<Image> weak, QList<Frame> parsed)
             }
         }
 
-        if (!isPushQueued)
-        {
-            isPushQueued = true;
-
-            QMetaObject::invokeMethod(
-                qApp,
-                [] {
-                    isPushQueued = false;
-                    auto *app = tryGetApp();
-                    if (app != nullptr)
-                    {
-                        app->getWindows()->forceLayoutChannelViews();
-                    }
-                },
-                Qt::QueuedConnection);
-        }
+        queueImageLayout();
     };
 
     postToGuiThread(cb);
@@ -479,9 +495,12 @@ ImagePtr Image::fromUrl(const Url &url, qreal scale, QSize expectedSize)
         }
     };
 
-    static std::unordered_map<CacheKey, std::weak_ptr<Image>, CacheKeyHash>
-        cache;
-    static std::mutex mutex;
+    struct Registry {
+        std::unordered_map<CacheKey, std::weak_ptr<Image>, CacheKeyHash> entries;
+        std::mutex mutex;
+    };
+    // Late-shutdown image destructors can outlive ordinary function statics.
+    static auto *registry = new Registry;
 
     const CacheKey key{
         .url = url,
@@ -491,16 +510,28 @@ ImagePtr Image::fromUrl(const Url &url, qreal scale, QSize expectedSize)
         .useExpectedSizeForRead = expectedSize.isValid(),
     };
 
-    std::lock_guard<std::mutex> lock(mutex);
-
-    auto shared = cache[key].lock();
-
-    if (!shared)
     {
-        cache[key] = shared = ImagePtr(new Image(url, scale, expectedSize));
+        std::lock_guard lock(registry->mutex);
+        auto it = registry->entries.find(key);
+        if (it != registry->entries.end())
+            if (auto image = it->second.lock()) return image;
     }
-
-    return shared;
+    auto candidate = ImagePtr(new Image(url, scale, expectedSize), [scale](Image *image) {
+        {
+            const CacheKey dead{image->url_, scale, image->expectedSize_,
+                                image->useExpectedSizeForRead_};
+            std::lock_guard lock(registry->mutex);
+            auto it = registry->entries.find(dead);
+            if (it != registry->entries.end() && it->second.expired())
+                registry->entries.erase(it);
+        }
+        delete image;
+    });
+    std::lock_guard lock(registry->mutex);
+    auto &entry = registry->entries[key];
+    if (auto image = entry.lock()) return image;
+    entry = candidate;
+    return candidate;
 }
 
 ImagePtr Image::fromAutoscaledUrl(const Url &url, uint16_t autoScale)
@@ -751,11 +782,11 @@ void Image::actuallyLoad(bool refreshCache)
     assertInGuiThread();
 
     auto weak = weakOf(this);
-    auto onFailure = [weak](bool retryable) {
-        runInGuiThread([weak, retryable] {
+    auto onFailure = [weak](bool retryable, std::chrono::milliseconds delay = {}) {
+        runInGuiThread([weak, retryable, delay] {
             if (auto shared = weak.lock())
             {
-                shared->failLoad(retryable);
+                shared->failLoad(retryable, delay);
             }
         });
     };
@@ -845,11 +876,12 @@ void Image::actuallyLoad(bool refreshCache)
         }
         assignFrames(shared, std::move(parsed));
     };
-    auto onError = [onFailure, retryGateway = this->retryThumbnailGatewayErrors_](const auto &result) {
+    auto onError = [onFailure](const auto &result) {
         const int status = result.status().value_or(0);
-        const bool temporaryGateway = status == 408 || status == 429 ||
-                                      status == 502 || status == 503 || status == 504;
-        onFailure(isTransientImageError(result) || (retryGateway && temporaryGateway));
+        const bool temporary = status == 408 || status == 429 || status == 500 ||
+                               status == 502 || status == 503 || status == 504;
+        onFailure(temporary || isTransientImageError(result),
+                  temporary ? imageRetryAfter(result.retryAfter()) : std::chrono::milliseconds{});
         return true;
     };
 
@@ -896,7 +928,7 @@ void Image::actuallyLoad(bool refreshCache)
     }
 }
 
-void Image::failLoad(bool retryable)
+void Image::failLoad(bool retryable, std::chrono::milliseconds delay)
 {
     assertInGuiThread();
 
@@ -904,17 +936,14 @@ void Image::failLoad(bool retryable)
     if (retryable && !this->url_.string.startsWith(u":/"))
     {
         // Keep the image selectable by ImageSet so renewed demand can recover it.
-        this->loadRetry_.failed(std::chrono::steady_clock::now());
+        this->loadRetry_.failed(std::chrono::steady_clock::now(), delay);
         this->scheduleRetry();
         return;
     }
 
     this->loadRetry_.finished();
     this->empty_ = true;
-    if (auto *app = tryGetApp())
-    {
-        app->getWindows()->forceLayoutChannelViews();
-    }
+    queueImageLayout();
 }
 
 void Image::scheduleRetry()
@@ -923,6 +952,7 @@ void Image::scheduleRetry()
 
     const auto now = std::chrono::steady_clock::now();
     if (this->retryScheduled_ || !this->loadRetry_.canSchedule() ||
+        this->loadRetry_.delay(now) > detail::ImageLoadRetry::demandLifetime ||
         !detail::ImageLoadRetry::recentlyNeeded(now, this->lastUsed_))
     {
         return;
@@ -993,73 +1023,55 @@ void ImageExpirationPool::removeImagePtr(Image *rawPtr)
     this->allImages_.erase(rawPtr);
 }
 
+std::vector<ImagePtr> ImageExpirationPool::snapshot()
+{
+    std::vector<ImagePtr> result;
+    std::lock_guard lock(this->mutex_);
+    result.reserve(this->allImages_.size());
+    for (auto it = this->allImages_.begin(); it != this->allImages_.end();)
+    {
+        if (auto image = it->second.lock())
+        {
+            result.push_back(std::move(image));
+            ++it;
+        }
+        else it = this->allImages_.erase(it);
+    }
+    return result;
+}
+
 void ImageExpirationPool::freeAll()
 {
+    for (const auto &image : this->snapshot())
     {
-        std::lock_guard<std::mutex> lock(this->mutex_);
-        for (auto it = this->allImages_.begin(); it != this->allImages_.end();)
-        {
-            auto img = it->second.lock();
-            img->expireFrames();
-            it = this->allImages_.erase(it);
-        }
+        image->expireFrames();
+        this->removeImagePtr(image.get());
     }
     this->freeOld();
 }
 
 void ImageExpirationPool::freeOld()
 {
-    std::lock_guard<std::mutex> lock(this->mutex_);
-
-    size_t numExpired = 0;
+    const auto images = this->snapshot();
+    const auto now = std::chrono::steady_clock::now();
+    size_t expired = 0;
     size_t eligible = 0;
-
-    auto now = std::chrono::steady_clock::now();
-    for (auto it = this->allImages_.begin(); it != this->allImages_.end();)
+    for (const auto &image : images)
     {
-        auto img = it->second.lock();
-        if (!img)
-        {
-            it = this->allImages_.erase(it);
-            continue;
-        }
-
-        if (img->frames_->empty())
-        {
-            ++it;
-            continue;
-        }
-
+        if (image->frames_->empty()) continue;
         ++eligible;
-
-        const auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - img->lastUsed_);
-        const auto customLifetimeMs =
-            img->frameCacheLifetimeMs_.load(std::memory_order_relaxed);
-        const auto lifetime =
-            customLifetimeMs > 0
-                ? std::chrono::milliseconds{customLifetimeMs}
-                : std::chrono::duration_cast<std::chrono::milliseconds>(
-                      IMAGE_POOL_IMAGE_LIFETIME);
-        if (diff > lifetime)
+        const auto custom = image->frameCacheLifetimeMs_.load(std::memory_order_relaxed);
+        const auto lifetime = custom > 0 ? std::chrono::milliseconds(custom) : IMAGE_POOL_IMAGE_LIFETIME;
+        if (now - image->lastUsed_ > lifetime)
         {
-            ++numExpired;
-            img->expireFrames();
-
-            it = this->allImages_.erase(it);
-            continue;
+            image->expireFrames();
+            this->removeImagePtr(image.get());
+            ++expired;
         }
-
-        ++it;
     }
-
-#    ifndef NDEBUG
-    qCDebug(chatterinoImage) << "freed frame data for" << numExpired << "/"
-                             << eligible << "eligible images";
-#    endif
-    DebugCount::set(DebugObject::LastImageGcExpired, numExpired);
+    DebugCount::set(DebugObject::LastImageGcExpired, expired);
     DebugCount::set(DebugObject::LastImageGcEligible, eligible);
-    DebugCount::set(DebugObject::LastImageGcLeft, this->allImages_.size());
+    DebugCount::set(DebugObject::LastImageGcLeft, images.size() - expired);
 }
 
 std::vector<ImageExpirationPool::ProviderUsage>
@@ -1131,26 +1143,16 @@ std::vector<ImageExpirationPool::ProviderUsage>
 
     std::map<QString, ProviderUsage> providers;
 
-    std::lock_guard<std::mutex> lock(this->mutex_);
-    for (auto it = this->allImages_.begin(); it != this->allImages_.end();)
+    for (const auto &img : this->snapshot())
     {
-        auto img = it->second.lock();
-        if (!img)
-        {
-            it = this->allImages_.erase(it);
-            continue;
-        }
-
         if (img->frames_->empty())
         {
-            ++it;
             continue;
         }
 
         const auto bytes = img->frames_->memoryUsage();
         if (bytes <= 0)
         {
-            ++it;
             continue;
         }
 
@@ -1164,7 +1166,6 @@ std::vector<ImageExpirationPool::ProviderUsage>
             usage.animatedImages += 1;
         }
 
-        ++it;
     }
 
     std::vector<ProviderUsage> result;

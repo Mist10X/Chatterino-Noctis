@@ -7,7 +7,14 @@
 #include "common/network/NetworkManager.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/network/PublicContentPath.hpp"
+#include "providers/kick/KickApi.hpp"
 #include "NetworkHelpers.hpp"
+#include "common/UiLanguage.hpp"
+#include "messages/Message.hpp"
+#include "mocks/BaseApplication.hpp"
+#include "mocks/Logging.hpp"
+#include "providers/kick/KickChannel.hpp"
+#include "providers/kick/KickChatServer.hpp"
 #include "Test.hpp"
 #include "util/QMagicEnum.hpp"
 
@@ -411,4 +418,78 @@ TEST(NetworkRequest, HttpBodyMultipart)
         waiter.waitForRequest();
         ASSERT_TRUE(success) << path;
     }
+}
+
+TEST(KickChannelMetadata, RetriesOnlyTemporaryFailures)
+{
+    for (const auto status : {0U, 408U, 429U, 500U, 502U, 503U, 599U})
+    {
+        EXPECT_TRUE((KickChannelInfoError{status, {}}.isRetryable())) << status;
+    }
+    for (const auto status : {400U, 401U, 403U, 404U, 410U, 600U})
+    {
+        EXPECT_FALSE((KickChannelInfoError{status, {}}.isRetryable())) << status;
+    }
+}
+
+TEST(KickChannel, RejoinStatusAndRecentMessageIds)
+{
+    using namespace chatterino;
+
+    class App : public mock::BaseApplication
+    {
+    public:
+        KickChatServer *getKickChatServer() override
+        {
+            return &this->kick;
+        }
+
+        ILogging *getChatLogger() override
+        {
+            return &this->logging;
+        }
+
+    private:
+        KickChatServer kick;
+        mock::EmptyLogging logging;
+    } app;
+
+    app.settings.disableSave();
+    app.settings.loadTwitchMessageHistoryOnConnect = false;
+
+    // No initialization or live traffic in this fixture. A mock chat server
+    // provides the channel's normal destruction path.
+    auto channel = std::make_shared<KickChannel>(QStringLiteral("fixture"));
+    channel->onChatJoined();
+    ASSERT_EQ(channel->countMessages(), 1);
+    auto connected = channel->getLastMessage();
+    ASSERT_TRUE(connected);
+    EXPECT_EQ(connected->platform, MessagePlatform::Kick);
+    EXPECT_TRUE(connected->flags.has(MessageFlag::ConnectedMessage));
+    EXPECT_EQ(connected->messageText, uiText("connected"));
+
+    channel->onChatJoined();
+    ASSERT_EQ(channel->countMessages(), 2);
+    auto reconnected = channel->getLastMessage();
+    ASSERT_TRUE(reconnected);
+    EXPECT_EQ(reconnected->platform, MessagePlatform::Kick);
+    EXPECT_TRUE(reconnected->flags.has(MessageFlag::ConnectedMessage));
+    EXPECT_EQ(reconnected->messageText, uiText("reconnected"));
+
+    const QString first = QStringLiteral("overlap");
+    EXPECT_TRUE(channel->rememberChatMessageID({}));
+    EXPECT_TRUE(channel->rememberChatMessageID({}));
+    EXPECT_TRUE(channel->rememberChatMessageID(first));
+    EXPECT_FALSE(channel->rememberChatMessageID(first));
+    for (int i = 1; i < 256; ++i)
+    {
+        ASSERT_TRUE(channel->rememberChatMessageID(QString::number(i)));
+    }
+    EXPECT_FALSE(channel->rememberChatMessageID(first));
+
+    const QString overflow = QStringLiteral("overflow");
+    EXPECT_TRUE(channel->rememberChatMessageID(overflow));
+    EXPECT_TRUE(channel->rememberChatMessageID(first));
+    EXPECT_FALSE(channel->rememberChatMessageID(overflow));
+    EXPECT_FALSE(channel->rememberChatMessageID(first));
 }

@@ -8,10 +8,13 @@
 #include "util/ThreadGuard.hpp"
 
 #include <QString>
+#include <QtContainerFwd>
 
 #include <map>
 #include <memory>
 #include <unordered_set>
+
+QT_FORWARD_DECLARE_CLASS(QThreadPool)
 
 namespace chatterino {
 
@@ -36,7 +39,8 @@ public:
 class Logging : public ILogging
 {
 public:
-    Logging(Settings &settings);
+    explicit Logging(Settings &settings);
+    ~Logging() override;
 
     void addMessage(const QString &channelName, MessagePtr message,
                     const QString &platformName,
@@ -46,6 +50,7 @@ public:
                       const QString &platformName) override;
 
 private:
+    std::unique_ptr<QThreadPool> writer_;
     using PlatformName = QString;
     using ChannelName = QString;
     std::map<PlatformName,

@@ -56,6 +56,22 @@ TEST(LimitedQueue, PushBack)
     SNAPSHOT_EQUALS(snapshot1, {1, 2}, "first snapshot same 3");
 }
 
+
+TEST(LimitedQueue, HistoryMergePreservesChangedQueueAndRespectsCapacity)
+{
+    LimitedQueue<int> queue(4);
+    queue.pushBack(1);
+    queue.pushBack(3);
+    const auto old = queue.getSnapshot();
+    queue.pushBack(4);
+    EXPECT_FALSE(queue.replaceIfUnchanged(old, {1, 2, 3}));
+    EXPECT_EQ(queue.getSnapshot(), (std::vector{1, 3, 4}));
+    EXPECT_TRUE(queue.replaceIfUnchanged(queue.getSnapshot(), {0, 1, 2, 3, 4}));
+    EXPECT_EQ(queue.getSnapshot(), (std::vector{1, 2, 3, 4}));
+    EXPECT_TRUE(queue.replaceIfUnchanged(queue.getSnapshot(), {2, 3}));
+    EXPECT_EQ(queue.getSnapshot(), (std::vector{2, 3}));
+}
+
 TEST(LimitedQueue, HistoryBatchRequiresTheSameTail)
 {
     LimitedQueue<int> queue(4);

@@ -605,8 +605,8 @@ public:
     pajlada::Signals::Signal<const QString &, const QString &, int>
         massGiftSubs;
 
-    /// Parent USERNOTICE id -> whether its recipient notices use the banner.
-    /// Bounded and channel-local; unknown parents must not hide chat messages.
+    /// Gift batches with a rendered summary, keyed by Twitch's batch ID.
+    /// Keep a bounded, channel-local cache so unpaired recipients stay visible.
     QCache<QString, bool> communityGiftBanners{128};
 
     pajlada::Signals::Signal<const std::vector<HelixMinimalUser> &>

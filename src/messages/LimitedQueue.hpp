@@ -6,6 +6,7 @@
 
 #include <boost/circular_buffer.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <mutex>
 #include <limits>
@@ -189,6 +190,28 @@ public:
         {
             this->buffer_.push_back(item);
         }
+        return true;
+    }
+
+    // Commit a merge planned without the queue lock only while its input
+    // still matches. A concurrent live append stays untouched on failure.
+    bool replaceIfUnchanged(const std::vector<T> &expected,
+                            const std::vector<T> &replacement)
+    {
+        std::unique_lock lock(this->mutex_);
+        if (this->buffer_.size() != expected.size() ||
+            !std::equal(expected.begin(), expected.end(), this->buffer_.begin()))
+        {
+            return false;
+        }
+        if (replacement.size() > expected.size())
+        {
+            this->reserveFor(replacement.size() - expected.size());
+        }
+        const auto keep = std::min(replacement.size(), this->limit_);
+        this->buffer_.clear();
+        this->buffer_.insert(this->buffer_.end(), replacement.end() - keep,
+                             replacement.end());
         return true;
     }
 

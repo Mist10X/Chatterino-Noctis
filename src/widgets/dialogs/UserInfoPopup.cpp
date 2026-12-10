@@ -5967,7 +5967,8 @@ bool UserInfoPopup::crossActionAvailable(bool requireResolvedLogin) const
 {
     const auto *twitchChannel =
         dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
-    if (this->isKick_ || this->isYouTube_ ||
+    if ((this->split_ && !this->split_->getModerationMode()) ||
+        this->isKick_ || this->isYouTube_ ||
         (this->userName_.isEmpty() && (requireResolvedLogin || this->userId_.isEmpty())) ||
         twitchChannel == nullptr || twitchChannel->roomId().isEmpty())
     {
@@ -7043,6 +7044,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             ids.insert(message->id);
         }
         int added = 0;
+        bool lookedUpColor = false;
         for (const auto &value : data.value("rows").toArray())
         {
             const auto row = value.toObject();
@@ -7083,7 +7085,11 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             }
             if (message.senderColor.isEmpty())
             {
-                this->publicHistoryColor_ = this->knownChatColor();
+                if (!lookedUpColor)
+                {
+                    this->publicHistoryColor_ = this->knownChatColor();
+                    lookedUpColor = true;
+                }
                 message.senderColor = this->publicHistoryColor_;
             }
             this->publicHistoryMessages_.push_back(makeUsercardModLogMessage(

@@ -4,6 +4,7 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "util/ProviderEmoteCache.hpp"
 #include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/ChannelStats.hpp"
 #include "providers/twitch/ModeratorAutoReplies.hpp"
@@ -1311,29 +1312,40 @@ void TwitchChannel::refreshSevenTVChannelEmotes(bool manualRefresh, bool backgro
     if (this->roomId().isEmpty())
         return;
 
-    if (!this->seventvSnapshotLoaded_ && !backgroundRefresh)
-    {
-    readProviderEmotesCache(
-        this->roomId(), "seventv", [this](auto jsonDoc) {
-            const auto json = jsonDoc.object();
-            const auto emoteSet = json["emote_set"].toObject();
-            if (!emoteSet["emotes"].isArray())
-                return;
-            const auto parsedEmotes = emoteSet["emotes"].toArray();
-            auto emoteMap = seventv::detail::parseEmotes(
-                parsedEmotes, SeventvEmoteSetKind::Channel);
-            this->setSeventvEmotes(std::make_shared<const EmoteMap>(emoteMap));
-            const auto info = SeventvEmotes::twitchChannelInfo(json, this->roomId());
-            this->seventvUserTwitchConnectionIndex_ = info.twitchConnectionIndex;
-            this->updateSeventvData(info.userID, info.emoteSetID);
-            this->seventvSnapshotLoaded_ = true;
-        });
-    }
-    const bool cacheHit = this->seventvSnapshotLoaded_;
-
     this->seventvSnapshotAttempt_.start();
     const auto request = ++this->seventvSnapshotRequest_;
     const auto revision = this->seventvLiveRevision_;
+    const auto room = this->roomId();
+    auto current = [weak = this->weakFromThis(), room, request, revision] {
+        auto self = weak.lock();
+        return self && self->roomId() == room && self->seventvSnapshotRequest_ == request &&
+               self->seventvLiveRevision_ == revision && getSettings()->enableSevenTVChannelEmotes;
+    };
+    if (!this->seventvSnapshotLoaded_ && !backgroundRefresh)
+    {
+        auto cacheCurrent = [weak = this->weakFromThis(), current] {
+            auto self = weak.lock();
+            return self && !self->seventvSnapshotLoaded_ && current();
+        };
+        readProviderEmotesCacheAsync(room, "seventv", [weak = this->weakFromThis(), room, cacheCurrent](const auto &doc) {
+            if (!cacheCurrent()) return;
+            const auto json = doc.object();
+            const QJsonValue rows = json["emote_set"].toObject()["emotes"];
+            if (!rows.isArray()) return;
+            const auto info = SeventvEmotes::twitchChannelInfo(json, room);
+            seventv::detail::buildEmoteSnapshot(rows.toArray(), SeventvEmoteSetKind::Channel, cacheCurrent,
+                [weak, info](auto &&map) {
+                    if (auto self = weak.lock())
+                    {
+                        self->setSeventvEmotes(std::make_shared<const EmoteMap>(std::move(map)));
+                        self->seventvUserTwitchConnectionIndex_ = info.twitchConnectionIndex;
+                        self->updateSeventvData(info.userID, info.emoteSetID);
+                        self->seventvSnapshotLoaded_ = true;
+                    }
+                });
+        });
+    }
+    const bool cacheHit = this->seventvSnapshotLoaded_;
 
     SeventvEmotes::loadChannelEmotes(
         this->weak_from_this(), this->roomId(),
@@ -1373,7 +1385,7 @@ void TwitchChannel::refreshSevenTVChannelEmotes(bool manualRefresh, bool backgro
                 }
             }
         },
-        manualRefresh, cacheHit, backgroundRefresh);
+        manualRefresh, cacheHit, backgroundRefresh, std::move(current));
 }
 
 void TwitchChannel::setBttvEmotes(std::shared_ptr<const EmoteMap> &&map)
@@ -2908,14 +2920,14 @@ void TwitchChannel::updateSeventvUser(
         dispatch.emoteSetID,
         [weak = this->weakFromThis(), dispatch, revision](auto &&emotes,
                                                 const auto &name) {
-            postToThread([weak, dispatch, emotes, name, revision]() {
+            postToThread([weak, dispatch, map = std::make_shared<EmoteMap>(std::move(emotes)), name, revision]() {
                 if (auto shared = weak.lock())
                 {
                     if (shared->seventvLiveRevision_ != revision ||
                         shared->seventvEmoteSetID() != dispatch.emoteSetID ||
                         !getSettings()->enableSevenTVChannelEmotes) return;
                     shared->seventvEmotes_.set(
-                        std::make_shared<EmoteMap>(emotes));
+                        map);
                     shared->seventvSnapshotLoaded_ = true;
                     shared->seventvSnapshotAttempt_.start();
                     auto builder =

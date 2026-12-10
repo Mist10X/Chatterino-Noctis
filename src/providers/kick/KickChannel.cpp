@@ -1,8 +1,10 @@
 #include "providers/kick/KickChannel.hpp"
+#include "util/ProviderEmoteCache.hpp"
 
 #include "Application.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/QLogging.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/emotes/EmoteController.hpp"
 #include "messages/Emote.hpp"
@@ -29,6 +31,8 @@
 #include "util/FormatTime.hpp"
 #include "util/Helpers.hpp"
 #include "util/PostToThread.hpp"
+
+#include <algorithm>
 
 using namespace Qt::Literals::StringLiterals;
 using namespace std::chrono_literals;
@@ -113,21 +117,31 @@ std::pair<std::shared_ptr<MessageThread>, MessagePtr>
 
 void KickChannel::reloadSeventvEmotes(bool manualRefresh)
 {
-    bool cacheHit = readProviderEmotesCache(
-        u"kick." % QString::number(this->userID()), "seventv",
-        [this](const auto &jsonDoc) {
-            const auto json = jsonDoc.object();
-            const auto emoteSet = json["emote_set"].toObject();
-            const auto parsedEmotes = emoteSet["emotes"].toArray();
-            auto emoteMap = seventv::detail::parseEmotes(
-                parsedEmotes, SeventvEmoteSetKind::Channel);
-            this->seventvEmotes_.set(
-                std::make_shared<const EmoteMap>(emoteMap));
-        });
-
+    const auto revision = ++this->seventvRevision_;
+    const auto user = this->userID();
+    auto current = [weak = this->weakFromThis(), revision, user] {
+        auto self = weak.lock();
+        return self && self->seventvRevision_ == revision && self->userID() == user;
+    };
+    const bool cacheHit = !this->seventvEmotes_.get()->empty();
+    auto networkReady = std::make_shared<bool>(false);
+    if (!cacheHit)
+    {
+        readProviderEmotesCacheAsync(u"kick." % QString::number(user), "seventv",
+            [weak = this->weakFromThis(), current, networkReady](const auto &doc) {
+                const QJsonValue rows = doc.object()["emote_set"].toObject()["emotes"];
+                if (!rows.isArray()) return;
+                seventv::detail::buildEmoteSnapshot(rows.toArray(), SeventvEmoteSetKind::Channel,
+                    [current, networkReady] { return current() && !*networkReady; },
+                    [weak](auto &&map) {
+                        if (auto self = weak.lock())
+                            self->seventvEmotes_.set(std::make_shared<const EmoteMap>(std::move(map)));
+                    });
+            });
+    }
     SeventvEmotes::loadKickChannelEmotes(
         this->weakFromThis(), this->userID(),
-        [weak = this->weakFromThis()](EmoteMap &&emotes,
+        [weak = this->weakFromThis(), networkReady](EmoteMap &&emotes,
                                       const SeventvEmotes::ChannelInfo &info) {
             auto self = weak.lock();
             if (!self)
@@ -135,12 +149,13 @@ void KickChannel::reloadSeventvEmotes(bool manualRefresh)
                 return;
             }
 
+            *networkReady = true;
             self->seventvEmotes_.set(
                 std::make_shared<const EmoteMap>(std::move(emotes)));
             self->seventvKickConnectionIndex_ = info.twitchConnectionIndex;
             self->updateSeventvData(info.userID, info.emoteSetID);
         },
-        manualRefresh, cacheHit);
+        manualRefresh, cacheHit, std::move(current));
 }
 
 std::shared_ptr<const EmoteMap> KickChannel::seventvEmotes() const
@@ -163,6 +178,7 @@ EmotePtr KickChannel::seventvEmote(EmoteNameView name) const
 void KickChannel::addSeventvEmote(
     const seventv::eventapi::EmoteAddDispatch &dispatch)
 {
+    ++this->seventvRevision_;
     auto emote = SeventvEmotes::addEmote(this->seventvEmotes_, dispatch);
     if (!emote)
     {
@@ -176,6 +192,7 @@ void KickChannel::addSeventvEmote(
 void KickChannel::updateSeventvEmote(
     const seventv::eventapi::EmoteUpdateDispatch &dispatch)
 {
+    ++this->seventvRevision_;
     auto updated = SeventvEmotes::updateEmote(this->seventvEmotes_, dispatch);
     if (!updated)
     {
@@ -191,6 +208,7 @@ void KickChannel::updateSeventvEmote(
 void KickChannel::removeSeventvEmote(
     const seventv::eventapi::EmoteRemoveDispatch &dispatch)
 {
+    ++this->seventvRevision_;
     auto removed = SeventvEmotes::removeEmote(this->seventvEmotes_, dispatch);
     if (!removed)
     {
@@ -209,16 +227,17 @@ void KickChannel::updateSeventvUser(
         return;
     }
 
+    const auto revision = ++this->seventvRevision_;
     this->updateSeventvData(this->seventvUserID_, dispatch.emoteSetID);
     SeventvEmotes::getEmoteSet(
         dispatch.emoteSetID,
-        [this, weak = weakOf<Channel>(this), dispatch](auto &&emotes,
+        [this, weak = weakOf<Channel>(this), dispatch, revision](auto &&emotes,
                                                        const auto &name) {
-            postToThread([this, weak, dispatch, emotes, name]() {
-                if (auto shared = weak.lock())
+            postToThread([this, weak, dispatch, map = std::make_shared<EmoteMap>(std::move(emotes)), name, revision]() {
+                if (auto shared = weak.lock(); shared && this->seventvRevision_ == revision)
                 {
                     this->seventvEmotes_.set(
-                        std::make_shared<EmoteMap>(emotes));
+                        map);
                     auto builder =
                         MessageBuilder(liveUpdatesUpdateEmoteSetMessage, "7TV",
                                        dispatch.actorName, name);
@@ -227,9 +246,9 @@ void KickChannel::updateSeventvUser(
                 }
             });
         },
-        [this, weak = weakOf<Channel>(this)](const auto &reason) {
-            postToThread([this, weak, reason]() {
-                if (auto shared = weak.lock())
+        [this, weak = weakOf<Channel>(this), revision](const auto &reason) {
+            postToThread([this, weak, reason, revision]() {
+                if (auto shared = weak.lock(); shared && this->seventvRevision_ == revision)
                 {
                     this->seventvEmotes_.set(EMPTY_EMOTE_MAP);
                     this->addSystemMessage(
@@ -529,12 +548,11 @@ void KickChannel::messageRemovedFromStart(const MessagePtr &msg)
     }
 }
 
-void KickChannel::resolveChannelInfo()
+void KickChannel::resolveChannelInfo(bool retrying)
 {
-    auto weak = this->weakFromThis();
-    KickApi::privateChannelInfo(
+    KickApi::privateChannelInfoWithStatus(
         this->getName(),
-        [weak](const ExpectedStr<KickPrivateChannelInfo> &res) {
+        [weak = this->weakFromThis(), retrying](const auto &res) {
             auto self = weak.lock();
             if (!self)
             {
@@ -543,14 +561,36 @@ void KickChannel::resolveChannelInfo()
 
             if (!res)
             {
+                const auto &error = res.error();
                 qCWarning(chatterinoKick)
-                    << *self
-                    << "Failed to resolve channel info:" << res.error();
-                self->addSystemMessage(u"Failed to resolve channel info: "_s %
-                                       res.error());
+                    << *self << "Failed to resolve channel info:" << error.message;
+                if (!error.isRetryable())
+                {
+                    self->addSystemMessage(
+                        error.status == 404 ? uiText("Kick channel not found.")
+                                            : uiText("Could not open the Kick chat."));
+                    return;
+                }
+                if (!retrying)
+                {
+                    self->addSystemMessage(
+                        uiText("Kick chat is unavailable. Reconnecting…"));
+                }
+                auto delay = self->channelInfoBackoff_.next();
+                if (error.status == 429)
+                {
+                    delay = std::max(delay, std::chrono::milliseconds(30000));
+                }
+                QTimer::singleShot(delay, [weak] {
+                    if (auto channel = weak.lock(); channel && !isAppAboutToQuit())
+                    {
+                        channel->resolveChannelInfo(true);
+                    }
+                });
                 return;
             }
 
+            self->channelInfoBackoff_.reset();
             self->initSubBadges(res->subBadges);
             self->slug_ = res->slug;
             self->setUserInfo(UserInit{
@@ -921,8 +961,55 @@ void KickChannel::initSubBadges(
     }
 }
 
+void KickChannel::onChatJoined()
+{
+    const bool rejoined = std::exchange(this->hasJoinedChat_, true);
+    MessageBuilder status(
+        systemMessage, rejoined ? uiText("reconnected") : uiText("connected"));
+    status->platform = MessagePlatform::Kick;
+    status->flags.set(MessageFlag::ConnectedMessage);
+    this->addMessage(status.release(), MessageContext::Original);
+
+    if (rejoined)
+    {
+        this->loadChannelHistory();
+    }
+}
+
+bool KickChannel::rememberChatMessageID(const QString &id)
+{
+    if (id.isEmpty())
+    {
+        return true;
+    }
+    if (!this->recentChatMessageIDs_.insert(id).second)
+    {
+        return false;
+    }
+
+    // Only keep the recent overlap between the live feed and the history page.
+    constexpr size_t MAX_RECENT_CHAT_IDS = 256;
+    this->recentChatMessageOrder_.push(id);
+    if (this->recentChatMessageOrder_.size() > MAX_RECENT_CHAT_IDS)
+    {
+        this->recentChatMessageIDs_.erase(this->recentChatMessageOrder_.front());
+        this->recentChatMessageOrder_.pop();
+    }
+    return true;
+}
+
 void KickChannel::loadChannelHistory()
 {
+    if (!getSettings()->loadTwitchMessageHistoryOnConnect)
+    {
+        return;
+    }
+    if (this->loadingHistory_)
+    {
+        this->historyReloadPending_ = true;
+        return;
+    }
+    this->loadingHistory_ = true;
     KickApi::privateChannelHistory(
         this->channelID_, [weak = this->weakFromThis()](const auto &res) {
             auto self = weak.lock();
@@ -934,31 +1021,34 @@ void KickChannel::loadChannelHistory()
             {
                 qCWarning(chatterinoKick)
                     << *self << "Failed to load channel history" << res.error();
-                return;
             }
-            BoostJsonObject obj(*res);
-            std::vector<MessagePtr> messages;
-            auto arr = obj["data"]["messages"].toArray();
-            if (arr.empty())
+            else if (getSettings()->loadTwitchMessageHistoryOnConnect)
             {
-                return;
-            }
-            for (auto i = static_cast<qsizetype>(arr.size() - 1); i >= 0; --i)
-            {
-                auto msg = arr.at(static_cast<size_t>(i));
-                if (msg["type"].toStringView() != "message")
+                auto rows = (*res)["data"]["messages"].toArray();
+                std::vector<MessagePtr> messages;
+                messages.reserve(rows.size());
+                for (auto i = rows.size(); i > 0; --i)
                 {
-                    continue;
+                    auto row = rows.at(i - 1);
+                    const auto type = row["type"].toStringView();
+                    if ((type != "message" && type != "reply") ||
+                        !self->rememberChatMessageID(row["id"].toQString()))
+                    {
+                        continue;
+                    }
+                    auto [message, highlight] =
+                        KickMessageBuilder::makeChatMessage(self.get(),
+                                                            row.toObject());
+                    message->flags.set(MessageFlag::RecentMessage);
+                    messages.emplace_back(std::move(message));
                 }
-                auto [ptr, highlight] = KickMessageBuilder::makeChatMessage(
-                    self.get(), msg.toObject());
-                messages.emplace_back(std::move(ptr));
+                self->fillInMissingMessages(messages);
             }
 
-            // Just use the Twitch setting here.
-            if (getSettings()->loadTwitchMessageHistoryOnConnect)
+            self->loadingHistory_ = false;
+            if (std::exchange(self->historyReloadPending_, false))
             {
-                self->fillInMissingMessages(messages);
+                self->loadChannelHistory();
             }
         });
 }

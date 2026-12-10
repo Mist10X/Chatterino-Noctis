@@ -34,6 +34,8 @@ class QPushButton;
 
 namespace chatterino {
 
+class CommandCompletionRow;
+
 class Split;
 class ChannelPointsLabel;
 class EmotePopup;
@@ -258,7 +260,7 @@ protected:
         QLabel *nukePreviewLabel;
         QWidget *commandCompletionWidget;
         QVBoxLayout *commandCompletionLayout;
-        std::array<QLabel *, 3> commandCompletionRows{};
+        std::array<CommandCompletionRow *, 3> commandCompletionRows{};
         QWidget *translationPreviewWidget;
         QLabel *translationPreviewLabel;
 #if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS

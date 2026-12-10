@@ -27,6 +27,9 @@
 #include "providers/twitch/PubSubManager.hpp"
 #include "OwnTimeoutChecks.hpp"
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+#    include "CommandCompletionChecks.hpp"
+#endif
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
 #    include "EmotePickerSizingChecks.hpp"
 #    include "UsercardModerationChecks.hpp"
 #endif
@@ -1618,6 +1621,10 @@ int main(int argc, char **argv)
         {{QStringLiteral("usercard-profile-links-check")}, QStringLiteral("Check Twitch name, stream link and ban database access in the usercard")},
         {{QStringLiteral("stats-demo")},
          QStringLiteral("Check stream statistics and render an offline fixture")},
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+        {{QStringLiteral("command-completion-checks")},
+         QStringLiteral("Check the compact command suggestion strip offline")},
+#endif
         {{QStringLiteral("own-timeout-checks")},
          QStringLiteral("Drive the own-timeout input states on a synthetic "
                         "channel and exit")},
@@ -3057,10 +3064,27 @@ int main(int argc, char **argv)
                     preview::requestTooltip(widget, widget->mapFromGlobal(global));
                     checks.append(QJsonObject{{"name", "chart hover survives delayed help events"},
                                               {"ok", preview::visibleTextTooltip() != nullptr}});
+                    QPointer<QWidget> originalChart(chart);
+                    auto *refreshTimer = widget->findChild<QTimer *>(QString(), Qt::FindDirectChildrenOnly);
+                    channel->addMessage(make(990011, 120), MessageContext::Original);
+                    const bool refreshed = refreshTimer &&
+                        QMetaObject::invokeMethod(refreshTimer, "timeout", Qt::DirectConnection);
+                    QCoreApplication::processEvents();
+                    checks.append(QJsonObject{{"name", "live data refresh preserves the chart and stationary tooltip"},
+                                              {"ok", refreshed && originalChart &&
+                                                   preview::visibleTextTooltip() != nullptr}});
+                    chart = widget->findChild<QWidget *>("StreamStatsActivityChart");
                     QEvent leave(QEvent::Leave);
                     QApplication::sendEvent(chart, &leave);
                     checks.append(QJsonObject{{"name", "chart hover closes on leaving"},
                                               {"ok", preview::visibleTextTooltip() == nullptr}});
+                    widget->showMinimized();
+                    QCoreApplication::processEvents();
+                    const bool paused = refreshTimer && !refreshTimer->isActive();
+                    widget->showNormal();
+                    QCoreApplication::processEvents();
+                    checks.append(QJsonObject{{"name", "statistics stop polling while minimized and resume on restore"},
+                                              {"ok", paused && refreshTimer->isActive()}});
                     noctistooltip::hideText();
                 }
                 else
@@ -3147,6 +3171,19 @@ int main(int argc, char **argv)
         host.grab().save(parser.value(QStringLiteral("screenshot")), "PNG");
         return 0;
     }
+#ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+    if (parser.isSet(QStringLiteral("command-completion-checks")))
+    {
+        const int result = commandcompletionchecks::run(
+            split, parser.value(QStringLiteral("report")),
+            parser.value(QStringLiteral("screenshot")),
+            parser.isSet(QStringLiteral("width"))
+                ? parser.value(QStringLiteral("width")).toInt()
+                : 620);
+        splitOwner.reset();
+        return result;
+    }
+#endif
     if (parser.isSet(QStringLiteral("own-timeout-checks")))
     {
         const int failed = owntimeout::runOwnTimeoutChecks(

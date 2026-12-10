@@ -1914,14 +1914,9 @@ void GeneralPage::initLayout(GeneralPageView &layout)
                  QStringLiteral("Kick"));
     SettingWidget::dropdown(uiText("Kick connection preference (requires restart)"),
                             s.kickConnectionPreference)
-        ->setTooltip(uiText("The transport to use for receiving Kick messages.\n"
-                     "- Default: Use Pusher.\n"
-                     "- Pusher: Use Kick's Pusher app. This was historically "
-                     "the default, but the web app has moved on.\n"
-                     "- Centrifugo: Use Kick's centrifugo instance. This is "
-                     "usually used by default on the web.\n"
-                     "- Any: Advertise support for both Pusher and Centrifugo. "
-                     "This matches the behaviour on the web.\n"))
+        ->setTooltip(uiText(
+            "Default and Any let Kick choose between Centrifugo and Pusher. "
+            "Select Centrifugo or Pusher to request only that transport."))
         ->addTo(layout);
 
     layout.addStretch();

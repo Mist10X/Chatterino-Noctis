@@ -379,6 +379,7 @@ MessageLayout::MessageLayout(MessagePtr message)
 
 MessageLayout::~MessageLayout()
 {
+    this->deleteBuffer();
     DebugCount::decrease(DebugObject::MessageLayout);
 }
 

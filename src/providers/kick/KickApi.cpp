@@ -353,6 +353,30 @@ void KickApi::privateChannelInfo(const QString &username,
                                         std::move(cb), username);
 }
 
+void KickApi::privateChannelInfoWithStatus(
+    const QString &username, std::function<void(ChannelInfoWithStatus)> cb)
+{
+    autoSlugifyImpl<KickPrivateChannelInfo>(
+        u"https://kick.com/api/v2/channels"_s,
+        [cb = std::move(cb)](auto res) {
+            if (!res)
+            {
+                auto [status, message] = std::move(res.error());
+                cb(makeUnexpected(KickChannelInfoError{status, std::move(message)}));
+                return;
+            }
+            if (res->channelID == 0 || res->chatroom.roomID == 0 ||
+                res->user.userID == 0)
+            {
+                cb(makeUnexpected(KickChannelInfoError{
+                    0, u"Missing channel identifiers in the Kick response"_s}));
+                return;
+            }
+            cb(*std::move(res));
+        },
+        false, username);
+}
+
 void KickApi::privateChannelInfoSmall(const QString &slug,
                                       Callback<KickPrivateChannelInfoSmall> cb)
 {

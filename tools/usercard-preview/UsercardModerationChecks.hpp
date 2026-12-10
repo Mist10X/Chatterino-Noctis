@@ -82,6 +82,45 @@ public:
         getSettings()->hideModActionsOnModUsercards = preferProtection;
     }
 
+    static void checkCrossActionsFollowMode(QJsonArray &checks)
+    {
+        const auto saved = getSettings()->moltorinoAuthAccounts.getValue();
+        getSettings()->moltorinoAuthAccounts = QStringLiteral(
+            R"([{"userId":"900901","login":"fixture_mod","token":"offline-test-token","valid":true,)"
+            R"("moderatedChannels":[{"id":"900902","login":"fixture_cross_room"}]}])");
+        Split split(nullptr);
+        UserInfoPopup card(false, &split, true);
+        card.setAttribute(Qt::WA_DeleteOnClose, false);
+        card.setAttribute(Qt::WA_DontShowOnScreen);
+        const auto channel = std::make_shared<TwitchChannel>(QStringLiteral("fixture_cross_room"));
+        TwitchChannelTestAccess::setFixtureRoomId(*channel, QStringLiteral("900902"));
+        TwitchChannelTestAccess::setFixtureModRole(*channel);
+        card.underlyingChannel_ = channel;
+        card.userName_ = QStringLiteral("fixture_viewer");
+        card.userId_ = QStringLiteral("42");
+        card.show();
+        card.userStateChanged_.invoke();
+
+        auto *cross = card.findChild<QWidget *>("UsercardCrossModerationActions");
+        const auto buttons = cross ? cross->findChildren<QWidget *>(QString{}, Qt::FindDirectChildrenOnly)
+                                   : QList<QWidget *>{};
+        const auto visible = [&](bool show) {
+            return cross && cross->isVisibleTo(&card) == show && buttons.size() == 2 &&
+                std::ranges::all_of(buttons, [&](const auto *button) {
+                    return button->isVisibleTo(&card) == show;
+                });
+        };
+        split.setModerationMode(true);
+        const bool available = card.crossActionAvailable() && visible(true);
+        split.setModerationMode(false);
+        const bool disabled = !card.crossActionAvailable() && visible(false);
+        split.setModerationMode(true);
+        const bool restored = card.crossActionAvailable() && visible(true);
+        checks.append(QJsonObject{{"name", "Both cross-channel actions follow moderation mode on the same Public card"},
+                                 {"ok", available && disabled && restored}});
+        getSettings()->moltorinoAuthAccounts = saved;
+    }
+
     static void checkResolvedIdentity(QJsonArray &checks)
     {
         UserInfoPopup card(false, nullptr, true);
@@ -219,6 +258,7 @@ inline QJsonArray checkQuickActionsFit(UserInfoPopup &popup, const QString &scre
         popup.grab().save(screenshot);
     UserInfoPopupTestAccess::checkResolvedIdentity(checks);
     UserInfoPopupTestAccess::checkTargetRoles(checks);
+    UserInfoPopupTestAccess::checkCrossActionsFollowMode(checks);
     return checks;
 }
 

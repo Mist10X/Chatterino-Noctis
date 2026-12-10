@@ -123,7 +123,7 @@ private:
     void setPixmap(const QPixmap &pixmap);
     void loadIfNeeded();
     void actuallyLoad(bool refreshCache = false);
-    void failLoad(bool retryable);
+    void failLoad(bool retryable, std::chrono::milliseconds delay);
     void scheduleRetry();
     void expireFrames();
 
@@ -178,6 +178,7 @@ public:
         size_t animatedImages = 0;
     };
 
+    std::vector<ImagePtr> snapshot();
     ImageExpirationPool();
     static ImageExpirationPool &instance();
 

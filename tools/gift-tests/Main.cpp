@@ -25,6 +25,7 @@
 #include "widgets/helper/ChannelView.hpp"
 
 #include <QApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -193,15 +194,26 @@ int main(int argc, char **argv)
     app.settings.showMassGiftBanner = true;
     app.settings.massGiftBannerMinimum = 5;
     auto small =
-        parse("msg-id=submysterygift;id=small;msg-param-mass-gift-count=4");
+        parse("msg-id=submysterygift;id=small;msg-param-mass-gift-count=3");
     check(small.size() == 1 && small[0]->giftNotice,
           "below minimum: styled summary");
     const QByteArray recipient = "msg-id=subgift;msg-param-recipient-id=43;"
                                  "msg-param-recipient-user-name=bob;msg-param-"
                                  "recipient-display-name=Bob;";
-    auto child = parse(recipient + "msg-param-community-gift-id=small");
-    check(child.size() == 1 && child[0]->giftNotice,
-          "small gift: recipient visible");
+    std::vector<MessagePtr> giftRecipients;
+    for (const auto *name : {"Bob", "Carol", "Dave"})
+    {
+        const auto tags = QByteArray("msg-id=subgift;msg-param-community-gift-id=small;")
+            + "msg-param-recipient-display-name=" + name
+            + ";msg-param-recipient-user-name=" + QByteArray(name).toLower()
+            + ";system-msg=Alice\\sgifted\\sa\\ssub\\sto\\s" + name + "!";
+        const auto gift = parse(tags, nullptr, false);
+        if (!gift.empty())
+            giftRecipients.push_back(gift.front());
+        check(gift.size() == 1 && gift.front()->giftNotice &&
+                  gift.front()->messageText.contains(QString::fromLatin1(name)),
+              QStringLiteral("three-gift batch: recipient %1 has their own row").arg(QString::fromLatin1(name)));
+    }
     check(parse("msg-id=submysterygift;id=large;msg-param-mass-gift-count=5")
               .empty(),
           "at minimum: summary replaced by banner");
@@ -213,14 +225,14 @@ int main(int argc, char **argv)
     check(parse(recipient + "msg-param-community-gift-id=missing").size() == 1,
           "unknown parent: never lose notice");
     check(parse(recipient).size() == 1, "individual gift remains visible");
-    check(parse("msg-id=standardpayforward").size() == 1,
-          "direct pay-forward notice remains visible");
-    check(parse("msg-id=communitypayforward").size() == 1,
-          "community pay-forward notice remains visible");
-    check(parse("msg-id=giftpaidupgrade;msg-param-sender-login=bob").size() == 1,
-          "gift subscription continuation remains visible");
-    check(parse("msg-id=anongiftpaidupgrade").size() == 1,
-          "anonymous gift subscription continuation remains visible");
+    check(parse("msg-id=standardpayforward").empty(),
+          "direct pay-forward notice stays hidden");
+    check(parse("msg-id=communitypayforward").empty(),
+          "community pay-forward notice stays hidden");
+    check(parse("msg-id=giftpaidupgrade;msg-param-sender-login=bob").empty(),
+          "gift subscription continuation stays hidden");
+    check(parse("msg-id=anongiftpaidupgrade").empty(),
+          "anonymous gift subscription continuation stays hidden");
     auto anon =
         parse("msg-id=anonsubmysterygift;id=anon;msg-param-mass-gift-count=2");
     check(anon.size() == 1 && anon[0]->giftNotice,
@@ -403,8 +415,14 @@ int main(int argc, char **argv)
     auto preview =
         std::make_shared<Channel>("gift-preview", Channel::Type::Misc);
     progress("adding preview messages");
-    preview->addMessage(small[0], MessageContext::Original);
-    preview->addMessage(child[0], MessageContext::Original);
+    if (!small.empty())
+    {
+        preview->addMessage(small.front(), MessageContext::Original);
+    }
+    for (const auto &gift : giftRecipients)
+    {
+        preview->addMessage(gift, MessageContext::Original);
+    }
     if (!raid.empty())
     {
         preview->addMessage(raid.front(), MessageContext::Original);

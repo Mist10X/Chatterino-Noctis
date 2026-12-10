@@ -181,28 +181,38 @@ QWidget *tile(const QString &value, const QString &caption,
 class RankRow : public QWidget
 {
 public:
-    RankRow(int place, QString name, QColor color, int count, double share,
-            ImagePtr picture = {})
+    explicit RankRow(int place)
         : place_(place)
-        , name_(std::move(name))
-        , color_(std::move(color))
-        , count_(count)
-        , share_(share)
-        , picture_(std::move(picture))
     {
         this->setObjectName(QStringLiteral("StreamStatsRankRow"));
-        // Animated emotes play like in chat: the frame follows the shared
-        // GIF clock, so rebuilding the list does not restart or jolt them.
-        if (this->picture_ && this->picture_->animated())
+        this->setFixedHeight(EMOTE_SIZE + 9);
+    }
+
+    void setData(const QString &name, const QColor &color, int count,
+                 double share, const ImagePtr &picture)
+    {
+        const bool ready = picture && picture->loaded();
+        const bool changed = name != name_ || count != count_ || color != color_ ||
+                             share != share_ || picture != picture_ || ready != ready_;
+        if (!changed)
+            return;
+        if (picture_ != picture || ready != ready_)
         {
-            this->gifConnection_ =
-                getApp()->getEmotes()->getGIFTimer()->signal.connect([this] {
-                    this->update();
+            gifConnection_ = pajlada::Signals::ScopedConnection{};
+            picture_ = picture;
+            ready_ = ready;
+            if (ready && picture_->animated())
+                gifConnection_ = getApp()->getEmotes()->getGIFTimer()->signal.connect([this] {
+                    if (isVisible() && !window()->isMinimized())
+                        update();
                 });
         }
-        this->setFixedHeight(EMOTE_SIZE + 9);
-        this->setAccessibleName(QStringLiteral("%1 — %2").arg(this->name_,
-                                                               number(count)));
+        name_ = name;
+        color_ = color;
+        count_ = count;
+        share_ = share;
+        setAccessibleName(QStringLiteral("%1 — %2").arg(name, number(count)));
+        update();
     }
 
 protected:
@@ -288,8 +298,9 @@ private:
     int place_;
     QString name_;
     QColor color_;
-    int count_;
-    double share_;
+    int count_ = -1;
+    double share_ = 0.;
+    bool ready_ = false;
     ImagePtr picture_;
     pajlada::Signals::ScopedConnection gifConnection_;
 };
@@ -299,41 +310,52 @@ private:
 class ActivityChart : public QWidget
 {
 public:
-    ActivityChart(const QMap<qint64, int> &perMinute, const QSet<qint64> &incomplete, qint64 fromMinute,
-                  qint64 toMinute)
+    ActivityChart()
     {
         this->setObjectName(QStringLiteral("StreamStatsActivityChart"));
         this->setMouseTracking(true);
         this->setMinimumHeight(140);
+    }
+
+    void setData(const QMap<qint64, int> &perMinute, const QSet<qint64> &incomplete,
+                 qint64 fromMinute, qint64 toMinute)
+    {
+        int stepSize = 1;
         const auto span = std::max<qint64>(1, toMinute - fromMinute + 1);
         for (int step : {1, 2, 5, 10, 15, 30, 60})
         {
-            this->step_ = step;
+            stepSize = step;
             if (span / step <= 90)
             {
                 break;
             }
         }
-        this->from_ = fromMinute - fromMinute % this->step_;
-        const auto count = (toMinute - this->from_) / this->step_ + 1;
-        this->bars_.fill(0, qsizetype(std::max<qint64>(1, count)));
-        this->missing_.fill(false, this->bars_.size());
+        const auto first = fromMinute - fromMinute % stepSize;
+        const auto count = (toMinute - first) / stepSize + 1;
+        QList<int> totals(std::max<qint64>(1, count), 0);
+        QList<bool> missing(totals.size(), false);
         for (auto minute : incomplete)
         {
-            const auto index = (minute - this->from_) / this->step_;
-            if (minute >= this->from_ && index >= 0 && index < this->missing_.size())
-                this->missing_[index] = true;
+            const auto index = (minute - first) / stepSize;
+            if (minute >= first && index < missing.size())
+                missing[index] = true;
         }
         for (auto it = perMinute.cbegin(); it != perMinute.cend(); ++it)
         {
-            const auto index = (it.key() - this->from_) / this->step_;
-            if (index >= 0 && index < this->bars_.size())
-            {
-                this->bars_[index] += it.value();
-            }
+            const auto index = (it.key() - first) / stepSize;
+            if (it.key() >= first && index < totals.size())
+                totals[index] += it.value();
         }
-        this->max_ = std::max(1, *std::max_element(this->bars_.cbegin(),
-                                                    this->bars_.cend()));
+        if (first == from_ && stepSize == step_ && totals == bars_ && missing == missing_)
+            return;
+        this->from_ = first;
+        this->step_ = stepSize;
+        this->bars_ = std::move(totals);
+        this->missing_ = std::move(missing);
+        this->max_ = std::max(1, *std::max_element(bars_.cbegin(), bars_.cend()));
+        if (this->hovered_ >= 0)
+            this->updateHover(this->mapToGlobal(this->hoverPoint_));
+        this->update();
     }
 
 protected:
@@ -418,11 +440,17 @@ protected:
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
+        this->hoverPoint_ = event->position().toPoint();
+        this->updateHover(event->globalPosition().toPoint());
+    }
+
+    void updateHover(const QPoint &global)
+    {
         const auto area = this->plot();
         const auto width = area.width() / double(this->bars_.size());
         const auto index = qsizetype(
-            std::floor((event->position().x() - area.left()) / width));
-        const auto hovered = area.contains(event->position()) &&
+            std::floor((this->hoverPoint_.x() - area.left()) / width));
+        const auto hovered = area.contains(this->hoverPoint_) &&
                                      index >= 0 && index < this->bars_.size()
                                  ? int(index)
                                  : -1;
@@ -449,7 +477,7 @@ protected:
                            number(this->bars_[hovered]));
         if (this->missing_[hovered])
             text += QStringLiteral("\n") + uiText("Chat history may be incomplete here.");
-        noctistooltip::showText(event->globalPosition().toPoint(), text, this);
+        noctistooltip::showText(global, text, this);
     }
 
     void leaveEvent(QEvent *) override
@@ -460,33 +488,42 @@ protected:
     }
 
 private:
-    QList<int> bars_;
-    QList<bool> missing_;
+    QList<int> bars_{0};
+    QList<bool> missing_{false};
     qint64 from_ = 0;
     int step_ = 1;
     int max_ = 1;
     int hovered_ = -1;
+    QPoint hoverPoint_;
 };
 
 template <typename T, typename Count>
-QList<std::pair<QString, T>> top(const QHash<QString, T> &all, Count count)
+QStringList top(const QHash<QString, T> &all, Count count)
 {
-    QList<std::pair<QString, T>> list;
-    list.reserve(all.size());
+    using Entry = std::pair<int, QString>;
+    const auto better = [](const Entry &a, const Entry &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    };
+    std::vector<Entry> leaders;
+    leaders.reserve(ROWS);
     for (auto it = all.cbegin(); it != all.cend(); ++it)
     {
-        list.append({it.key(), it.value()});
+        Entry row{count(it.value()), it.key()};
+        if (leaders.size() == ROWS)
+        {
+            if (!better(row, leaders.front()))
+                continue;
+            std::pop_heap(leaders.begin(), leaders.end(), better);
+            leaders.pop_back();
+        }
+        leaders.push_back(std::move(row));
+        std::push_heap(leaders.begin(), leaders.end(), better);
     }
-    std::partial_sort(list.begin(), list.begin() + std::min<qsizetype>(ROWS, list.size()), list.end(), [&](const auto &a, const auto &b) {
-        const auto left = count(a.second);
-        const auto right = count(b.second);
-        return left != right ? left > right : a.first < b.first;
-    });
-    if (list.size() > ROWS)
-    {
-        list.resize(ROWS);
-    }
-    return list;
+    std::sort_heap(leaders.begin(), leaders.end(), better);
+    QStringList names;
+    for (auto &row : leaders)
+        names.append(std::move(row.second));
+    return names;
 }
 
 QWidget *section(const QString &title, QWidget *body)
@@ -500,289 +537,369 @@ QWidget *section(const QString &title, QWidget *body)
     return widget;
 }
 
-/// Everything the window shows; `waiting` is set when a picture still loads.
-QWidget *build(const QString &channelName, bool anonymous, bool &waiting)
+class Ranking final : public QWidget
 {
-    ChannelStats::requestCategoryNames(channelName, anonymous);
-    const auto data = ChannelStats::get(channelName, anonymous);
-    auto *content = new QWidget;
-    content->setObjectName(QStringLiteral("content"));
-    auto *layout = new QVBoxLayout(content);
-    layout->setContentsMargins(18, 14, 18, 18);
-    layout->setSpacing(12);
-
-    // the channel and the stream
+public:
+    explicit Ranking(const QString &emptyText)
+        : rows_(new QVBoxLayout(this))
+        , empty_(label(emptyText, QStringLiteral("note")))
     {
+        rows_->setContentsMargins(0, 0, 0, 0);
+        rows_->setSpacing(4);
+        rows_->addWidget(empty_);
+        rows_->addStretch(1);
+    }
+
+    RankRow *row(int i)
+    {
+        if (i == entries_.size())
+        {
+            auto *entry = new RankRow(i + 1);
+            entries_.append(entry);
+            rows_->insertWidget(i, entry);
+        }
+        return entries_.at(i);
+    }
+
+    void setCount(int count)
+    {
+        empty_->setVisible(count == 0);
+        for (int i = 0; i < entries_.size(); ++i)
+            entries_[i]->setVisible(i < count);
+    }
+
+private:
+    QVBoxLayout *rows_;
+    QLabel *empty_;
+    QList<RankRow *> entries_;
+};
+
+class StreamStatsContent final : public QWidget
+{
+public:
+    StreamStatsContent(const QString &channel, bool anonymous)
+        : channel_(channel)
+        , anonymous_(anonymous)
+    {
+        setObjectName(QStringLiteral("content"));
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 14, 18, 18);
+        root->setSpacing(12);
         auto *head = new QHBoxLayout;
         head->setSpacing(10);
-        head->addWidget(label(channelName, QStringLiteral("channel")));
-        if (data.live)
-        {
-            head->addWidget(label(QStringLiteral("●  ") + uiText("LIVE"), QStringLiteral("live")));
-        }
-        head->addStretch(1);
-        layout->addLayout(head);
+        head->addWidget(label(channel, "channel"));
+        live_ = label(QStringLiteral("●  ") + uiText("LIVE"), "live");
+        head->addWidget(live_);
+        head->addStretch();
+        root->addLayout(head);
+        subtitle_ = label({}, "subtitle");
+        subtitle_->setWordWrap(true);
+        root->addWidget(subtitle_);
 
-        QString line;
+        body_ = new QWidget;
+        auto *layout = new QVBoxLayout(body_);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(12);
+        root->addWidget(body_);
+        root->addStretch();
+
+        auto *categories = card();
+        categoryRows_ = new QGridLayout(categories);
+        categoryRows_->setContentsMargins(12, 8, 12, 8);
+        categoryRows_->setVerticalSpacing(5);
+        categoryRows_->setColumnStretch(0, 1);
+        categoryEmpty_ = label(uiText("Category history is unavailable."), "note");
+        categoryEmpty_->setWordWrap(true);
+        categoryRows_->addWidget(categoryEmpty_, 0, 0, 1, 2);
+        categorySection_ = section(uiText("Stream categories"), categories);
+        layout->addWidget(categorySection_);
+
+        history_ = card();
+        auto *historyLayout = new QVBoxLayout(history_);
+        historyLayout->setContentsMargins(14, 10, 14, 12);
+        historyLayout->setSpacing(8);
+        load_ = new QPushButton(uiText("Load earlier statistics from public chat logs"));
+        connect(load_, &QPushButton::clicked, this, [this] {
+            load_->setEnabled(false);
+            ChannelStats::requestHistory(channel_, anonymous_);
+        });
+        historyNote_ = label({}, "note");
+        historyNote_->setWordWrap(true);
+        progress_ = new QProgressBar;
+        progress_->setRange(0, 100);
+        progress_->setTextVisible(false);
+        progress_->setFixedHeight(4);
+        historyLayout->addWidget(load_);
+        historyLayout->addWidget(historyNote_);
+        historyLayout->addWidget(progress_);
+        layout->addWidget(history_);
+
+        auto *grid = new QGridLayout;
+        grid->setSpacing(10);
+        const QStringList captions{uiText("messages"), uiText("chatters"), uiText("new in the chat"),
+            uiText("messages per minute"), uiText("subscriptions and gifts"), uiText("bans, timeouts and deletions")};
+        for (int i = 0; i < captions.size(); ++i)
+        {
+            auto *box = tile({}, captions[i], i == 3 ? QStringLiteral(" ") : QString{});
+            values_.push_back(box->findChild<QLabel *>("tileValue"));
+            if (i == 3)
+                peak_ = box->findChild<QLabel *>("tileNote");
+            grid->addWidget(box, i / 3, i % 3);
+            grid->setColumnStretch(i % 3, 1);
+        }
+        layout->addLayout(grid);
+        chart_ = new ActivityChart;
+        chartSection_ = section(uiText("Activity"), chart_);
+        layout->addWidget(chartSection_);
+        auto *note = label(uiText("Statistics may be incomplete after restarting Chatterino Noctis."), "tileNote");
+        note->setWordWrap(true);
+        layout->addWidget(note);
+
+        auto *columns = new QHBoxLayout;
+        columns->setSpacing(14);
+        chatters_ = new Ranking(uiText("No messages yet."));
+        emotes_ = new Ranking(uiText("No emotes yet."));
+        columns->addWidget(section(uiText("Most active chatters"), chatters_), 1);
+        columns->addWidget(section(uiText("Most used emotes"), emotes_), 1);
+        layout->addLayout(columns);
+    }
+
+    bool refresh()
+    {
+        ChannelStats::requestCategoryNames(channel_, anonymous_);
+        const auto data = ChannelStats::get(channel_, anonymous_);
         const auto now = QDateTime::currentDateTime();
+        live_->setVisible(data.live);
+        setSubtitle(data, now);
+        body_->setVisible(data.since.isValid());
         if (!data.since.isValid())
         {
-            line = uiText("This channel is not open, so nothing is counted.");
+            rankedMessages_ = -1;
+            return false;
         }
-        else if (data.live)
+        setCategories(data);
+        setHistory(data);
+        const auto end = data.live || data.perMinute.isEmpty() ? now :
+            QDateTime::fromSecsSinceEpoch((data.perMinute.lastKey() + 1) * 60);
+        const auto minutes = std::max<qint64>(1, data.since.secsTo(end) / 60);
+        const QStringList values{number(data.messages), number(data.chatters.size()), number(data.firstMessages),
+            QLocale().toString(double(data.messages) / double(minutes), 'f', 1),
+            number(data.subscriptions), number(data.moderation)};
+        for (int i = 0; i < values.size(); ++i)
+            values_[i]->setText(values[i]);
+
+        chartSection_->setVisible(!data.perMinute.isEmpty());
+        if (!data.perMinute.isEmpty())
         {
-            line = uiText("The stream started at %1 and has been going for %2")
-                       .arg(timeText(data.streamStarted),
-                            durationText(data.streamStarted.secsTo(now)));
+            int peak = 0;
+            qint64 peakMinute = 0;
+            for (auto it = data.perMinute.cbegin(); it != data.perMinute.cend(); ++it)
+            {
+                if (it.value() > peak)
+                {
+                    peak = it.value();
+                    peakMinute = it.key();
+                }
+            }
+            peak_->setText(uiText("peak %1 at %2").arg(number(peak),
+                timeText(QDateTime::fromSecsSinceEpoch(peakMinute * 60))));
+            const auto from = std::min(data.since.toSecsSinceEpoch() / 60, data.perMinute.firstKey());
+            const auto to = data.live ? now.toSecsSinceEpoch() / 60 : data.perMinute.lastKey();
+            chart_->setData(data.perMinute, data.incompleteMinutes, from, std::max(to, data.perMinute.lastKey()));
         }
+        peak_->setVisible(!data.perMinute.isEmpty());
+        return setRankings(data);
+    }
+
+private:
+    void setSubtitle(const ChannelStatsData &data, const QDateTime &now)
+    {
+        QString line;
+        if (!data.since.isValid())
+            line = uiText("This channel is not open, so nothing is counted.");
+        else if (data.live)
+            line = uiText("The stream started at %1 and has been going for %2")
+                .arg(timeText(data.streamStarted), durationText(data.streamStarted.secsTo(now)));
         else if (data.streamEnded.isValid())
         {
-            const auto duration = durationText(data.streamStarted.secsTo(data.streamEnded));
-            const auto start = timeText(data.streamStarted);
-            const auto end = timeText(data.streamEnded);
-            line = data.endWasObserved
-                ? uiText("Started at %1 · End detected at %2 · About %3").arg(start, end, duration)
-                : uiText("Started at %1 · Last seen live at %2 · At least %3").arg(start, end, duration);
+            const auto format = data.endWasObserved
+                ? uiText("Started at %1 · End detected at %2 · About %3")
+                : uiText("Started at %1 · Last seen live at %2 · At least %3");
+            line = format.arg(timeText(data.streamStarted), timeText(data.streamEnded),
+                              durationText(data.streamStarted.secsTo(data.streamEnded)));
         }
         else
-        {
-            line = uiText("The channel is offline: counting since %1, when the "
-                          "chat was opened")
-                       .arg(timeText(data.since));
-        }
+            line = uiText("The channel is offline: counting since %1, when the chat was opened").arg(timeText(data.since));
         if (data.streamStarted.isValid() && data.since > data.streamStarted)
             line += QStringLiteral("\n") + uiText("Statistics start at %1.").arg(timeText(data.since));
         if (data.countLimitReached)
             line += QStringLiteral("\n") + uiText("Counting stopped at the limit of 500,000 events.");
-        auto *sub = label(line, QStringLiteral("subtitle"));
-        sub->setWordWrap(true);
-        layout->addWidget(sub);
-        if (!data.since.isValid())
-        {
-            layout->addStretch(1);
-            return content;
-        }
+        subtitle_->setText(line);
     }
 
-    if (data.streamStarted.isValid())
+    void setCategories(const ChannelStatsData &data)
     {
-        auto *box = card();
-        auto *rows = new QVBoxLayout(box);
-        rows->setContentsMargins(12, 8, 12, 8);
-        rows->setSpacing(5);
-        for (const auto &category : data.categories)
+        categorySection_->setVisible(data.streamStarted.isValid());
+        if (!data.streamStarted.isValid())
+            return;
+        categoryEmpty_->setVisible(data.categories.isEmpty());
+        for (int i = 0; i < data.categories.size(); ++i)
         {
-            const auto name = category.name.isEmpty()
-                ? uiText("Twitch category %1").arg(category.id)
-                : category.name;
-            const auto time = category.seconds < 60
-                ? uiText("< 1 min")
-                : durationText(category.seconds);
-            auto *row = new QHBoxLayout;
-            auto *title = label(name, QStringLiteral("subtitle"));
-            title->setTextFormat(Qt::PlainText);
-            title->setWordWrap(true);
-            row->addWidget(title, 1);
-            row->addWidget(label(time, QStringLiteral("subtitle")), 0, Qt::AlignTop);
-            rows->addLayout(row);
-        }
-        if (data.categories.isEmpty())
-        {
-            auto *note = label(uiText("Category history is unavailable."), QStringLiteral("note"));
-            note->setWordWrap(true);
-            rows->addWidget(note);
-        }
-        layout->addWidget(section(uiText("Stream categories"), box));
-    }
-
-    // the beginning of the stream, read from the public logs
-    using History = ChannelStatsData::History;
-    if (data.history != History::NotNeeded && data.history != History::Done)
-    {
-        auto *box = card();
-        auto *boxLayout = new QVBoxLayout(box);
-        boxLayout->setContentsMargins(14, 10, 14, 12);
-        boxLayout->setSpacing(8);
-        QString text;
-        if (data.history == History::Available)
-        {
-            auto *load = new QPushButton(uiText("Load earlier statistics from public chat logs"), box);
-            QObject::connect(load, &QPushButton::clicked, load, [load, channelName, anonymous] {
-                load->setEnabled(false);
-                ChannelStats::requestHistory(channelName, anonymous);
-            });
-            boxLayout->addWidget(load);
-        }
-        else if (data.history == History::Loading)
-        {
-            const auto total = std::max<qint64>(
-                1, data.since.secsTo(data.historyUntil));
-            const auto done = data.since.secsTo(data.historyRead);
-            const int percent = int(std::clamp<qint64>(done * 100 / total, 0, 99));
-            text = uiText("Checking public chat logs through %1… %2%")
-                       .arg(timeText(data.historyUntil))
-                       .arg(percent);
-            auto *progress = new QProgressBar;
-            progress->setRange(0, 100);
-            progress->setValue(percent);
-            progress->setTextVisible(false);
-            progress->setFixedHeight(4);
-            auto *note = label(text, QStringLiteral("note"));
-            note->setWordWrap(true);
-            boxLayout->addWidget(note);
-            boxLayout->addWidget(progress);
-        }
-        else
-        {
-            text = data.history == History::Partial
-                       ? uiText("Some of the stream before %1 is missing from "
-                                "the public chat logs, so the numbers may be a "
-                                "little low.")
-                       : uiText("Public chat history before %1 is unavailable. Showing the messages that could be restored locally.");
-            auto *note = label(text.arg(timeText(data.historyUntil)),
-                               QStringLiteral("note"));
-            note->setWordWrap(true);
-            boxLayout->addWidget(note);
-        }
-        layout->addWidget(box);
-    }
-
-    // the numbers
-    {
-        const auto end = data.live || data.perMinute.isEmpty()
-                             ? QDateTime::currentDateTime()
-                             : QDateTime::fromSecsSinceEpoch(
-                                   (data.perMinute.lastKey() + 1) * 60);
-        const auto minutes = std::max<qint64>(1, data.since.secsTo(end) / 60);
-        int peak = 0;
-        qint64 peakMinute = 0;
-        for (auto it = data.perMinute.cbegin(); it != data.perMinute.cend();
-             ++it)
-        {
-            if (it.value() > peak)
+            if (i == categoryLabels_.size())
             {
-                peak = it.value();
-                peakMinute = it.key();
+                auto *name = label({}, "subtitle");
+                name->setTextFormat(Qt::PlainText);
+                name->setWordWrap(true);
+                auto *time = label({}, "subtitle");
+                categoryRows_->addWidget(name, i + 1, 0);
+                categoryRows_->addWidget(time, i + 1, 1, Qt::AlignTop);
+                categoryLabels_.emplaceBack(name, time);
             }
+            const auto &c = data.categories[i];
+            categoryLabels_[i].first->setText(c.name.isEmpty() ? uiText("Twitch category %1").arg(c.id) : c.name);
+            categoryLabels_[i].second->setText(c.seconds < 60 ? uiText("< 1 min") : durationText(c.seconds));
         }
-
-        auto *grid = new QGridLayout;
-        grid->setSpacing(10);
-        grid->addWidget(tile(number(data.messages), uiText("messages")), 0, 0);
-        grid->addWidget(tile(number(data.chatters.size()), uiText("chatters")),
-                        0, 1);
-        grid->addWidget(
-            tile(number(data.firstMessages), uiText("new in the chat")), 0,
-            2);
-        grid->addWidget(
-            tile(QLocale().toString(double(data.messages) / double(minutes), 'f',
-                                    1),
-                 uiText("messages per minute"),
-                 peak > 0 ? uiText("peak %1 at %2")
-                                .arg(number(peak),
-                                     timeText(QDateTime::fromSecsSinceEpoch(
-                                         peakMinute * 60)))
-                          : QString()),
-            1, 0);
-        grid->addWidget(tile(number(data.subscriptions),
-                             uiText("subscriptions and gifts")),
-                        1, 1);
-        grid->addWidget(tile(number(data.moderation),
-                             uiText("bans, timeouts and deletions")),
-                        1, 2);
-        for (int column = 0; column < 3; ++column)
+        for (int i = 0; i < categoryLabels_.size(); ++i)
         {
-            grid->setColumnStretch(column, 1);
+            categoryLabels_[i].first->setVisible(i < data.categories.size());
+            categoryLabels_[i].second->setVisible(i < data.categories.size());
         }
-        layout->addLayout(grid);
     }
 
-    // activity
-    if (!data.perMinute.isEmpty())
+    void setHistory(const ChannelStatsData &data)
     {
-        const auto from = data.since.toSecsSinceEpoch() / 60;
-        const auto to = data.live ? QDateTime::currentSecsSinceEpoch() / 60
-                                  : data.perMinute.lastKey();
-        layout->addWidget(section(
-            uiText("Activity"),
-            new ActivityChart(data.perMinute, data.incompleteMinutes, std::min(from, data.perMinute.firstKey()),
-                              std::max(to, data.perMinute.lastKey()))));
+        using History = ChannelStatsData::History;
+        history_->setVisible(data.history != History::NotNeeded && data.history != History::Done);
+        load_->setVisible(data.history == History::Available);
+        load_->setEnabled(data.history == History::Available);
+        progress_->setVisible(data.history == History::Loading);
+        historyNote_->setVisible(data.history != History::Available);
+        if (data.history == History::Loading)
+        {
+            const auto total = std::max<qint64>(1, data.since.secsTo(data.historyUntil));
+            const int percent = int(std::clamp<qint64>(data.since.secsTo(data.historyRead) * 100 / total, 0, 99));
+            historyNote_->setText(uiText("Checking public chat logs through %1… %2%").arg(timeText(data.historyUntil)).arg(percent));
+            progress_->setValue(percent);
+        }
+        else if (data.history == History::Partial || data.history == History::Unavailable)
+        {
+            const auto text = data.history == History::Partial
+                ? uiText("Some of the stream before %1 is missing from the public chat logs, so the numbers may be a little low.")
+                : uiText("Public chat history before %1 is unavailable. Showing the messages that could be restored locally.");
+            historyNote_->setText(text.arg(timeText(data.historyUntil)));
+        }
     }
-    auto *restartNote = label(
-        uiText("Statistics may be incomplete after restarting Chatterino Noctis."),
-        QStringLiteral("tileNote"));
-    restartNote->setWordWrap(true);
-    layout->addWidget(restartNote);
 
-    // the most active chatters and the most used emotes
+    bool setRankings(const ChannelStatsData &data)
     {
-        auto *columns = new QHBoxLayout;
-        columns->setSpacing(14);
-
-        auto *chatters = new QWidget;
-        auto *chattersLayout = new QVBoxLayout(chatters);
-        chattersLayout->setContentsMargins(0, 0, 0, 0);
-        chattersLayout->setSpacing(4);
-        const auto topChatters =
-            top(data.chatters, [](const ChannelStatsData::Chatter &chatter) {
-                return chatter.messages;
-            });
-        int place = 1;
-        for (const auto &[login, chatter] : topChatters)
+        if (rankedMessages_ != data.messages || rankedStream_ != data.streamId || rankedStart_ != data.since)
         {
-            chattersLayout->addWidget(new RankRow(
-                place++, chatter.name,
-                readable(chatter.color), chatter.messages,
-                double(chatter.messages) /
-                    double(topChatters.front().second.messages)));
+            rankedMessages_ = data.messages;
+            rankedStream_ = data.streamId;
+            rankedStart_ = data.since;
+            chatterKeys_ = top(data.chatters, [](const auto &chatter) { return chatter.messages; });
+            emoteKeys_ = top(data.emotes, [](const auto &emote) { return emote.uses; });
         }
-        if (topChatters.isEmpty())
+        chatters_->setCount(chatterKeys_.size());
+        for (int i = 0; i < chatterKeys_.size(); ++i)
         {
-            chattersLayout->addWidget(
-                label(uiText("No messages yet."), QStringLiteral("note")));
+            const auto chatter = data.chatters.value(chatterKeys_[i]);
+            chatters_->row(i)->setData(chatter.name, readable(chatter.color), chatter.messages,
+                double(chatter.messages) / std::max(1, data.chatters.value(chatterKeys_.front()).messages), {});
         }
-        chattersLayout->addStretch(1);
-
-        auto *emotes = new QWidget;
-        auto *emotesLayout = new QVBoxLayout(emotes);
-        emotesLayout->setContentsMargins(0, 0, 0, 0);
-        emotesLayout->setSpacing(4);
-        const auto topEmotes =
-            top(data.emotes, [](const ChannelStatsData::EmoteUse &use) {
-                return use.uses;
-            });
-        place = 1;
-        for (const auto &[name, use] : topEmotes)
+        emotes_->setCount(emoteKeys_.size());
+        bool waiting = false;
+        for (int i = 0; i < emoteKeys_.size(); ++i)
         {
-            ImagePtr picture;
-            if (use.emote)
-            {
-                picture = use.emote->images.getImage(2.F);
-                if (!picture->pixmapOrLoad())
-                {
-                    waiting = true;
-                }
-            }
-            emotesLayout->addWidget(new RankRow(
-                place++, name, QColor(), use.uses,
-                double(use.uses) / double(topEmotes.front().second.uses),
-                picture));
+            const auto use = data.emotes.value(emoteKeys_[i]);
+            const auto image = use.emote ? use.emote->images.getImage(2.F) : ImagePtr{};
+            if (image && !image->pixmapOrLoad() && !image->isEmpty())
+                waiting = true;
+            emotes_->row(i)->setData(emoteKeys_[i], {}, use.uses,
+                double(use.uses) / std::max(1, data.emotes.value(emoteKeys_.front()).uses), image);
         }
-        if (topEmotes.isEmpty())
-        {
-            emotesLayout->addWidget(
-                label(uiText("No emotes yet."), QStringLiteral("note")));
-        }
-        emotesLayout->addStretch(1);
-
-        columns->addWidget(section(uiText("Most active chatters"), chatters), 1);
-        columns->addWidget(section(uiText("Most used emotes"), emotes), 1);
-        layout->addLayout(columns);
+        return waiting;
     }
 
-    layout->addStretch(1);
-    return content;
-}
+    QString channel_;
+    bool anonymous_;
+    QWidget *body_;
+    QLabel *subtitle_;
+    QLabel *live_;
+    QWidget *categorySection_;
+    QGridLayout *categoryRows_;
+    QList<std::pair<QLabel *, QLabel *>> categoryLabels_;
+    QLabel *categoryEmpty_;
+    QWidget *history_;
+    QLabel *historyNote_;
+    QProgressBar *progress_;
+    QPushButton *load_;
+    QList<QLabel *> values_;
+    QLabel *peak_;
+    ActivityChart *chart_;
+    QWidget *chartSection_;
+    Ranking *chatters_;
+    Ranking *emotes_;
+    int rankedMessages_ = -1;
+    QString rankedStream_;
+    QDateTime rankedStart_;
+    QStringList chatterKeys_;
+    QStringList emoteKeys_;
+};
+
+class StreamStatsWindow final : public QDialog
+{
+public:
+    explicit StreamStatsWindow(QWidget *parent)
+        : QDialog(parent)
+        , timer(this)
+    {
+        timer.setInterval(5000);
+    }
+
+    QTimer timer;
+
+protected:
+    void showEvent(QShowEvent *event) override
+    {
+        QDialog::showEvent(event);
+        if (!isMinimized())
+            resume();
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        timer.stop();
+        QDialog::hideEvent(event);
+    }
+
+    void changeEvent(QEvent *event) override
+    {
+        QDialog::changeEvent(event);
+        if (event->type() != QEvent::WindowStateChange)
+            return;
+        if (isMinimized())
+            timer.stop();
+        else if (isVisible())
+            resume();
+    }
+
+private:
+    void resume()
+    {
+        if (timer.isActive())
+            return;
+        timer.start();
+        // The first snapshot is needed before fitting the opening geometry.
+        // On later shows, catch up immediately after the window becomes visible.
+        if (std::exchange(shown_, true))
+            QTimer::singleShot(0, this, [this] {
+                if (isVisible() && !isMinimized())
+                    QMetaObject::invokeMethod(&timer, "timeout", Qt::DirectConnection);
+            });
+    }
+    bool shown_ = false;
+};
 
 QString styleSheet()
 {
@@ -821,7 +938,7 @@ void showStreamStatsDialog(QWidget *parent, const QString &channelName, bool ano
         return;
     }
 
-    auto *dialog = new QDialog(parent);
+    auto *dialog = new StreamStatsWindow(parent);
     dialog->setObjectName(QStringLiteral("NoctisStreamStats"));
     open.insert(key, dialog);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -839,19 +956,12 @@ void showStreamStatsDialog(QWidget *parent, const QString &channelName, bool ano
     scroll->setFrameShape(QFrame::NoFrame);
     layout->addWidget(scroll);
 
-    auto *timer = new QTimer(dialog);
-    const auto refresh = [scroll, channelName, anonymous, timer] {
-        const auto position = scroll->verticalScrollBar()->value();
-        bool waiting = false;
-        scroll->setUpdatesEnabled(false);
-        delete scroll->takeWidget();
-        scroll->setWidget(build(channelName, anonymous, waiting));
-        scroll->verticalScrollBar()->setValue(position);
-        scroll->setUpdatesEnabled(true);
-        // sooner while emote pictures load
-        timer->start(waiting ? 1500 : 5000);
+    auto *content = new StreamStatsContent(channelName, anonymous);
+    scroll->setWidget(content);
+    const auto refresh = [dialog, content] {
+        dialog->timer.setInterval(content->refresh() ? 1500 : 5000);
     };
-    QObject::connect(timer, &QTimer::timeout, dialog, refresh);
+    QObject::connect(&dialog->timer, &QTimer::timeout, dialog, refresh);
     refresh();
 
     widgets::fitWindowToContent(dialog, screen, scroll->sizeHint());

@@ -105,8 +105,11 @@ void KickAccountManager::reloadUsers()
             case AddUserResponse::UserUpdated: {
                 qCDebug(chatterinoKick)
                     << "User" << data->username << "updated";
-                if (data->username == this->current()->username())
+                const auto currentUser = this->current();
+                if (QString::compare(data->username, currentUser->username(),
+                                     Qt::CaseInsensitive) == 0)
                 {
+                    getKickApi()->setAuth(currentUser->authToken());
                     this->currentUserChanged.invoke();
                 }
             }
@@ -141,6 +144,7 @@ void KickAccountManager::load()
         else
         {
             qCDebug(chatterinoKick) << "Kick user updated to anonymous";
+            getKickApi()->setAuth({});
             this->currentUser_ = this->anonymousUser_;
         }
 

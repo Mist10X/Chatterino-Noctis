@@ -21,17 +21,19 @@ TEST(Logging, ServerDateAndStreamFollowLogDirectory)
     app.settings.tryUseTwitchTimestamps = true;
     app.settings.separatelyStoreStreamLogs = true;
     app.settings.logPath = oldDir.path();
-    Logging logging(app.settings);
-    const auto send = [&](const QString &text) {
-        auto message = std::make_shared<Message>();
-        message->messageText = text;
-        message->serverReceivedTime = QDateTime(QDate(2024, 12, 31), QTime(23, 59, 59));
-        logging.addMessage("fixture", message, "twitch", "123");
-    };
-    send("before-move");
-    app.settings.logPath = newDir.path();
-    send("after-move");
-    logging.closeChannel("fixture", "twitch");
+    {
+        Logging logging(app.settings);
+        const auto send = [&](const QString &text) {
+            auto message = std::make_shared<Message>();
+            message->messageText = text;
+            message->serverReceivedTime = QDateTime(QDate(2024, 12, 31), QTime(23, 59, 59));
+            logging.addMessage("fixture", message, "twitch", "123");
+        };
+        send("before-move");
+        app.settings.logPath = newDir.path();
+        send("after-move");
+        logging.closeChannel("fixture", "twitch");
+    }
 
     const auto contents = [](const QTemporaryDir &dir, const QString &suffix) {
         QFile file(dir.filePath("Twitch/Channels/fixture/fixture-" + suffix + ".log"));

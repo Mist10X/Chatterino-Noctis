@@ -109,6 +109,17 @@ struct KickChannelInfo {
     QString slug;
 };
 
+struct KickChannelInfoError {
+    unsigned status;
+    QString message;
+
+    constexpr bool isRetryable() const
+    {
+        return status == 0 || status == 408 || status == 429 ||
+               (status >= 500 && status < 600);
+    }
+};
+
 class KickApi
 {
 public:
@@ -121,6 +132,11 @@ public:
 
     static void privateChannelInfo(const QString &username,
                                    Callback<KickPrivateChannelInfo> cb);
+
+    using ChannelInfoWithStatus =
+        Expected<KickPrivateChannelInfo, KickChannelInfoError>;
+    static void privateChannelInfoWithStatus(
+        const QString &username, std::function<void(ChannelInfoWithStatus)> cb);
 
     static void privateChannelInfoSmall(
         const QString &slug, Callback<KickPrivateChannelInfoSmall> cb);

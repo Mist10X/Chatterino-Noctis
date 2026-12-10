@@ -58,6 +58,51 @@ public:
 
 }  // namespace
 
+TEST(ChannelViewTest, LocalClearAndHistoryMergeAreIsolatedBetweenViews)
+{
+    MockApplication app;
+    auto room = std::make_shared<Channel>("fixture", Channel::Type::None);
+    const auto make = [](int seconds) {
+        auto msg = std::make_shared<Message>();
+        msg->id = QString::number(seconds);
+        msg->serverReceivedTime = QDateTime::fromSecsSinceEpoch(1'700'000'000 + seconds);
+        return msg;
+    };
+    const auto a = make(1), b = make(2), c = make(3), d = make(4), e = make(5);
+    ChannelView cleared(nullptr);
+    ChannelView retained(nullptr);
+    cleared.setChannel(room);
+    retained.setChannel(room);
+    room->addMessage(a, MessageContext::Repost);
+    room->addMessage(c, MessageContext::Repost);
+    const auto firstLayout = retained.getMessagesSnapshot().at(0);
+    const auto thirdLayout = retained.getMessagesSnapshot().at(1);
+    cleared.clearMessages();
+    room->fillInMissingMessages({a, b, b, c, d});
+    const auto &kept = retained.getMessagesSnapshot();
+    ASSERT_EQ(kept.size(), 4U);
+    EXPECT_EQ(kept.at(0), firstLayout);
+    EXPECT_EQ(kept.at(2), thirdLayout);
+    const auto &fresh = cleared.getMessagesSnapshot();
+    ASSERT_EQ(fresh.size(), 2U);
+    EXPECT_EQ(fresh.at(0)->getMessagePtr(), b);
+    EXPECT_EQ(fresh.at(1)->getMessagePtr(), d);
+    const auto latestLayout = kept.at(3);
+    room->fillInMissingMessages({d, e});
+    EXPECT_EQ(retained.getMessagesSnapshot().at(3), latestLayout);
+    EXPECT_EQ(retained.getMessagesSnapshot().size(), 5U);
+    EXPECT_EQ(cleared.getMessagesSnapshot().size(), 3U);
+
+    retained.setPausable(true);
+    retained.pause(PauseReason::Mouse);
+    room->fillInMissingMessages({make(0)});
+    ASSERT_EQ(retained.getMessagesSnapshot().size(), 5U);
+    EXPECT_EQ(retained.getMessagesSnapshot().front(), firstLayout);
+    retained.unpause(PauseReason::Mouse);
+    ASSERT_EQ(retained.getMessagesSnapshot().size(), 6U);
+    EXPECT_EQ(retained.getMessagesSnapshot().at(1), firstLayout);
+}
+
 TEST(ChannelViewTest, HistoryFillPreservesOrderAndDeduplicatesAcrossCapacity)
 {
     MockApplication app;

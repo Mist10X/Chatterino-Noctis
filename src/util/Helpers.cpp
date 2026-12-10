@@ -9,6 +9,10 @@
 #include "providers/twitch/TwitchCommon.hpp"
 #include "singletons/Paths.hpp"
 
+#include "util/PostToThread.hpp"
+#include "util/ProviderEmoteCache.hpp"
+
+#include <QSaveFile>
 #include <QDateTime>
 #include <QDirIterator>
 #include <QJsonObject>
@@ -524,55 +528,66 @@ void removeLastQS(QString &str)
 }
 
 void writeProviderEmotesCache(const QString &id, const QString &provider,
-                              const QByteArray &bytes)
+                             const QByteArray &bytes)
 {
-    auto *threadPool = QThreadPool::globalInstance();
-    if (threadPool == nullptr)
-    {
-        // Must be exiting - do nothing
-        return;
-    }
-
-    threadPool->start([bytes, id, provider]() {
-        QString cacheKey = id % "." % provider;
-        QFile responseCache(getApp()->getPaths().cacheFilePath(cacheKey));
-
-        if (responseCache.open(QIODevice::WriteOnly))
-        {
-            qCDebug(chatterinoCache)
-                << "Saved json response " << id << "." << provider;
-            responseCache.write(qCompress(bytes));
-        }
+    // Serial commits preserve the order of the snapshots accepted on the GUI.
+    static QThreadPool writer;
+    static const auto configured = [] { writer.setMaxThreadCount(1); return true; }();
+    Q_UNUSED(configured)
+    const auto path = getApp()->getPaths().cacheFilePath(id % "." % provider);
+    writer.start([path, bytes] {
+        const auto compressed = qCompress(bytes);
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(compressed) != compressed.size() ||
+            !file.commit())
+            qCWarning(chatterinoCache) << "Cannot commit provider emote cache" << file.errorString();
     });
 }
+
+namespace {
+
+QJsonDocument readEmoteDocument(const QString &path, const QString &provider, bool global)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    QJsonParseError error;
+    auto doc = QJsonDocument::fromJson(qUncompress(file.readAll()), &error);
+    if (error.error != QJsonParseError::NoError || doc.isNull())
+    {
+        qCWarning(chatterinoCache) << "Invalid provider emote cache" << error.errorString();
+        return {};
+    }
+    const auto root = doc.object();
+    const bool valid =
+        provider == u"seventv" ? (global ? root["emotes"] : root["emote_set"].toObject()["emotes"]).isArray() :
+        provider == u"frankerfacez" ? root["sets"].isObject() :
+        provider == u"betterttv" ? (global ? doc.isArray() : root["channelEmotes"].isArray() || root["sharedEmotes"].isArray()) :
+        true;
+    return valid ? doc : QJsonDocument{};
+}
+
+}  // namespace
 
 bool readProviderEmotesCache(const QString &id, const QString &provider,
                              const std::function<void(QJsonDocument)> &callback)
 {
-    QString cacheKey = id % "." % provider;
-    QFile responseCache(getApp()->getPaths().cacheFilePath(cacheKey));
+    auto doc = readEmoteDocument(getApp()->getPaths().cacheFilePath(id % "." % provider), provider, id == u"global");
+    if (doc.isNull()) return false;
+    callback(std::move(doc));
+    return true;
+}
 
-    if (responseCache.open(QIODevice::ReadOnly))
-    {
-        QJsonParseError parseError;
-        auto doc = QJsonDocument::fromJson(qUncompress(responseCache.readAll()),
-                                           &parseError);
-
-        if (parseError.error != QJsonParseError::NoError)
-        {
-            qCWarning(chatterinoCache)
-                << "Emote cache " << id << "." << provider
-                << " parsing failed: " << parseError.errorString();
-        }
-
-        qCDebug(chatterinoCache)
-            << "Loaded emote cache: " << id << "." << provider;
-        callback(doc);
-        return true;
-    }
-
-    // If the API call fails, we need to know if loading cached emotes was successful
-    return false;
+void readProviderEmotesCacheAsync(const QString &id, const QString &provider,
+                                 std::function<void(QJsonDocument)> callback)
+{
+    const auto path = getApp()->getPaths().cacheFilePath(id % "." % provider);
+    QThreadPool::globalInstance()->start([path, provider, global = id == u"global", callback = std::move(callback)] {
+        auto doc = readEmoteDocument(path, provider, global);
+        if (doc.isNull() || isAppAboutToQuit()) return;
+        postToThread([doc = std::move(doc), callback = std::move(callback)] {
+            if (!isAppAboutToQuit() && tryGetApp()) callback(doc);
+        });
+    });
 }
 
 namespace {

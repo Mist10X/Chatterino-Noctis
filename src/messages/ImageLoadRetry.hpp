@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -19,6 +20,7 @@ public:
 
     static constexpr unsigned maxAttempts = 3;
     static constexpr auto cooldown = std::chrono::seconds(5);
+    static constexpr auto recoveryWindow = std::chrono::minutes(1);
     static constexpr auto demandLifetime = std::chrono::seconds(60);
 
     void request()
@@ -28,6 +30,7 @@ public:
             this->generation_.reset();
             this->attempts_ = 0;
             this->nextAttempt_ = {};
+            this->serverRetryAt_ = {};
             this->pending_ = true;
         }
     }
@@ -46,7 +49,16 @@ public:
             this->nextAttempt_ = {};
         }
 
-        if (this->attempts_ >= maxAttempts || now < this->nextAttempt_)
+        if (now < this->serverRetryAt_)
+        {
+            return false;
+        }
+        // Only a new call from a visible consumer can reopen an exhausted window.
+        if (this->attempts_ >= maxAttempts && now >= this->nextAttempt_)
+        {
+            this->attempts_ = 0;
+        }
+        if (now < this->nextAttempt_)
         {
             return false;
         }
@@ -57,11 +69,13 @@ public:
         return true;
     }
 
-    void failed(TimePoint now)
+    void failed(TimePoint now, std::chrono::milliseconds serverDelay = {})
     {
         this->inFlight_ = false;
         this->pending_ = true;
-        this->nextAttempt_ = now + cooldown;
+        this->serverRetryAt_ = now + serverDelay;
+        this->nextAttempt_ = std::max(this->serverRetryAt_, now +
+            (this->attempts_ >= maxAttempts ? recoveryWindow : cooldown));
     }
 
     void finished()
@@ -83,9 +97,9 @@ public:
 
     std::chrono::milliseconds delay(TimePoint now) const
     {
+        const auto deadline = std::max(this->nextAttempt_, this->serverRetryAt_);
         return std::chrono::ceil<std::chrono::milliseconds>(
-            this->nextAttempt_ > now ? this->nextAttempt_ - now
-                                    : Clock::duration::zero());
+            deadline > now ? deadline - now : Clock::duration::zero());
     }
 
     static bool recentlyNeeded(TimePoint now, TimePoint lastUsed)
@@ -99,6 +113,7 @@ private:
     bool inFlight_ = false;
     bool pending_ = false;
     TimePoint nextAttempt_{};
+    TimePoint serverRetryAt_{};
 };
 
 }  // namespace chatterino::detail

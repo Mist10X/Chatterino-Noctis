@@ -10,6 +10,7 @@
 
 #include <QDir>
 #include <QStandardPaths>
+#include <QThreadPool>
 
 #include <memory>
 #include <utility>
@@ -17,7 +18,10 @@
 namespace chatterino {
 
 Logging::Logging(Settings &settings)
+    : writer_(std::make_unique<QThreadPool>())
 {
+    this->writer_->setMaxThreadCount(1);
+    this->writer_->setExpiryTimeout(-1);
     std::ignore = settings.loggedChannels.delayedItemsChanged.connect(
         [this, &settings]() {
             this->threadGuard.guard();
@@ -30,6 +34,12 @@ Logging::Logging(Settings &settings)
                 this->onlyLogListedChannels.insert(loggedChannel.channelName());
             }
         });
+}
+
+Logging::~Logging()
+{
+    this->loggingChannels_.clear();
+    this->writer_->waitForDone();
 }
 
 void Logging::addMessage(const QString &channelName, MessagePtr message,
@@ -55,28 +65,12 @@ void Logging::addMessage(const QString &channelName, MessagePtr message,
         }
     }
 
-    auto platIt = this->loggingChannels_.find(platformName);
-    if (platIt == this->loggingChannels_.end())
+    auto &channel = this->loggingChannels_[platformName][channelName];
+    if (!channel)
     {
-        auto *channel = new LoggingChannel(channelName, platformName);
-        channel->addMessage(message, streamID);
-        auto map = std::map<QString, std::unique_ptr<LoggingChannel>>();
-        this->loggingChannels_[platformName] = std::move(map);
-        auto &ref = this->loggingChannels_.at(platformName);
-        ref.emplace(channelName, channel);
-        return;
+        channel.reset(new LoggingChannel(channelName, platformName, *this->writer_));
     }
-    auto chanIt = platIt->second.find(channelName);
-    if (chanIt == platIt->second.end())
-    {
-        auto *channel = new LoggingChannel(channelName, platformName);
-        channel->addMessage(message, streamID);
-        platIt->second.emplace(channelName, channel);
-    }
-    else
-    {
-        chanIt->second->addMessage(message, streamID);
-    }
+    channel->addMessage(message, streamID);
 }
 
 void Logging::closeChannel(const QString &channelName,

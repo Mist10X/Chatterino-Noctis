@@ -87,6 +87,10 @@ namespace seventv::detail {
 
 EmoteMap parseEmotes(const QJsonArray &emoteSetEmotes,
                      SeventvEmoteSetKind kind);
+void buildEmoteSnapshot(QJsonArray emotes, SeventvEmoteSetKind kind,
+                        std::function<bool()> current,
+                        std::function<void(EmoteMap &&)> ready);
+
 struct SetChanges {
     std::vector<EmotePtr> added;
     std::vector<EmotePtr> removed;
@@ -115,11 +119,12 @@ public:
     static void loadChannelEmotes(
         const std::weak_ptr<Channel> &channel, const QString &channelId,
         std::function<void(EmoteMap &&, ChannelInfo)> callback,
-        bool manualRefresh, bool cacheHit, bool backgroundRefresh = false);
+        bool manualRefresh, bool cacheHit, bool backgroundRefresh,
+        std::function<bool()> current);
     static void loadKickChannelEmotes(
         const std::weak_ptr<KickChannel> &channel, uint64_t userID,
         std::function<void(EmoteMap &&, ChannelInfo)> callback,
-        bool manualRefresh, bool cacheHit);
+        bool manualRefresh, bool cacheHit, std::function<bool()> current);
 
     static std::optional<EmotePtr> addEmote(
         Atomic<std::shared_ptr<const EmoteMap>> &map,

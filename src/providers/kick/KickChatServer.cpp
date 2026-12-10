@@ -242,6 +242,11 @@ bool KickChatServer::onAppEvent(uint64_t roomID, uint64_t channelID,
 
 void KickChatServer::onChatMessage(KickChannel *channel, BoostJsonObject data)
 {
+    if (!channel->rememberChatMessageID(data["id"].toQString()))
+    {
+        return;
+    }
+
     auto [msg, highlight] = KickMessageBuilder::makeChatMessage(channel, data);
     if (msg)
     {
@@ -465,7 +470,7 @@ void KickChatServer::onJoin(uint64_t roomID) const
         qCWarning(chatterinoKick) << "No channel found for room" << roomID;
         return;
     }
-    existing->addSystemMessage("joined");
+    existing->onChatJoined();
 }
 
 std::shared_ptr<const EmoteMap> KickChatServer::globalEmotes() const

@@ -110,10 +110,10 @@ public:
                           const QString &roleAccount, const QStringList &channels,
                           const QString &ruleChannel, unsigned senderMask = 1,
                           const QString &reply = "fixture answer", bool allWords = false,
-                          int cooldownSeconds = 5)
+                          int cooldownSeconds = 5, bool mentionAuthor = false)
     {
         module.configureFixture(policy, roleAccount, channels, ruleChannel,
-                                senderMask, reply, allWords, cooldownSeconds);
+                                senderMask, reply, allWords, cooldownSeconds, mentionAuthor);
     }
 
     static void reloadRules(ModeratorAutoReplies &module)
@@ -1602,6 +1602,48 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     EXPECT_FALSE(module->hasGrant());
     ModeratorAutoRepliesTestAccess::setAccess(*module, true);
     EXPECT_TRUE(module->hasGrant());
+}
+
+TEST(IrcMessageHandler, ModeratorAutoReplyCanMentionTheAuthorWithoutReplying)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts = app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("fixturemod", "", "", "1000"));
+    accounts.load();
+    accounts.currentUsername = "fixturemod";
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision = 1;
+    policy.version = "1.0.0";
+    policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
+    policy.allowed = {"1000"};
+    policy.source = "return function(text,rules) if #rules>0 and text==rules[1].triggers[1] then return 1 end end";
+    ModeratorAutoRepliesTestAccess::configure(*module, policy, "1000", {"example"}, "example",
+        static_cast<unsigned>(moderator::SenderRole::Vip), "Fixture answer", false, 5, true);
+    auto channel = std::make_shared<TwitchChannel>("example");
+    TwitchChannelTestAccess::setRoomId(*channel, "3000");
+    TwitchChannelTestAccess::setMod(*channel, true);
+
+    int messages = 0;
+    int replies = 0;
+    pajlada::Signals::ScopedConnection messageConnection(channel->sendMessageSignal.connect(
+        [&](const QString &text, bool &sent) {
+            ++messages;
+            EXPECT_EQ(text, "@fixture_viewer Fixture answer");
+            sent = true;
+        }));
+    pajlada::Signals::ScopedConnection replyConnection(channel->sendReplySignal.connect(
+        [&](const QString &, const QString &, bool &) { ++replies; }));
+    Communi::TagsRef::MapType tags{{"id", "invalid-login"}, {"user-id", "2000"},
+                                   {"room-id", "3000"}, {"badges", "vip/1"}};
+    module->maybeReply(*channel, Communi::TagsRef(tags), "fixture question", "bad login");
+    EXPECT_EQ(messages, 0);
+    tags["id"] = "valid-login";
+    module->maybeReply(*channel, Communi::TagsRef(tags), "fixture question", "fixture_viewer");
+    module->maybeReply(*channel, Communi::TagsRef(tags), "fixture question", "fixture_viewer");
+    EXPECT_EQ(messages, 1);
+    EXPECT_EQ(replies, 0);
 }
 
 TEST(IrcMessageHandler, ModeratorAutoRepliesSelectedRoleAndCategoryReply)

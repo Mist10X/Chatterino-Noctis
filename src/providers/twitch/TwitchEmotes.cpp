@@ -8,6 +8,7 @@
 #include "common/QLogging.hpp"
 #include "common/UniqueAccess.hpp"
 #include "messages/Emote.hpp"
+#include "messages/WeakEmoteCache.hpp"
 #include "messages/Image.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "util/QStringHash.hpp"
@@ -278,10 +279,12 @@ EmotePtr TwitchEmotes::getOrCreateEmote(const EmoteId &id,
     auto name = TwitchEmotes::cleanUpEmoteCode(name_.string);
 
     auto cache = this->twitchEmotesCache_.access();
-    auto shared = (*cache)[id].lock();
+    const auto found = cache->find(id);
+    auto shared = found == cache->end() ? std::shared_ptr<Emote>{} : found->second.lock();
 
     if (!shared)
     {
+        detail::pruneExpiredEmoteIds(*cache, id);
         auto baseSize = getEmoteExpectedBaseSize(id);
         auto emote3xScaleFactor = getEmote3xScaleFactor(id);
         (*cache)[id] = shared = std::make_shared<Emote>(Emote{

@@ -7,6 +7,7 @@
 #include "providers/twitch/ModeratorModule.hpp"
 #include "providers/twitch/ModeratorReplyFeatures.hpp"
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
+#include "providers/twitch/AutoReplyMessage.hpp"
 #include "providers/twitch/AutoReplyWords.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/EventReplies.hpp"
@@ -72,6 +73,7 @@
 #include <QSignalBlocker>
 #include <QUrlQuery>
 #include <boost/signals2/connection.hpp>
+#include <optional>
 #include <algorithm>
 
 namespace chatterino {
@@ -252,6 +254,7 @@ struct ModeratorAutoReplies::Impl {
     bool enabled = false;
     int cooldown = 10;
     unsigned senderRoles = moderator::DEFAULT_SENDER_ROLES;
+    bool mentionAuthor = false;
     QHash<QString, qint64> manualTimers;
     QHash<QString, moderator::CategoryState> categoryStates;
     QHash<QString, QElapsedTimer> lastReplies;
@@ -356,6 +359,7 @@ struct ModeratorAutoReplies::Impl {
         enabled = false;
         cooldown = 10;
         senderRoles = moderator::DEFAULT_SENDER_ROLES;
+        mentionAuthor = false;
         manualTimers.clear();
         categoryStates.clear();
         QFile file(fileName());
@@ -365,6 +369,7 @@ struct ModeratorAutoReplies::Impl {
         enabled = data.value("enabled").toBool(false);
         cooldown = std::clamp(data.value("cooldown").toInt(10), 0, 300);
         senderRoles = moderator::decodeRoles(data.value("senderRoles"));
+        mentionAuthor = data.value("mentionAuthor").toBool(false);
         manualTimers = moderator::decodeTimers(data.value("manualTimers").toObject(), QDateTime::currentSecsSinceEpoch());
         for (const auto &entry : data.value("rules").toArray())
         {
@@ -380,7 +385,8 @@ struct ModeratorAutoReplies::Impl {
         }
     }
     bool save(bool newEnabled, int newCooldown, const QList<Rule> &newRules,
-              unsigned newSenderRoles, const QHash<QString, qint64> &newTimers)
+              unsigned newSenderRoles, const QHash<QString, qint64> &newTimers,
+              std::optional<bool> newMentionAuthor = std::nullopt)
     {
         if (!granted() || !rolesValid() || newCooldown < 0 || newCooldown > 300 ||
             newRules.size() > MAX_LOCAL_RULES || newSenderRoles > 15 || newTimers.size() > 1000)
@@ -399,10 +405,11 @@ struct ModeratorAutoReplies::Impl {
                                      {"repeatCommand", r.repeatCommand},
                                      {"enabled", r.enabled}, {"title", r.title}});
         }
+        const bool mention = newMentionAuthor.value_or(mentionAuthor);
         QSaveFile file(fileName());
         const auto raw = QJsonDocument(QJsonObject{{"enabled", newEnabled},
             {"cooldown", newCooldown}, {"rules", array}, {"senderRoles", moderator::encodeRoles(newSenderRoles)},
-            {"manualTimers", moderator::encodeTimers(newTimers)}}).toJson();
+            {"manualTimers", moderator::encodeTimers(newTimers)}, {"mentionAuthor", mention}}).toJson();
         if (raw.size() > 1024 * 1024 || !file.open(QIODevice::WriteOnly) || file.write(raw) != raw.size() || !file.commit())
             return false;
         repeatBatch.cancel();
@@ -410,6 +417,7 @@ struct ModeratorAutoReplies::Impl {
         enabled = newEnabled;
         cooldown = newCooldown;
         senderRoles = newSenderRoles;
+        mentionAuthor = mention;
         manualTimers = newTimers;
         return true;
     }
@@ -717,7 +725,8 @@ ModeratorAutoReplies::~ModeratorAutoReplies() = default;
 #ifdef CHATTERINO_WITH_TESTS
 void ModeratorAutoReplies::configureFixture(const moderator::Policy &policy,
     const QString &roleAccount, const QStringList &roles, const QString &ruleChannel,
-    unsigned senderMask, const QString &reply, bool allWords, int cooldownSeconds)
+    unsigned senderMask, const QString &reply, bool allWords, int cooldownSeconds,
+    bool mentionAuthor)
 {
     if (!getApp()->isTest())
         return;
@@ -742,6 +751,7 @@ void ModeratorAutoReplies::configureFixture(const moderator::Policy &policy,
     s.senderRoles = senderMask;
     s.rules = {{ruleChannel, {"fixture question"}, reply, true, true}};
     s.rules[0].allWords = allWords;
+    s.mentionAuthor = mentionAuthor;
     prepareRule(s.rules[0]);
     changed.invoke();
 }
@@ -874,7 +884,7 @@ void ModeratorAutoReplies::observeStream(TwitchChannel &channel)
 }
 
 void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef tags,
-                                       const QString &text)
+                                       const QString &text, const QString &login)
 {
     auto &s = *impl_;
     if (!s.enabled || !s.permittedChannel(channel))
@@ -975,7 +985,8 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     const auto matched = s.matcher->match(text, inputs);
     if (!matched)
         return;
-    auto reply = candidates.at(*matched)->reply.trimmed();
+    const auto &rule = *candidates.at(*matched);
+    auto reply = rule.reply.trimmed();
     if (reply.contains(u'{'))
     {
         auto expanded = s.expand(channel, reply);
@@ -984,10 +995,19 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     }
     if (!moderator::validReply(reply) || !s.permittedChannel(channel))
         return;
+    if (s.mentionAuthor)
+    {
+        reply = autoreply::withAuthorMention(login, reply);
+        if (reply.isEmpty())
+            return;
+    }
     if (!moderatorextension::claimReplyEvent(channel.roomId(),id))
         return;
     last.start(); global.start();
-    channel.sendReply(reply, id);
+    if (s.mentionAuthor)
+        channel.sendMessage(reply);
+    else
+        channel.sendReply(reply, id);
 }
 
 void ModeratorAutoReplies::open(QWidget *parent)
@@ -1178,6 +1198,18 @@ void ModeratorAutoReplies::open(QWidget *parent)
     cooldownRow->addWidget(cooldown);
     cooldownRow->addStretch();
     options->addLayout(cooldownRow);
+    auto *deliveryRow = new QHBoxLayout;
+    auto *deliveryMode = new QComboBox(optionsPage);
+    deliveryMode->setObjectName("AutoReplyDeliveryMode");
+    deliveryMode->addItem(uiText("Reply to message"), false);
+    deliveryMode->addItem(uiText("Mention the author (@username)"), true);
+    deliveryMode->setCurrentIndex(s.mentionAuthor ? 1 : 0);
+    auto *deliveryLabel = new QLabel(uiText("Send as"), optionsPage);
+    deliveryLabel->setBuddy(deliveryMode);
+    deliveryRow->addWidget(deliveryLabel);
+    deliveryRow->addWidget(deliveryMode);
+    deliveryRow->addStretch();
+    options->addLayout(deliveryRow);
     auto *rolesRow = new QHBoxLayout;
     rolesRow->addWidget(new QLabel(uiText("Reply to"), optionsPage));
     QList<std::pair<moderator::SenderRole, QCheckBox *>> roleChecks;
@@ -1327,10 +1359,11 @@ void ModeratorAutoReplies::open(QWidget *parent)
     pajlada::Signals::ScopedConnection changedConnection(changed.connect([&] {
         if (!accessStillValid()) dialog.reject();
     }));
-    auto saveOptions = [&](bool newEnabled, int newCooldown, unsigned mask) {
+    auto saveOptions = [&](bool newEnabled, int newCooldown, unsigned mask,
+                           std::optional<bool> mentionAuthor = std::nullopt) {
         if (!accessStillValid() || !s.rolesValid()) { dialog.reject(); return false; }
         if (!newEnabled) s.enabled = false; // stop immediately, even if writing fails
-        const bool saved = s.save(newEnabled, newCooldown, s.rules, mask, s.manualTimers);
+        const bool saved = s.save(newEnabled, newCooldown, s.rules, mask, s.manualTimers, mentionAuthor);
         if (saved) status->clear();
         else status->setText(uiText("Unable to save rules."));
         return saved;
@@ -1369,6 +1402,13 @@ void ModeratorAutoReplies::open(QWidget *parent)
     QObject::connect(edit, &QPlainTextEdit::textChanged, &dialog, updateRule);
     QObject::connect(reply, &QPlainTextEdit::textChanged, &dialog, updateRule);
     QObject::connect(matchMode, &QComboBox::currentIndexChanged, &dialog, updateRule);
+    QObject::connect(deliveryMode, &QComboBox::currentIndexChanged, &dialog, [&](int) {
+        if (!saveOptions(s.enabled, s.cooldown, s.senderRoles, deliveryMode->currentData().toBool()))
+        {
+            const QSignalBlocker blocker(deliveryMode);
+            deliveryMode->setCurrentIndex(s.mentionAuthor ? 1 : 0);
+        }
+    });
     QObject::connect(ruleEnabled, &QCheckBox::toggled, &dialog, updateRule);
     QObject::connect(add, &QPushButton::clicked, &dialog, [&] {
         updateRule();
@@ -1547,6 +1587,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
     {
         tabs->hide(); splitter->hide(); add->hide(); remove->hide(); save->hide();
         enabled->setEnabled(false); cooldown->setEnabled(false);
+        deliveryMode->setEnabled(false);
         for (const auto &[role, check] : roleChecks) check->setEnabled(false);
         timerPage->setEnabled(false);
     }

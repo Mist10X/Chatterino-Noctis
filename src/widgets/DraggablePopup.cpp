@@ -122,7 +122,7 @@ void DraggablePopup::togglePinned()
 }
 Button *DraggablePopup::createPinButton()
 {
-    this->pinButton_ = new SvgButton(this->pinDisabledSource_, this, {3, 3});
+    this->pinButton_ = new SvgButton(this->pinDisabledSource_, this, {1, 1});
     this->pinButton_->setScaleIndependentSize(18, 18);
     this->pinButton_->setToolTip(uiText("Pin Window"));
 

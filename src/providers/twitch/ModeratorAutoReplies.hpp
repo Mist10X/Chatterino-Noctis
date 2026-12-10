@@ -27,7 +27,7 @@ public:
     QHash<QString, QString> verifiedRooms() const;
     void open(QWidget *parent);
     void maybeReply(TwitchChannel &channel, Communi::TagsRef tags,
-                    const QString &text);
+                    const QString &text, const QString &login = {});
     void observeStream(TwitchChannel &channel);
     void observeEvent(TwitchChannel &channel, const eventreply::Event &event);
     pajlada::Signals::NoArgSignal changed;
@@ -39,7 +39,7 @@ private:
     void configureFixture(const moderator::Policy &policy, const QString &roleAccount,
                           const QStringList &roles, const QString &ruleChannel,
                           unsigned senderMask = 1, const QString &reply = QStringLiteral("fixture answer"),
-                          bool allWords = false, int cooldownSeconds = 5);
+                          bool allWords = false, int cooldownSeconds = 5, bool mentionAuthor = false);
     void reloadFixtureRules();
     void configureFixtureAccess(bool hasDecision, bool installationBlocked = false,
                                 const QStringList &revokedTwitchIds = {});

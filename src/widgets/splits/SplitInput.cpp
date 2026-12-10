@@ -76,6 +76,7 @@
 #include <QHash>
 #include <QLocale>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
@@ -96,6 +97,75 @@
 using namespace Qt::Literals::StringLiterals;
 
 namespace chatterino {
+
+class CommandCompletionRow : public QLabel
+{
+public:
+    using QLabel::QLabel;
+
+    void setEntry(const QString &command, const QString &usage, bool selected)
+    {
+        this->command_ = command;
+        this->usage_ = usage;
+        this->selected_ = selected;
+
+        // Keep the full syntax available to accessibility and mouse selection.
+        this->setText(command.isEmpty() ? usage
+                      : usage.isEmpty() ? command
+                                        : command + u' ' + usage);
+        this->update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        const auto colors = this->palette();
+        if (this->selected_)
+        {
+            const QRectF highlight = QRectF(this->rect()).adjusted(0, 1, 0, -1);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(colors.highlight());
+            painter.drawRoundedRect(highlight, 4, 4);
+
+            painter.setBrush(colors.link());
+            painter.drawRoundedRect(QRectF(2, 4, 2, this->height() - 8), 1, 1);
+        }
+
+        const QRectF area = this->contentsRect();
+        const QFontMetricsF usageMetrics(this->font());
+        const auto baseline = area.center().y() +
+                              (usageMetrics.ascent() - usageMetrics.descent()) / 2;
+        auto x = area.left();
+        if (!this->command_.isEmpty())
+        {
+            QFont commandFont(this->font());
+            commandFont.setWeight(std::max(commandFont.weight(), QFont::DemiBold));
+            const QFontMetricsF commandMetrics(commandFont);
+            const auto command = commandMetrics.elidedText(
+                this->command_, Qt::ElideRight, area.width());
+            painter.setFont(commandFont);
+            painter.setPen(colors.windowText().color());
+            painter.drawText(QPointF(x, baseline), command);
+            x += commandMetrics.horizontalAdvance(command) + 6;
+        }
+        if (!this->usage_.isEmpty() && x < area.right())
+        {
+            painter.setFont(this->font());
+            painter.setPen(colors.placeholderText().color());
+            painter.drawText(
+                QPointF(x, baseline),
+                usageMetrics.elidedText(this->usage_, Qt::ElideRight,
+                                        area.right() - x));
+        }
+    }
+
+private:
+    QString command_;
+    QString usage_;
+    bool selected_ = false;
+};
 
 namespace {
 
@@ -997,14 +1067,15 @@ void SplitInput::initLayout()
             .withoutMargin()
             .assign(&this->ui_.commandCompletionLayout);
     commandCompletionLayout->setSpacing(0);
+    commandCompletionLayout->setContentsMargins(2, 1, 2, 1);
     for (size_t i = 0; i < this->ui_.commandCompletionRows.size(); ++i)
     {
-        auto row = commandCompletionLayout.emplace<QLabel>().assign(
+        auto row = commandCompletionLayout.emplace<CommandCompletionRow>().assign(
             &this->ui_.commandCompletionRows[i]);
         row->setObjectName("commandCompletionRow");
-        row->setTextFormat(Qt::RichText);
-        row->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-        row->setContentsMargins(6, 1, 6, 1);
+        row->setTextFormat(Qt::PlainText);
+        row->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        row->setContentsMargins(7, 0, 7, 0);
         row->setCursor(Qt::PointingHandCursor);
         row->setProperty("commandCompletionRow", int(i));
         row->installEventFilter(this);
@@ -1362,6 +1433,12 @@ void SplitInput::relayoutParentWidgets()
 
 void SplitInput::themeChangedEvent()
 {
+    const auto blend = [](QColor from, QColor to, qreal weight) {
+        return QColor::fromRgbF(from.redF() + (to.redF() - from.redF()) * weight,
+                                from.greenF() + (to.greenF() - from.greenF()) * weight,
+                                from.blueF() + (to.blueF() - from.blueF()) * weight);
+    };
+
     auto iconColor = this->theme->splits.input.text;
     iconColor.setAlphaF(0.64F);
     for (auto *button : {this->ui_.chatModesButton, this->ui_.predictionButton, this->ui_.pollButton,
@@ -1382,11 +1459,6 @@ void SplitInput::themeChangedEvent()
         this->ui_.sendWaitStatus->setPalette(pointsPalette);
         const auto base = this->theme->splits.input.background;
         const auto accent = this->theme->accent;
-        const auto blend = [](QColor from, QColor to, qreal weight) {
-            return QColor::fromRgbF(from.redF() + (to.redF() - from.redF()) * weight,
-                                    from.greenF() + (to.greenF() - from.greenF()) * weight,
-                                    from.blueF() + (to.blueF() - from.blueF()) * weight);
-        };
         pointsPalette.setColor(QPalette::Window, blend(base, accent, .10));
         pointsPalette.setColor(QPalette::Mid, blend(base, accent, .24));
         pointsPalette.setColor(QPalette::Highlight, blend(base, accent, .17));
@@ -1432,13 +1504,6 @@ void SplitInput::themeChangedEvent()
                 .arg(this->theme->accent.name()));
         this->ui_.nukePreviewLabel->setStyleSheet(
             "color: #7a1111; background: rgba(255, 70, 70, 0.20);");
-        if (this->ui_.commandCompletionWidget != nullptr)
-        {
-            this->ui_.commandCompletionWidget->setStyleSheet(
-                "QWidget#commandCompletionWidget { background: rgba(245, "
-                "245, 245, 0.92); border-top: 1px solid rgba(0, 0, 0, "
-                "0.16); }");
-        }
         if (this->ui_.translationPreviewWidget != nullptr)
         {
             this->ui_.translationPreviewWidget->setStyleSheet(
@@ -1466,13 +1531,6 @@ void SplitInput::themeChangedEvent()
                 .arg(this->theme->accent.name()));
         this->ui_.nukePreviewLabel->setStyleSheet(
             "color: #ffb3b3; background: rgba(90, 20, 20, 0.32);");
-        if (this->ui_.commandCompletionWidget != nullptr)
-        {
-            this->ui_.commandCompletionWidget->setStyleSheet(
-                "QWidget#commandCompletionWidget { background: rgba(18, 18, "
-                "22, 0.94); border-top: 1px solid rgba(255, 255, 255, "
-                "0.14); }");
-        }
         if (this->ui_.translationPreviewWidget != nullptr)
         {
             this->ui_.translationPreviewWidget->setStyleSheet(
@@ -1492,9 +1550,23 @@ void SplitInput::themeChangedEvent()
     {
         this->ui_.vbox->setSpacing(this->marginForTheme());
     }
-    if (this->ui_.commandCompletionWidget != nullptr)
+    if (auto *suggestions = this->ui_.commandCompletionWidget)
     {
-        this->renderCommandCompletion();
+        const auto base = this->theme->splits.input.background;
+        const auto accent = this->theme->accent;
+        const auto text = this->theme->splits.input.text;
+        const auto surface = blend(base, accent, .06);
+        suggestions->setStyleSheet(
+            QStringLiteral("QWidget#commandCompletionWidget { background: %1; "
+                           "border: 1px solid %2; border-radius: 6px; }")
+                .arg(surface.name(), blend(surface, text, .15).name()));
+
+        auto palette = suggestions->palette();
+        palette.setColor(QPalette::WindowText, text);
+        palette.setColor(QPalette::PlaceholderText, blend(surface, text, .76));
+        palette.setColor(QPalette::Highlight, blend(surface, accent, .24));
+        palette.setColor(QPalette::Link, accent);
+        suggestions->setPalette(palette);
     }
 }
 
@@ -3767,11 +3839,6 @@ void SplitInput::renderCommandCompletion()
         first, 0,
         std::max(0, count - int(this->ui_.commandCompletionRows.size())));
 
-    const auto textColor = this->theme->splits.input.text.name(QColor::HexRgb);
-    auto muted = this->theme->splits.input.text;
-    muted.setAlphaF(this->theme->isLightTheme() ? 0.68F : 0.58F);
-    const auto mutedColor = muted.name(QColor::HexArgb);
-
     for (size_t rowIndex = 0; rowIndex < this->ui_.commandCompletionRows.size();
          ++rowIndex)
     {
@@ -3794,22 +3861,8 @@ void SplitInput::renderCommandCompletion()
         const auto selected =
             actualIndex == this->commandCompletionSelectedIndex_;
         row->setProperty("commandCompletionIndex", actualIndex);
-        row->setStyleSheet(
-            selected
-                ? QStringLiteral(
-                      "QLabel#commandCompletionRow { background: rgba(120, "
-                      "120, 120, 0.20); border: 0; }")
-                : QStringLiteral(
-                      "QLabel#commandCompletionRow { background: transparent; "
-                      "border: 0; }"));
-        row->setText(uiText(QStringLiteral(
-                         "<span style=\"font-weight:600; color:%1;\">%2</span>"
-                         "<span style=\"color:%3;\">%4%5</span>"))
-                         .arg(textColor, suggestion.completion.toHtmlEscaped(),
-                              mutedColor,
-                              suggestion.usage.isEmpty() ? QString()
-                                                         : QStringLiteral(" "),
-                              suggestion.usage.toHtmlEscaped()));
+        row->setEntry(suggestion.completion, suggestion.usage, selected);
+        row->setCursor(Qt::PointingHandCursor);
         row->show();
     }
 
@@ -4080,14 +4133,7 @@ void SplitInput::showCommandCompletionStatus(const QString &text)
         row->setProperty("commandCompletionIndex", -1);
         if (index == 0)
         {
-            row->setStyleSheet(
-                "QLabel#commandCompletionRow { background: transparent; "
-                "border: 0; }");
-            auto muted = this->theme->splits.input.text;
-            muted.setAlphaF(this->theme->isLightTheme() ? 0.68F : 0.58F);
-            row->setText(
-                uiText(QStringLiteral("<span style=\"color:%1;\">%2</span>"))
-                    .arg(muted.name(QColor::HexArgb), text.toHtmlEscaped()));
+            row->setEntry({}, text, false);
             row->setToolTip({});
             row->setCursor(Qt::ArrowCursor);
             row->show();
@@ -5150,10 +5196,11 @@ void SplitInput::updateFonts()
             int(std::round(6 * this->scale())), 0,
             int(std::round(6 * this->scale())), 0);
     }
-    auto commandCompletionFont =
-        app->getFonts()->getFont(FontStyle::UiMedium, this->scale());
+    const auto commandCompletionFont =
+        app->getFonts()->getFont(FontStyle::ChatReply, this->scale());
     const auto commandRowHeight =
-        std::max(18, int(std::round(20 * this->scale())));
+        std::max({18, qRound(20 * this->scale()),
+                  QFontMetrics(commandCompletionFont).height() + 2});
     for (auto *row : this->ui_.commandCompletionRows)
     {
         if (row == nullptr)
@@ -5163,8 +5210,8 @@ void SplitInput::updateFonts()
 
         row->setFont(commandCompletionFont);
         row->setFixedHeight(commandRowHeight);
-        row->setContentsMargins(int(std::round(6 * this->scale())), 0,
-                                int(std::round(6 * this->scale())), 0);
+        const auto margin = std::max(7, qRound(7 * this->scale()));
+        row->setContentsMargins(margin, 0, margin, 0);
     }
     this->updateActionRowCompactness();
 

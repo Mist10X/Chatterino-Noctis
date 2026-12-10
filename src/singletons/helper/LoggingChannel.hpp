@@ -4,11 +4,11 @@
 
 #pragma once
 
-#include <pajlada/signals/signalholder.hpp>
-#include <QFile>
 #include <QString>
 
 #include <memory>
+
+QT_FORWARD_DECLARE_CLASS(QThreadPool)
 
 namespace chatterino {
 
@@ -18,7 +18,7 @@ using MessagePtr = std::shared_ptr<const Message>;
 
 class LoggingChannel
 {
-    explicit LoggingChannel(QString _channelName, QString _platform);
+    LoggingChannel(QString channelName, QString platform, QThreadPool &pool);
 
 public:
     ~LoggingChannel();
@@ -32,22 +32,9 @@ public:
     void addMessage(const MessagePtr &message, const QString &streamID);
 
 private:
-    void openLogFile(const QString &date);
-    void openStreamLogFile(const QString &streamID);
-
-    const QString channelName;
-    const QString platform;
-    QString baseDirectory;
-    QString subDirectory;
-
-    QFile fileHandle;
-    QFile currentStreamFileHandle;
-    QString currentStreamID;
-
-    QString dateString;
-
-    /// ends with this logger (the setting outlives every channel)
-    pajlada::Signals::SignalHolder settingConnections_;
+    struct Writer;
+    const QString channelName_;
+    std::shared_ptr<Writer> writer_;
 
     friend class Logging;
 };

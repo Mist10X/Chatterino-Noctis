@@ -3,6 +3,7 @@
 #include "common/Atomic.hpp"
 #include "common/Channel.hpp"
 #include "common/ChannelChatters.hpp"
+#include "util/ExponentialBackoff.hpp"
 
 #include <pajlada/signals/signal.hpp>
 
@@ -10,6 +11,7 @@
 #include <map>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace chatterino {
 
@@ -144,6 +146,9 @@ public:
 
     EmotePtr getSubBadge(unsigned months);
 
+    void onChatJoined();
+    bool rememberChatMessageID(const QString &id);
+
     friend QDebug operator<<(QDebug dbg, const KickChannel &chan);
 
 protected:
@@ -156,7 +161,8 @@ private:
     uint64_t userID_ = 0;
     uint64_t channelID_ = 0;
 
-    void resolveChannelInfo();
+    void resolveChannelInfo(bool retrying = false);
+    ExponentialBackoff<6> channelInfoBackoff_{std::chrono::seconds(2)};
     void setUserInfo(UserInit init);
 
     size_t maxBurstMessages() const;
@@ -180,6 +186,11 @@ private:
     void initSubBadges(std::span<const KickPrivateChannelSubBadge> infos);
 
     void loadChannelHistory();
+    bool hasJoinedChat_ = false;
+    bool loadingHistory_ = false;
+    bool historyReloadPending_ = false;
+    std::unordered_set<QString> recentChatMessageIDs_;
+    std::queue<QString> recentChatMessageOrder_;
 
     // Kick usually calls this username
     QString displayName_;
@@ -188,6 +199,7 @@ private:
 
     Atomic<std::shared_ptr<const EmoteMap>> seventvEmotes_;
 
+    uint64_t seventvRevision_{};
     QString seventvUserID_;
     QString seventvEmoteSetID_;
     size_t seventvKickConnectionIndex_ = 0;

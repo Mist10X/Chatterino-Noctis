@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "messages/Emote.hpp"
+#include "messages/WeakEmoteCache.hpp"
 
 #include "common/Literals.hpp"
 
@@ -96,13 +97,15 @@ EmotePtr cachedOrMakeEmotePtr(
 {
     std::lock_guard<std::mutex> guard(mutex);
 
-    auto shared = cache[id].lock();
+    const auto found = cache.find(id);
+    auto shared = found == cache.end() ? EmotePtr{} : found->second.lock();
     if (shared && *shared == emote)
     {
         return shared;
     }
     else
     {
+        detail::pruneExpiredEmoteIds(cache, id);
         shared = std::make_shared<Emote>(std::move(emote));
         cache[id] = shared;
         return shared;

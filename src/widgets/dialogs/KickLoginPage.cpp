@@ -106,7 +106,8 @@ AuthParams startAuthSession()
 {
     auto base64Opts =
         QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals;
-    auto codeVerifier = generateRandomBytes(1024).toBase64(base64Opts);
+    // PKCE requires a 43-128 character verifier. 32 bytes encode to 43.
+    auto codeVerifier = generateRandomBytes(32).toBase64(base64Opts);
 
     QCryptographicHash h(QCryptographicHash::Sha256);
     h.addData(codeVerifier);
@@ -224,6 +225,7 @@ private:
         NetworkRequest(this->applySecretAndProxy(payload),
                        NetworkRequestType::Post)
             .header("Content-Type", "application/x-www-form-urlencoded")
+            .hideRequestBody()
             .payload(payload.toString(QUrl::FullyEncoded).toUtf8())
             .caller(this)
             .onError([this](const NetworkResult &result) {

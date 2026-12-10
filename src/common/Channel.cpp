@@ -65,10 +65,12 @@ Channel::Channel(const QString &name, Type type, bool watching)
 
     if (this->isKickChannel())
     {
+        this->platform_ = "kick";
         this->messagePlatform_ = MessagePlatform::Kick;
     }
     else if (this->isYouTubeChannel())
     {
+        this->platform_ = "youtube";
         this->messagePlatform_ = MessagePlatform::YouTube;
     }
     else
@@ -380,8 +382,48 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
     }
     if (appendAtEnd && this->messages_.pushBackIfLast(snapshot.back(), missing))
     {
-        this->filledInMessages.invoke(messages);
+        this->filledInMessages.invoke(missing);
         return;
+    }
+
+    // Common replay pages contain chronological ordinary messages. Consume
+    // the existing rows once, keeping system notices in their original slots
+    // and preserving the order of equal timestamps. A changed queue or a
+    // page with special anchors uses the per-anchor insertion path below.
+    const bool orderedPage =
+        tailOccurrences == 1 &&
+        std::ranges::all_of(missing, [&](const auto &msg) {
+            return !msg->id.isEmpty() && msg->serverReceivedTime.isValid() &&
+                   !msg->flags.has(MessageFlag::System) && !persistedModeration(msg);
+        }) &&
+        std::ranges::is_sorted(missing, {}, [](const auto &msg) {
+            return msg->serverReceivedTime;
+        });
+    if (orderedPage)
+    {
+        std::vector<MessagePtr> merged;
+        merged.reserve(snapshot.size() + missing.size());
+        auto incoming = missing.begin();
+        for (const auto &existing : snapshot)
+        {
+            if (existing->serverReceivedTime.isValid() &&
+                (!existing->flags.has(MessageFlag::System) ||
+                 persistedModeration(existing)))
+            {
+                while (incoming != missing.end() &&
+                       (*incoming)->serverReceivedTime < existing->serverReceivedTime)
+                {
+                    merged.push_back(*incoming++);
+                }
+            }
+            merged.push_back(existing);
+        }
+        merged.insert(merged.end(), incoming, missing.end());
+        if (this->messages_.replaceIfUnchanged(snapshot, merged))
+        {
+            this->filledInMessages.invoke(missing);
+            return;
+        }
     }
 
     // Keep track of the last message in the channel. We need this value
@@ -429,7 +471,7 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
         }
     }
 
-    this->filledInMessages.invoke(messages);
+    this->filledInMessages.invoke(missing);
 }
 
 void Channel::replaceMessage(const MessagePtr &message,

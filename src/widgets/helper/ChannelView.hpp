@@ -361,7 +361,7 @@ private:
     void messageRemoveFromStart(MessagePtr &message);
     void messageReplaced(size_t hint, const MessagePtr &prev,
                          const MessagePtr &replacement);
-    void messagesUpdated();
+    void messagesUpdated(const std::vector<MessagePtr> &added = {});
     /// The scrollbar after @a count older messages came in at the start.
     void shiftForMessagesAtStart(size_t count);
 
