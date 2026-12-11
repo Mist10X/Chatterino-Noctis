@@ -37,6 +37,7 @@
 #include "widgets/buttons/LabelButton.hpp"
 #include "widgets/buttons/PixmapButton.hpp"
 #include "widgets/buttons/TitlebarButton.hpp"
+#include "widgets/dialogs/FeedbackDialog.hpp"
 #include "widgets/dialogs/SettingsDialog.hpp"
 #include "widgets/dialogs/switcher/QuickSwitcherPopup.hpp"
 #include "widgets/dialogs/UpdateDialog.hpp"
@@ -57,6 +58,7 @@
 #endif
 
 #include <QApplication>
+#include <QDialog>
 #include <QTimer>
 #include <QPointer>
 #include <QCloseEvent>
@@ -304,6 +306,38 @@ void Window::addCustomTitlebarButtons()
         },
         TitleBarButtonStyle::Settings);
 
+#ifdef NOCTIS_PUBLIC_RELAY
+    auto *feedback = this->addTitleBarButton<PixmapButton>([this] {
+        showFeedbackDialog(this);
+    });
+    feedback->setObjectName("NoctisFeedbackButton");
+    feedback->setAccessibleName(uiText("Feedback"));
+    feedback->setToolTip(uiText("Feedback"));
+    QPixmap feedbackIcon(48, 48);
+    feedbackIcon.fill(Qt::transparent);
+    {
+        QPainter painter(&feedbackIcon);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QColor(144, 128, 202), 3.4, Qt::SolidLine,
+                           Qt::RoundCap, Qt::RoundJoin));
+        painter.drawRoundedRect(QRectF(8, 9, 32, 24), 6, 6);
+        painter.drawLine(QPointF(17, 34), QPointF(13, 39));
+        painter.drawLine(QPointF(18, 19), QPointF(30, 19));
+        painter.drawLine(QPointF(18, 24), QPointF(26, 24));
+    }
+    feedback->setPixmap(feedbackIcon);
+    const auto refreshFeedback = [this, feedback] {
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        feedback->setVisible(account && !account->isAnon());
+        if (auto *dialog = this->findChild<QDialog *>("NoctisFeedbackDialog",
+                                                      Qt::FindDirectChildrenOnly))
+            dialog->close();
+    };
+    this->bSignals_.emplace_back(
+        getApp()->getAccounts()->twitch.currentUserChanged.connect(refreshFeedback));
+    refreshFeedback();
+#endif
+
     // shown only while a newer Chatterino Noctis is out
     auto *update = this->addTitleBarButton<PixmapButton>([] {});
     initUpdateButton(*update, [] {}, this->signalHolder_);
@@ -351,8 +385,17 @@ void Window::addCustomTitlebarButtons()
             // before "Getting started": it tells an update from a new copy
             showWhatsNewIfUpdated(this);
             showWelcomeDialogIfNew(this);
+#ifdef NOCTIS_PUBLIC_RELAY
+            QTimer::singleShot(600, this, [this] { showFeedbackIntroIfNew(this); });
+#endif
         });
     }
+
+    this->userLabel_ = this->addTitleBarLabel([this] {
+        getApp()->getWindows()->showAccountSelectPopup(
+            this->userLabel_->mapToGlobal(
+                this->userLabel_->rect().bottomLeft()));
+    });
 
     auto &moderator = ModeratorAutoReplies::instance();
     auto *autoReplies = this->addTitleBarLabel([this] {
@@ -364,12 +407,6 @@ void Window::addCustomTitlebarButtons()
     autoReplies->setVisible(moderator.hasChannelAccess());
     this->signalHolder_.managedConnect(moderator.changed, [this, autoReplies] {
         autoReplies->setVisible(ModeratorAutoReplies::instance().hasChannelAccess());
-    });
-
-    this->userLabel_ = this->addTitleBarLabel([this] {
-        getApp()->getWindows()->showAccountSelectPopup(
-            this->userLabel_->mapToGlobal(
-                this->userLabel_->rect().bottomLeft()));
     });
 
     auto *health = this->addTitleBarButton<PixmapButton>([] {});

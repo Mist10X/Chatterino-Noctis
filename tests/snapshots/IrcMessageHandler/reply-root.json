@@ -148,8 +148,8 @@
                     "background": "#ffa0a0a4",
                     "flags": "ReplyButton",
                     "link": {
-                        "type": "ViewThread",
-                        "value": "72d76cb2-f34d-4a93-8005-61bf244456ee"
+                        "type": "ReplyToMessage",
+                        "value": "f0b45994-3e92-4c37-a35f-062072163d9d"
                     },
                     "padding": 2,
                     "tooltip": "",

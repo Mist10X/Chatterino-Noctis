@@ -1070,6 +1070,47 @@ TEST(IrcMessageHandler, RaidNoticeFromHistoryDoesNotGiveAnyoneABadge)
     EXPECT_EQ(parse("730001", ";is-raider=0"), 0);
 }
 
+TEST(IrcMessageHandler, ReplyButtonTargetsMessageInsideAnExistingThread)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    auto root = std::make_shared<Message>();
+    root->id = "thread-root";
+    root->loginName = "thread_owner";
+    auto thread = std::make_shared<MessageThread>(root);
+    const QByteArray data =
+        "@id=fixture-reply;user-id=730002;display-name=FixtureUser;"
+        "emotes=;reply-parent-msg-id=thread-root;reply-parent-user-login=thread_owner;"
+        "reply-parent-display-name=ThreadOwner;reply-parent-msg-body=Original "
+        ":fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :response";
+    std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(data, nullptr));
+    const auto [message, alert] = MessageBuilder::makeIrcMessage(
+        channel.get(), irc.get(), {}, "response", 0, thread);
+    ASSERT_EQ(message->replyThread, thread);
+
+    bool hasReplyButton = false;
+    bool hasThreadPreview = false;
+    for (const auto &element : message->elements)
+    {
+        const auto link = element->getLink();
+        if (element->getFlags().has(MessageElementFlag::ReplyButton))
+        {
+            hasReplyButton = true;
+            EXPECT_EQ(link.type, Link::ReplyToMessage);
+            EXPECT_EQ(link.value, message->id);
+        }
+        if (element->getFlags().has(MessageElementFlag::RepliedMessage) &&
+            link.type == Link::ViewThread)
+        {
+            hasThreadPreview = true;
+            EXPECT_EQ(link.value, root->id);
+        }
+    }
+    EXPECT_TRUE(hasReplyButton);
+    EXPECT_TRUE(hasThreadPreview);
+}
+
 TEST(IrcMessageHandler, DirectReplyNotificationsUseImmediateParentNotThreadRoot)
 {
     MockApplication app(QString::fromUtf8(R"({"highlighting":{"thread":{"directReplySoundOnly":true,"enableSound":true,"enableTaskbarFlashing":true}}})"));

@@ -2494,24 +2494,13 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
             tags.getOrEmpty("msg-id") != "announcement" &&
             !builder->flags.has(MessageFlag::Subscription))
         {
-            if (thread)
-            {
-                auto &img = getResources().buttons.replyThreadDark;
-                builder
-                    .emplace<CircularImageElement>(
-                        Image::fromResourcePixmap(img, 0.15), 2, Qt::gray,
-                        MessageElementFlag::ReplyButton)
-                    ->setLink({Link::ViewThread, thread->rootId()});
-            }
-            else
-            {
-                auto &img = getResources().buttons.replyDark;
-                builder
-                    .emplace<CircularImageElement>(
-                        Image::fromResourcePixmap(img, 0.15), 2, Qt::gray,
-                        MessageElementFlag::ReplyButton)
-                    ->setLink({Link::ReplyToMessage, builder->id});
-            }
+            const auto &image = thread ? getResources().buttons.replyThreadDark
+                                       : getResources().buttons.replyDark;
+            builder
+                .emplace<CircularImageElement>(
+                    Image::fromResourcePixmap(image, 0.15), 2, Qt::gray,
+                    MessageElementFlag::ReplyButton)
+                ->setLink({Link::ReplyToMessage, builder->id});
         }
     }
 

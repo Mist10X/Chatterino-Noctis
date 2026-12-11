@@ -28,6 +28,9 @@
 #include "OwnTimeoutChecks.hpp"
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
 #    include "CommandCompletionChecks.hpp"
+#    ifdef NOCTIS_PUBLIC_RELAY
+#        include "FeedbackChecks.hpp"
+#    endif
 #endif
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
 #    include "EmotePickerSizingChecks.hpp"
@@ -1624,6 +1627,10 @@ int main(int argc, char **argv)
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
         {{QStringLiteral("command-completion-checks")},
          QStringLiteral("Check the compact command suggestion strip offline")},
+#    ifdef NOCTIS_PUBLIC_RELAY
+        {{QStringLiteral("feedback-checks")},
+         QStringLiteral("Check feedback with a local Noctis Server stand-in")},
+#    endif
 #endif
         {{QStringLiteral("own-timeout-checks")},
          QStringLiteral("Drive the own-timeout input states on a synthetic "
@@ -1714,6 +1721,13 @@ int main(int argc, char **argv)
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
     installMenuStyle();
     noctistooltip::install();
+#    ifdef NOCTIS_PUBLIC_RELAY
+    if (parser.isSet(QStringLiteral("feedback-checks")))
+    {
+        return runFeedbackChecks(parser.value(QStringLiteral("report")),
+                                 parser.value(QStringLiteral("screenshot")));
+    }
+#    endif
     if (parser.isSet(QStringLiteral("usercard-profile-links-check")))
     {
         Split split(nullptr);

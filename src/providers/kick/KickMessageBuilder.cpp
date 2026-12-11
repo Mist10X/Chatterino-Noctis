@@ -315,24 +315,13 @@ void appendReply(KickMessageBuilder &builder, BoostJsonObject metadata)
 
 void appendReplyButtons(KickMessageBuilder &builder)
 {
-    if (builder->replyThread)
-    {
-        auto &img = getResources().buttons.replyThreadDark;
-        builder
-            .emplace<CircularImageElement>(Image::fromResourcePixmap(img, 0.15),
-                                           2, Qt::gray,
-                                           MessageElementFlag::ReplyButton)
-            ->setLink({Link::ViewThread, builder->replyThread->rootId()});
-    }
-    else
-    {
-        auto &img = getResources().buttons.replyDark;
-        builder
-            .emplace<CircularImageElement>(Image::fromResourcePixmap(img, 0.15),
-                                           2, Qt::gray,
-                                           MessageElementFlag::ReplyButton)
-            ->setLink({Link::ReplyToMessage, builder->id});
-    }
+    const auto &image = builder->replyThread ? getResources().buttons.replyThreadDark
+                                             : getResources().buttons.replyDark;
+    builder
+        .emplace<CircularImageElement>(Image::fromResourcePixmap(image, 0.15),
+                                       2, Qt::gray,
+                                       MessageElementFlag::ReplyButton)
+        ->setLink({Link::ReplyToMessage, builder->id});
 }
 
 void appendKickBadges(KickMessageBuilder &builder, BoostJsonArray badgesArr)

@@ -902,6 +902,7 @@ set(SOURCE_FILES
         widgets/TooltipWidget.cpp
         widgets/TooltipWidget.hpp
         widgets/Window.cpp
+        widgets/dialogs/FeedbackDialog.hpp
         widgets/Window.hpp
 
         widgets/buttons/Button.cpp
@@ -1643,6 +1644,7 @@ if (WIN32)
         WinToast)
     if (NOCTIS_PUBLIC_RELAY)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp
+            widgets/dialogs/FeedbackDialog.cpp
             widgets/helper/PublicBanHistoryWidget.cpp
             widgets/helper/PublicBanMarkers.cpp
             widgets/helper/PublicServerNoticeBanner.cpp)

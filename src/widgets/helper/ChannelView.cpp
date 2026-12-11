@@ -5309,10 +5309,18 @@ void ChannelView::handleLinkClick(QMouseEvent *event, const Link &link,
         }
         break;
         case Link::ReplyToMessage: {
-            if (layout->getMessagePtr()->isReplyable() !=
-                Message::ReplyStatus::NotReplyable)
+            const auto &message = layout->getMessagePtr();
+            switch (message->isReplyable())
             {
-                this->setInputReply(layout->getMessagePtr());
+                case Message::ReplyStatus::Replyable:
+                case Message::ReplyStatus::ReplyableWithThread:
+                    this->setInputReply(message);
+                    break;
+                case Message::ReplyStatus::NotReplyableWithThread:
+                    this->setInputReply(message->replyThread->root());
+                    break;
+                default:
+                    break;
             }
         }
         break;
