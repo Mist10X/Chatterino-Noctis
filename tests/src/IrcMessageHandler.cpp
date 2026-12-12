@@ -16,6 +16,8 @@
 #include <QSpinBox>
 #include <QTableWidget>
 #include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutoModerationJournal.hpp"
+#include <QEvent>
 #include <QCheckBox>
 #include <QPushButton>
 #include <QScrollArea>
@@ -2000,6 +2002,37 @@ TEST(IrcMessageHandler, DuplicateChannelPointRewardIrcMessageIgnored)
     EXPECT_EQ(channel->getLastMessage()->reward->title, "my reward");
 }
 
+namespace {
+
+void drainModerationIo()
+{
+    auto &io = chatterino::automoderation::ActionIo::instance();
+    // First deliver durable reservations, then writes queued by mock Helix.
+    for (int step = 0; step < 2; ++step)
+    {
+        ASSERT_TRUE(io.pool.waitForDone(5000));
+        QCoreApplication::sendPostedEvents(&io.receiver, QEvent::MetaCall);
+    }
+}
+
+QJsonObject readModerationData(QFile &settings)
+{
+    drainModerationIo();
+    auto doc = QJsonDocument::fromJson(settings.readAll()).object();
+    chatterino::automoderation::ActionLog file(settings.fileName());
+    chatterino::automoderation::ActionHistory state;
+    EXPECT_TRUE(file.load(doc.value("journal").toArray(), state));
+    QJsonArray rows;
+    for (const auto &id : std::as_const(state.order))
+    {
+        rows.append(state.entries.value(id));
+    }
+    doc.insert("journal", rows);
+    return doc;
+}
+
+}  // namespace
+
 TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApproval)
 {
     using namespace automoderation;
@@ -2050,6 +2083,7 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     auto observe=[&](QString messageId,QString sender,QString loginName,QString text,qint64 age=0){
         const auto now=QDateTime::currentMSecsSinceEpoch();
         observeAutoModerationHeldMessage(*channel,"730202",sender,loginName,messageId,text,now-age,now);
+        drainModerationIo();
     };
     observe(id,"730203","helduser","apple");
     EXPECT_EQ(bans,0);
@@ -2073,6 +2107,11 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     eventsub::lib::messages::Metadata metadata{};
     metadata.messageTimestamp=std::chrono::system_clock::now();
     connection.onAutomodMessageHold(metadata,payload);
+    // Duplicate arrival before the durable reservation callback must
+    // neither dispatch early nor perform a second role lookup.
+    EXPECT_EQ(bans, 0);
+    observe(id,"730203","helduser","p");
+    drainModerationIo();
     EXPECT_EQ(bans,1);
     EXPECT_EQ(rosterCalls,1);
     observe(id,"730203","helduser","p");
@@ -2082,6 +2121,7 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(raw,nullptr));
     VectorMessageSink sink(channel->sinkTraits());
     IrcMessageHandler::parsePrivMessageInto(dynamic_cast<Communi::IrcPrivateMessage *>(irc.get()),sink,channel.get(),true);
+    drainModerationIo();
     EXPECT_EQ(bans,1);
     QThread::msleep(1050);
     observe(vipId,"730204","heldvip","p");
@@ -2107,7 +2147,7 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     setAutoModerationRoleFetcherForTesting({});
     QFile file(path);
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
-    const auto entries=QJsonDocument::fromJson(file.readAll()).object()["journal"].toArray();
+    const auto entries=readModerationData(file)["journal"].toArray();
     ASSERT_EQ(entries.size(),4);
     EXPECT_EQ(entries[0].toObject()["status"].toString(),"Action confirmed");
     EXPECT_EQ(entries[1].toObject()["status"].toString(),"Protected or excluded target");
@@ -2180,6 +2220,7 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
     auto held=[&](QString text) {
         const auto now=QDateTime::currentMSecsSinceEpoch();
         observeAutoModerationHeldMessage(*channel,"730302","730303","moduleuser",heldId,text,now,now);
+        drainModerationIo();
     };
     auto incoming=[&](QString id,QByteArray text){
         const auto raw="@id="+id.toUtf8()+";room-id=730302;user-id=730303;badges=;tmi-sent-ts="+
@@ -2188,6 +2229,7 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
         std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(raw,nullptr));
         VectorMessageSink sink(channel->sinkTraits());
         IrcMessageHandler::parsePrivMessageInto(dynamic_cast<Communi::IrcPrivateMessage *>(irc.get()),sink,channel.get(),true);
+        drainModerationIo();
     };
     held("p"); // definition unavailable; no fallback or network lookup
     EXPECT_EQ(bans,0);
@@ -2271,7 +2313,7 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
     setAutoModerationRoleFetcherForTesting({});
     QFile journal(path);
     ASSERT_TRUE(journal.open(QIODevice::ReadOnly));
-    const auto doc=QJsonDocument::fromJson(journal.readAll()).object();
+    const auto doc=readModerationData(journal);
     const auto saved=decode(doc["channels"].toObject()["modulefixture"].toObject());
     ASSERT_TRUE(saved);
     EXPECT_EQ(encode(*saved),encode(config));
@@ -2337,7 +2379,7 @@ TEST(IrcMessageHandler, AutoModerationGroupsSaveAndOrganizeMoreThanOneHundredRul
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly))
             return std::nullopt;
-        return decode(QJsonDocument::fromJson(file.readAll()).object()
+        return decode(readModerationData(file)
                           .value("channels").toObject()
                           .value(first->getName()).toObject());
     };
@@ -2571,6 +2613,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         ASSERT_NE(priv,nullptr);
         VectorMessageSink sink(ch->sinkTraits());
         IrcMessageHandler::parsePrivMessageInto(priv,sink,ch.get(),live);
+        drainModerationIo();
     };
     incoming("old","alice","730003","fixture phrase",{},false);
     EXPECT_EQ(actions,0);
@@ -2692,7 +2735,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     EXPECT_EQ(actions,3);
     QFile file(fileName);
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
-    const auto saved=QJsonDocument::fromJson(file.readAll()).object();
+    const auto saved=readModerationData(file);
     EXPECT_TRUE(saved["channels"].toObject()["automodtest"].toObject()["dryRun"].toBool());
     QHash<QString,QString> journal;
     for(auto item:saved["journal"].toArray())
@@ -2736,7 +2779,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         openAutoModeration(nullptr);
         QFile updated(fileName);
         ASSERT_TRUE(updated.open(QIODevice::ReadOnly));
-        const auto doc=QJsonDocument::fromJson(updated.readAll()).object();
+        const auto doc=readModerationData(updated);
         const auto entries=doc["journal"].toArray();
         ASSERT_EQ(entries.size(),10);
         const auto stored=decode(doc["channels"].toObject()["automodtest"].toObject());
@@ -2799,7 +2842,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         EXPECT_EQ(actions,3);
         QFile updated(fileName);
         ASSERT_TRUE(updated.open(QIODevice::ReadOnly));
-        const auto doc=QJsonDocument::fromJson(updated.readAll()).object();
+        const auto doc=readModerationData(updated);
         const auto entries=doc["journal"].toArray();
         ASSERT_EQ(entries.size(),11);
         EXPECT_EQ(entries[10].toObject()["status"].toString(),"Test: would perform action");
@@ -2840,7 +2883,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     EXPECT_EQ(actions,3); // dry run, no real moderation
     QFile inspected(fileName);
     ASSERT_TRUE(inspected.open(QIODevice::ReadOnly));
-    const auto evidenceEntries=QJsonDocument::fromJson(inspected.readAll()).object()["journal"].toArray();
+    const auto evidenceEntries=readModerationData(inspected)["journal"].toArray();
     inspected.close();
     QHash<QString,QString> statuses;
     for(const auto &entry:evidenceEntries)
@@ -2867,7 +2910,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     if(pendingRoster){pendingRoster(rosterMods,rosterVips);pendingRoster(rosterMods,rosterVips);}
     QFile finalJournal(fileName);
     ASSERT_TRUE(finalJournal.open(QIODevice::ReadOnly));
-    const auto finalEntries=QJsonDocument::fromJson(finalJournal.readAll()).object()["journal"].toArray();
+    const auto finalEntries=readModerationData(finalJournal)["journal"].toArray();
     finalJournal.close();
     statuses.clear();
     for(const auto &entry:finalEntries)
@@ -2934,6 +2977,7 @@ TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChan
         ASSERT_NE(priv,nullptr);
         VectorMessageSink sink(ch->sinkTraits());
         IrcMessageHandler::parsePrivMessageInto(priv,sink,ch.get(),live);
+        drainModerationIo();
     };
     incoming("history","ordinary","730103",{},false);
     EXPECT_EQ(actions,0);
@@ -2946,7 +2990,7 @@ TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChan
     QThread::msleep(1050);
     incoming("excluded-skip","excluded","730105");
     EXPECT_EQ(actions,1);
-    QThread::msleep(1050);
+    // A protected or excluded target consumed no real action slot.
     incoming(deleteId.toUtf8(),"ordinary2","730108",{},true,"DELETE PHRASE");
     EXPECT_EQ(deletions,1);
     QThread::msleep(1050);
@@ -2982,7 +3026,7 @@ TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChan
     QThread::msleep(1050);
     incoming("dry","another","730106");
     EXPECT_EQ(actions,1);
-    QThread::msleep(1050);
+    // Dry runs are not subject to the live dispatch interval.
     incoming("534955fe-feea-4a0a-83c6-172acbd96958","another","730106",{},true,"DELETE PHRASE");
     EXPECT_EQ(deletions,1);
     TwitchChannelTestAccess::setMod(*ch,false);
@@ -2991,7 +3035,7 @@ TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChan
     EXPECT_EQ(actions,1);
     QFile journal(path);
     ASSERT_TRUE(journal.open(QIODevice::ReadOnly));
-    const auto entries=QJsonDocument::fromJson(journal.readAll()).object()["journal"].toArray();
+    const auto entries=readModerationData(journal)["journal"].toArray();
     QHash<QString,QJsonObject> rows;
     for(const auto &entry:entries)
         rows.insert(entry.toObject()["id"].toString().section('/',1),entry.toObject());

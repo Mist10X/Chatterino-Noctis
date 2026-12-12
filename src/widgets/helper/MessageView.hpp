@@ -72,6 +72,7 @@ private:
     void layoutMessage();
     void updateHoverTooltip(QMouseEvent *event);
     void setLinkInfoTooltip(LinkInfo *info);
+    void clearPendingLinkTooltip();
     void pendingLinkInfoStateChanged();
     void handleLinkClick(QMouseEvent *event, const Link &link);
     void handleMouseClickFromRelease(

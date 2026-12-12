@@ -2218,6 +2218,8 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
 
     auto *twitchChannel = dynamic_cast<TwitchChannel *>(channel);
 
+    // Resolve the receiving room before matching the first live message.
+    MessageBuilder::parseRoomID(tags, twitchChannel);
     if (args.allowModeratorAutoReply && twitchChannel)
     {
         if (auto *moderator = ModeratorAutoReplies::existing())
@@ -2253,7 +2255,6 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
 
     builder.parseMessageID(tags);
 
-    MessageBuilder::parseRoomID(tags, twitchChannel);
     twitchChannel = builder.parseSharedChatInfo(tags, twitchChannel);
 
     // If it is a reward it has to be appended first
@@ -2273,11 +2274,12 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
     builder.appendChannelName(channel);
     builder->serverReceivedTime = calculateMessageTime(ircMessage);
 
-    if (tags.has("client-nonce") && getSettings()->nonceFuckeryEnabled)
+    if (auto nonce = tags.get("client-nonce"))
     {
-        QString nonceString = tags.getOrEmpty("client-nonce");
-        auto status = performClientDetection(nonceString);
-        if (status == Message::ClientDetectionStatus::Abnormal &&
+        const auto &nonceString = *nonce;
+        const auto status = performClientDetection(nonceString);
+        if (getSettings()->nonceFuckeryEnabled &&
+            status == Message::ClientDetectionStatus::Abnormal &&
             getSettings()->abnormalNonceDetection)
         {
             auto link = linkparser::parse(nonceString);
@@ -2301,14 +2303,7 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
                 MessageElementFlag::ChannelPointReward);
         }
         builder.message().clientDetection = status;
-    }
-
-    if (tags.has("client-nonce"))
-    {
-        const auto clientNonce = tags.getOrEmpty("client-nonce");
-        builder.message().clientDetection = performClientDetection(clientNonce);
-        // sent from Chatterino Noctis: the badge from now on
-        if (mist1xmark::isMarked(clientNonce))
+        if (mist1xmark::isMarked(nonceString))
         {
             mist1xmark::remember(tags.getOrEmpty("user-id"));
         }

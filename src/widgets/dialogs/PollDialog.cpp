@@ -404,7 +404,7 @@ PollDialog::PollDialog(TwitchChannel *channel, QWidget *parent)
     this->scrollArea_->setFrameShape(QFrame::NoFrame);
     this->scrollArea_->setWidgetResizable(true);
     this->scrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    this->scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    this->scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     this->scrollArea_->viewport()->installEventFilter(this);
     this->mainLayout_->addWidget(this->scrollArea_, 1);
 
@@ -748,7 +748,6 @@ void PollDialog::updateUi()
     const bool createMode = !this->currentPoll_.has_value();
     if (this->scrollArea_ != nullptr)
     {
-        this->scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         this->scrollArea_->setSizePolicy(QSizePolicy::Preferred,
                                          QSizePolicy::Expanding);
         this->scrollArea_->setMinimumHeight(0);
@@ -2070,16 +2069,22 @@ void PollDialog::refreshStyle()
             QCheckBox#PollCheckBox {
                 color: %5;
             }
+            QScrollArea#PollScrollArea QScrollBar:vertical,
             QScrollArea#PollOutcomesScrollArea QScrollBar:vertical {
                 background: transparent;
                 width: %17px;
                 margin: 0;
             }
+            QScrollArea#PollScrollArea QScrollBar::handle:vertical,
             QScrollArea#PollOutcomesScrollArea QScrollBar::handle:vertical {
                 background: %6;
                 border-radius: %18px;
                 min-height: %19px;
             }
+            QScrollArea#PollScrollArea QScrollBar::add-line:vertical,
+            QScrollArea#PollScrollArea QScrollBar::sub-line:vertical,
+            QScrollArea#PollScrollArea QScrollBar::add-page:vertical,
+            QScrollArea#PollScrollArea QScrollBar::sub-page:vertical,
             QScrollArea#PollOutcomesScrollArea QScrollBar::add-line:vertical,
             QScrollArea#PollOutcomesScrollArea QScrollBar::sub-line:vertical,
             QScrollArea#PollOutcomesScrollArea QScrollBar::add-page:vertical,

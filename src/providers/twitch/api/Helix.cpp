@@ -8,6 +8,7 @@
 #include "common/Args.hpp"
 #include "common/Literals.hpp"
 #include "common/network/NetworkRequest.hpp"
+#include "common/network/RequestHints.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/QLogging.hpp"
 #include "controllers/accounts/AccountController.hpp"
@@ -3123,6 +3124,7 @@ void Helix::sendChatMessage(
         .json(json)
         .timeout(10000)
         .singleUseUpload()
+        .attribute(noctis::ChatUploadAttribute, true)
         .onSuccess([successCallback, failureCallback](const NetworkResult &result) {
             if (result.status() != 200)
             {

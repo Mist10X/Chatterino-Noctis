@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "controllers/accounts/AccountController.hpp"
+#include "providers/twitch/PredictionStake.hpp"
 
 #include "Application.hpp"
 #include "common/network/NetworkRequest.hpp"
@@ -2990,7 +2992,7 @@ void TwitchGql::getCurrentPin(
         .execute();
 }
 
-void TwitchGql::getActivePrediction(
+static void requestActivePrediction(const QString &viewerId,
     const QString &channelLogin, const QString &oauthToken,
     std::function<void(std::optional<TwitchChannel::PredictionEvent>)>
         successCallback,
@@ -3008,6 +3010,7 @@ void TwitchGql::getActivePrediction(
                     title
                     status
                     predictionWindowSeconds
+                    self { prediction { points outcome { id } user { id } } }
                     createdAt
                     lockedAt
                     outcomes {
@@ -3033,6 +3036,7 @@ void TwitchGql::getActivePrediction(
                     title
                     status
                     predictionWindowSeconds
+                    self { prediction { points outcome { id } user { id } } }
                     createdAt
                     lockedAt
                     outcomes {
@@ -3057,9 +3061,18 @@ void TwitchGql::getActivePrediction(
         }
     )";
 
-    makeInlineGqlRequest(predictionQuery, variables, oauthToken)
-        .onSuccess([successCallback,
-                    failureCallback](const NetworkResult &result) {
+    static const auto basicQuery = QByteArray(predictionQuery).replace(
+        "self { prediction { points outcome { id } user { id } } }", "");
+    const auto fallback = [viewerId, channelLogin, oauthToken, successCallback, failureCallback] {
+        if (viewerId.isEmpty())
+            return false;
+        requestActivePrediction({}, channelLogin, oauthToken, successCallback, failureCallback);
+        return true;
+    };
+
+    makeInlineGqlRequest(viewerId.isEmpty() ? basicQuery.constData() : predictionQuery,
+                         variables, oauthToken)
+        .onSuccess([successCallback, failureCallback, viewerId, fallback](const NetworkResult &result) {
             auto doc = result.parseRapidJson();
             if (doc.HasParseError())
             {
@@ -3082,6 +3095,12 @@ void TwitchGql::getActivePrediction(
             if (!dataVal || !dataVal->HasMember("channel") ||
                 !(*dataVal)["channel"].IsObject())
             {
+                if (const auto error = extractFirstGqlErrorMessage(doc); !error.isEmpty())
+                {
+                    if (!fallback())
+                        failureCallback(error);
+                    return;
+                }
                 successCallback(std::nullopt);
                 return;
             }
@@ -3195,17 +3214,6 @@ void TwitchGql::getActivePrediction(
                 }
             }
 
-            if (node.HasMember("self") && node["self"].IsObject())
-            {
-                const auto &self = node["self"];
-                rj::getSafe(self, "pointsParticipated", prediction.selfPoints);
-                if (self.HasMember("outcome") && self["outcome"].IsObject())
-                {
-                    rj::getSafe(self["outcome"], "id",
-                                prediction.selfOutcomeId);
-                }
-            }
-
             if (node.HasMember("outcomes") && node["outcomes"].IsArray())
             {
                 const auto &outcomesArr = node["outcomes"];
@@ -3266,13 +3274,28 @@ void TwitchGql::getActivePrediction(
                 }
             }
 
+            predictionStake::readSelf(node, viewerId, prediction);
             successCallback(prediction);
         })
-        .onError([failureCallback](const NetworkResult &result) {
+        .onError([failureCallback, fallback](const NetworkResult &result) {
+            if (result.status().value_or(0) == 400 && fallback())
+                return;
             failureCallback("Network Error: " +
                             QString::number(result.status().value_or(0)));
         })
         .execute();
+}
+
+void TwitchGql::getActivePrediction(
+    const QString &channelLogin, const QString &oauthToken,
+    std::function<void(std::optional<TwitchChannel::PredictionEvent>)>
+        successCallback,
+    std::function<void(const QString &)> failureCallback)
+{
+    const auto viewer = getApp()->getAccounts()->twitch.getCurrent();
+    requestActivePrediction(viewer && !viewer->isAnon() ? viewer->getUserId() : QString{},
+                            channelLogin, oauthToken, std::move(successCallback),
+                            std::move(failureCallback));
 }
 
 void TwitchGql::makePrediction(

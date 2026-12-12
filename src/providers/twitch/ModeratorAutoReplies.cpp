@@ -9,6 +9,7 @@
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
 #include "providers/twitch/AutoReplyMessage.hpp"
 #include "providers/twitch/AutoReplyWords.hpp"
+#include "providers/twitch/AutoReplyRuleIndex.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/EventReplies.hpp"
 #include "providers/twitch/RepeatCommandPage.hpp"
@@ -251,6 +252,50 @@ struct ModeratorAutoReplies::Impl {
     CancellationToken roleToken;
     quint64 roleGeneration = 0;
     QList<Rule> rules;
+    struct ChannelRules {
+        int eligible = 0;
+        std::vector<moderator::MatchRule> inputs;
+        QList<qsizetype> indices;
+    };
+    QHash<QString, ChannelRules> preparedChannels;
+    AutoReplyRuleIndex replyIndex;
+    int indexedLimit = -1;
+
+    void invalidateRuleIndex()
+    {
+        preparedChannels.clear();
+        replyIndex.clear();
+        indexedLimit = -1;
+    }
+
+    void ensureRuleIndex(int limit)
+    {
+        if (indexedLimit == limit)
+            return;
+        invalidateRuleIndex();
+        for (qsizetype index = 0; index < rules.size(); ++index)
+        {
+            const auto &rule = rules.at(index);
+            if (!rule.enabled || !validRule(rule))
+                continue;
+            auto &group = preparedChannels[rule.channel];
+            if (++group.eligible > limit || rule.repeatCommand)
+                continue;
+            group.inputs.push_back({rule.triggers, rule.exact, rule.allWords, rule.wordSets});
+            group.indices.append(index);
+            for (const auto &trigger : rule.triggers)
+            {
+                if (rule.allWords)
+                    replyIndex.addWords(rule.channel, trigger, index);
+                else
+                    replyIndex.add(rule.channel, trigger.simplified().toCaseFolded(),
+                                   index, rule.exact);
+            }
+        }
+        replyIndex.finalize();
+        indexedLimit = limit;
+    }
+
     bool enabled = false;
     int cooldown = 10;
     unsigned senderRoles = moderator::DEFAULT_SENDER_ROLES;
@@ -355,6 +400,7 @@ struct ModeratorAutoReplies::Impl {
 
     void loadRules()
     {
+        invalidateRuleIndex();
         rules.clear();
         enabled = false;
         cooldown = 10;
@@ -413,6 +459,7 @@ struct ModeratorAutoReplies::Impl {
         if (raw.size() > 1024 * 1024 || !file.open(QIODevice::WriteOnly) || file.write(raw) != raw.size() || !file.commit())
             return false;
         repeatBatch.cancel();
+        invalidateRuleIndex();
         rules = std::move(preparedRules);
         enabled = newEnabled;
         cooldown = newCooldown;
@@ -749,6 +796,7 @@ void ModeratorAutoReplies::configureFixture(const moderator::Policy &policy,
     s.enabled = true;
     s.cooldown = cooldownSeconds;
     s.senderRoles = senderMask;
+    s.invalidateRuleIndex();
     s.rules = {{ruleChannel, {"fixture question"}, reply, true, true}};
     s.rules[0].allWords = allWords;
     s.mentionAuthor = mentionAuthor;
@@ -971,21 +1019,17 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     if (fresh(last, 1000 * std::max(s.cooldown, s.policy->minimumCooldown)) ||
         fresh(global, 1000))
         return;
-    std::vector<moderator::MatchRule> inputs;
-    QList<const Rule *> candidates;
-    size_t eligible = 0;
-    for (const auto &rule : s.rules)
-    {
-        if (!rule.enabled || rule.channel != channel.getName() || !validRule(rule)) continue;
-        if (++eligible > static_cast<size_t>(s.policy->maximumRules)) break;
-        if (rule.repeatCommand) continue;
-        inputs.push_back({rule.triggers, rule.exact, rule.allWords, rule.wordSets});
-        candidates.append(&rule);
-    }
-    const auto matched = s.matcher->match(text, inputs);
-    if (!matched)
+    s.ensureRuleIndex(s.policy->maximumRules);
+    const auto group = s.preparedChannels.constFind(channel.getName());
+    // The local index only rejects misses. Keep signed selection, eligibility
+    // order, role checks and per-channel policy limits authoritative.
+    if (group == s.preparedChannels.cend() || group->inputs.empty() ||
+        s.replyIndex.match(channel.getName(), text.simplified().toCaseFolded()) < 0)
         return;
-    const auto &rule = *candidates.at(*matched);
+    const auto matched = s.matcher->match(text, group->inputs);
+    if (!matched || *matched >= group->inputs.size())
+        return;
+    const auto &rule = s.rules.at(group->indices.at(static_cast<qsizetype>(*matched)));
     auto reply = rule.reply.trimmed();
     if (reply.contains(u'{'))
     {

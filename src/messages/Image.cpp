@@ -422,7 +422,8 @@ void assignFrames(std::weak_ptr<Image> weak, QList<Frame> parsed)
             }
         }
 
-        queueImageLayout();
+        if (!shared->fullOriginal_)
+            queueImageLayout();
     };
 
     postToGuiThread(cb);
@@ -553,6 +554,7 @@ ImagePtr Image::fromLinkThumbnail(const Url &url)
 ImagePtr Image::fromLinkOriginal(const Url &url)
 {
     assertInGuiThread();
+    // A separate viewer-only image: never change the chat thumbnail cache.
     auto image = ImagePtr(new Image(url, 1.0, {}));
     image->fullOriginal_ = true;
     return image;
@@ -914,7 +916,7 @@ void Image::actuallyLoad(bool refreshCache)
     else
     {
         auto request = NetworkRequest(this->url().string);
-        if(this->fullOriginal_)
+        if (this->fullOriginal_)
             request = std::move(request).followRedirects(false);
         else
             request = std::move(request).cache(refreshCache);
@@ -943,7 +945,8 @@ void Image::failLoad(bool retryable, std::chrono::milliseconds delay)
 
     this->loadRetry_.finished();
     this->empty_ = true;
-    queueImageLayout();
+    if (!this->fullOriginal_)
+        queueImageLayout();
 }
 
 void Image::scheduleRetry()

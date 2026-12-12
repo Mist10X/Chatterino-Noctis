@@ -480,9 +480,7 @@ protected:
                     this->previewActive_ = true;
                 }
                 const auto point = static_cast<QHoverEvent *>(event)->position().toPoint();
-                this->preview_->moveTo(this->mapToGlobal(point) + QPoint(16, 16),
-                                       widgets::BoundsChecking::CursorPosition);
-                this->preview_->show();
+                this->preview_->showNearCursor(this->mapToGlobal(point));
             }
         }
         else if (event->type() == QEvent::HoverLeave || event->type() == QEvent::Hide)

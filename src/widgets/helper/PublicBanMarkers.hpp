@@ -10,6 +10,7 @@
 #include <QPointer>
 #include <QStringList>
 #include <QTimer>
+#include <QSet>
 
 #include <optional>
 
@@ -27,6 +28,8 @@ public:
     std::optional<qint64> cachedCount(const QString &uid) const;
     qint64 markerCount(const QString &uid) const;
     std::optional<qint64> requestCount(const QString &uid);
+    void reconcileHistory(const QString &uid, std::optional<qint64> total,
+                          bool complete, bool unresolved);
     void setVisibleAuthors(QWidget *view, QList<VisibleBanAuthor> authors);
     bool reviewed(const QString &uid) const;
     void markReviewed(const QString &uid);
@@ -46,6 +49,7 @@ private:
     };
 
     void pump();
+    void expireMarkers();
     void pumpOnDemand();
     void pumpVisible();
     void saveCount(const QString &uid, qint64 count, qint64 unresolvedChannelCount);
@@ -61,6 +65,8 @@ private:
     QCache<QString, qint64> manualRetry_{128};
     QString manualInFlight_;
     QStringList batchInFlight_;
+    QSet<QString> superseded_;
+    qint64 nextExpiry_ = 0;
     QHash<QWidget *, Viewport> viewports_;
     PublicBanBatchQueue visibleQueue_;
     QList<QString> onDemand_;

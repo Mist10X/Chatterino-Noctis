@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/PredictionStake.hpp"
 
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/highlights/HighlightController.hpp"
@@ -610,6 +611,32 @@ TEST(TwitchChannel, PredictionPubSubUpdateSetsActivePrediction)
     EXPECT_EQ(prediction->outcomes[0].title, "Yes");
     EXPECT_EQ(prediction->outcomes[1].title, "No");
     EXPECT_EQ(signalCount, 1);
+}
+
+TEST(TwitchChannel, PredictionRefreshRestoresViewerTotalWithoutAddingIt)
+{
+    rapidjson::Document node;
+    node.Parse(R"({"self":{"prediction":{"user":{"id":"222"},"points":1500,"outcome":{"id":"yes"}}}})");
+    TwitchChannel::PredictionEvent fresh;
+    fresh.id = "evt";
+    fresh.outcomes.push_back({.id = "yes"});
+    predictionStake::readSelf(node, "333", fresh);
+    EXPECT_EQ(fresh.selfPoints, 0);
+    predictionStake::readSelf(node, "222", fresh);
+    EXPECT_EQ(fresh.selfPoints, 1500);
+    EXPECT_EQ(fresh.selfOutcomeId, "yes");
+    auto local = fresh;
+    local.selfPoints = 1000;
+    EXPECT_TRUE(predictionStake::merge(fresh, local));
+    EXPECT_EQ(fresh.selfPoints, 1500);
+    local.selfPoints = 2000;
+    EXPECT_FALSE(predictionStake::merge(fresh, local));
+    EXPECT_EQ(fresh.selfPoints, 2000);
+    fresh.selfPoints = 2500;
+    fresh.selfOutcomeId = "other";
+    EXPECT_FALSE(predictionStake::merge(fresh, local));
+    EXPECT_EQ(fresh.selfOutcomeId, "yes");
+    EXPECT_EQ(fresh.selfPoints, 2000);
 }
 
 TEST(TwitchChannel, ConfirmedPredictionStakeSurvivesRecreatingChannel)

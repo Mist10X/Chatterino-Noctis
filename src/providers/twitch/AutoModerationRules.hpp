@@ -62,22 +62,23 @@ inline QString login(QString value)
     static const QRegularExpression re(QStringLiteral("\\A[A-Za-z0-9_]{2,25}\\z"));
     return re.match(value).hasMatch() ? value.toLower() : QString{};
 }
-// A reward has one target. Accept accompanying text without interpreting every
-// word as a separate punishment target. A malformed leading @mention fails
-// closed; do not fall through to a different person.
+// A bare leading nickname and a different explicit mention are
+// ambiguous. Never select an English verb as a punishment target.
 inline QString rewardTargetLogin(const QString &text)
 {
     const auto value = text.trimmed();
     static const QRegularExpression first(
         QStringLiteral(R"(\A@?([A-Za-z0-9_]{2,25})(?=$|\s|[,;]|[!?]+(?=\s|$)|:(?=\s|$)|\.(?=\s|$)))"));
-    if (const auto match = first.match(value); match.hasMatch())
-        return login(match.captured(1));
-    if (value.startsWith(u'@'))
+    const auto head = first.match(value);
+    if (!value.contains(u'@'))
+        return head.hasMatch() ? login(head.captured(1)) : QString{};
+    if (value.count(u'@') != 1 || (head.hasMatch() && !value.startsWith(u'@')))
         return {};
-    // An explicit mention can follow explanatory text, but not occur inside
-    // an email address, URL or another token.
+    if (value.startsWith(u'@'))
+        return head.hasMatch() ? login(head.captured(1)) : QString{};
+    // Preserve unambiguous mentions following non-login text.
     static const QRegularExpression mention(
-        QStringLiteral(R"((?:\A|\s|\()@([^\s]+))"));
+        QStringLiteral(R"((?:\s|\()@([^\s]+))"));
     const auto match = mention.match(value);
     if (!match.hasMatch())
         return {};
@@ -166,7 +167,7 @@ inline bool validRule(const Rule &r)
 }
 inline bool containsWholePhrase(const QString &text, const QString &phrase)
 {
-    if (phrase.isEmpty()) return false;
+    if (phrase.isEmpty() || !text.contains(phrase)) return false;
     // Unicode letters, marks, numbers and connector punctuation belong to
     // words. Punctuation and whitespace otherwise delimit literal matches.
     const QRegularExpression boundary(

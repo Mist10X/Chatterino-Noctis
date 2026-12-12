@@ -2102,7 +2102,8 @@ MessagePtr makeUsercardModLogMessage(const GqlUsercardMessage &message,
                                      TwitchChannel *twitchChannel,
                                      const QString &channelName,
                                      const QString &fallbackUserId,
-                                     const QString &profileDisplayName)
+                                     const QString &profileDisplayName,
+                                     const QJsonObject &irc = {})
 {
     auto sentAt = parseIvrTimestamp(message.sentAt);
     if (!sentAt.isValid())
@@ -2154,6 +2155,10 @@ MessagePtr makeUsercardModLogMessage(const GqlUsercardMessage &message,
             tags << QStringLiteral("badges=") +
                         escapeIrcTagValue(message.senderBadges);
         }
+        if (const auto badgeInfo = irc.value("badge_info").toString(); !badgeInfo.isEmpty())
+            tags << QStringLiteral("badge-info=") + escapeIrcTagValue(badgeInfo);
+        if (const auto emotes = irc.value("emotes").toString(); !emotes.isEmpty())
+            tags << QStringLiteral("emotes=") + escapeIrcTagValue(emotes);
         if (!twitchChannel->roomId().isEmpty())
         {
             tags << QStringLiteral("room-id=") +
@@ -6283,6 +6288,8 @@ void UserInfoPopup::refreshPublicBanCount()
         this->setPublicBanCount(this->publicBanHistoryCount_);
         return;
     }
+    if (!this->banHistoryLoaded_ || this->banHistoryLoading_)
+        return;
     auto &markers = publicBanMarkers();
     this->setPublicBanCount(markers.updateSession() && !this->userName_.isEmpty()
         ? markers.requestCount(this->userId_) : std::nullopt);
@@ -6388,6 +6395,16 @@ void UserInfoPopup::requestMorePublicBanHistory()
             const bool empty = (!this->banHistoryLoaded_ || replacing) && page->rows.isEmpty();
             if (replacing)
                 this->ui_.banSummaryPage->clearRows();
+            if (!this->banHistoryLoaded_ || replacing)
+                this->banHistoryUnresolved_ = false;
+            this->banHistoryUnresolved_ |= std::any_of(
+                page->rows.cbegin(), page->rows.cend(), [](const auto &row) {
+                    return row.status == noctis::PublicBanHistoryStatus::Unresolved;
+                });
+            auto &markers = publicBanMarkers();
+            if (markers.updateSession())
+                markers.reconcileHistory(this->userId_, page->totalBans,
+                                         page->nextCursor.isEmpty(), this->banHistoryUnresolved_);
             this->publicBanHistoryCount_ = page->totalBans;
             if (page->totalBans)
                 this->setPublicBanCount(page->totalBans);
@@ -7081,7 +7098,8 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
                 (message.senderDisplayName == message.senderLogin &&
                  message.senderDisplayName == message.senderDisplayName.toLower()))
             {
-                this->publicHistoryIncomplete_.insert(id, message);
+                this->publicHistoryIncomplete_.insert(id, {message, QJsonObject{
+                    {"badge_info", row.value("badge_info")}, {"emotes", row.value("emotes")}}});
             }
             if (message.senderColor.isEmpty())
             {
@@ -7094,7 +7112,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             }
             this->publicHistoryMessages_.push_back(makeUsercardModLogMessage(
                 message, renderChannel, this->underlyingChannel_->getName(),
-                this->userId_, this->historyProfileDisplayName_));
+                this->userId_, this->historyProfileDisplayName_, row));
             ids.insert(id);
             ++added;
         }
@@ -7229,7 +7247,7 @@ void UserInfoPopup::refreshPublicHistoryColors()
         {
             continue;
         }
-        auto colored = source.value();
+        auto colored = source->first;
         if (colored.senderColor.isEmpty())
         {
             colored.senderColor = color;
@@ -7237,9 +7255,120 @@ void UserInfoPopup::refreshPublicHistoryColors()
         message = makeUsercardModLogMessage(colored, renderChannel,
                                             this->underlyingChannel_->getName(),
                                             this->userId_,
-                                            this->historyProfileDisplayName_);
+                                            this->historyProfileDisplayName_, source->second);
     }
     this->rebuildPublicHistoryView(true);
+}
+
+void UserInfoPopup::requestUsercardHistoryDecorations(
+    QHash<QString, GqlUsercardMessage> rows)
+{
+    if (rows.isEmpty() || this->offlinePreview_ ||
+        !getSettings()->usercardPublicLogs ||
+        !dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()))
+    {
+        return;
+    }
+
+    QDateTime newest;
+    for (const auto &row : rows)
+    {
+        newest = std::max(newest, parseIvrTimestamp(row.sentAt));
+    }
+    // Bound the lookup to the page that was just displayed. This cursor is
+    // independent of the scrolling cursor and includes the newest target row.
+    const QJsonObject before{
+        {"time_utc", newest.addMSecs(1).toUTC().toString(Qt::ISODateWithMs)},
+        {"id", QStringLiteral("decorations")},
+    };
+    const auto generation = this->usercardMessagesRequestGeneration_;
+    const auto uid = this->userId_;
+    const auto channel = this->underlyingChannel_->getName();
+    publiclogs::requestPage(uid, this->userName_, channel, before, this,
+        [this, generation, channel, uid, rows = std::move(rows)](const QJsonObject &page) {
+            if (generation == this->usercardMessagesRequestGeneration_ &&
+                this->userId_ == uid && this->underlyingChannel_ &&
+                this->underlyingChannel_->getName() == channel &&
+                getSettings()->usercardPublicLogs)
+            {
+                this->applyUsercardHistoryDecorations(page, rows);
+            }
+        });
+}
+
+void UserInfoPopup::applyUsercardHistoryDecorations(
+    const QJsonObject &page, const QHash<QString, GqlUsercardMessage> &rows)
+{
+    auto *channel = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
+    if (!channel || page.value("status").toString() != u"found")
+    {
+        return;
+    }
+    const auto name = channel->getName();
+    QHash<QString, QJsonObject> enriched;
+    for (const auto &value : page.value("rows").toArray())
+    {
+        const auto row = value.toObject();
+        const auto id = row.value("id").toString();
+        const auto original = rows.constFind(id);
+        if (original == rows.cend() ||
+            row.value("user_id").toString() != this->userId_ ||
+            row.value("channel").toString().compare(name, Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        const auto badges = row.value("badges").toString();
+        // Emote offsets are valid only for the same unmodified message text.
+        const auto emotes = row.value("text").toString() == original->text
+            ? row.value("emotes").toString() : QString{};
+        if (badges.isEmpty() && emotes.isEmpty())
+        {
+            continue;
+        }
+        enriched.insert(id, QJsonObject{{"badges", badges},
+                                        {"badge_info", row.value("badge_info")},
+                                        {"emotes", emotes}});
+    }
+    if (enriched.isEmpty())
+    {
+        return;
+    }
+
+    bool changed = false;
+    for (auto &message : this->publicHistoryMessages_)
+    {
+        const auto replacement = enriched.constFind(message->id);
+        if (replacement == enriched.cend())
+        {
+            continue;
+        }
+        auto decorated = rows.value(message->id);
+        const auto badges = replacement->value("badges").toString();
+        if (!badges.isEmpty())
+        {
+            decorated.senderBadges = badges;
+        }
+        auto incomplete = this->publicHistoryIncomplete_.find(message->id);
+        if (incomplete != this->publicHistoryIncomplete_.end())
+        {
+            incomplete->first.senderBadges = decorated.senderBadges;
+            auto &metadata = incomplete->second;
+            metadata.insert("badge_info", replacement->value("badge_info"));
+            metadata.insert("emotes", replacement->value("emotes"));
+            if (incomplete->first.senderColor.isEmpty() && !this->publicHistoryColor_.isEmpty())
+            {
+                decorated.senderColor = this->publicHistoryColor_;
+            }
+        }
+        message = makeUsercardModLogMessage(decorated, channel, name,
+                                            this->userId_, this->historyProfileDisplayName_,
+                                            replacement.value());
+        changed = true;
+    }
+    if (changed)
+    {
+        this->rebuildPublicHistoryView(true);
+    }
 }
 
 void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
@@ -7683,6 +7812,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
 
             std::vector<MessagePtr> messages;
             messages.reserve(static_cast<size_t>(page.messages.size()));
+            QHash<QString, GqlUsercardMessage> needsDecorations;
             auto *renderChannel =
                 dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
             using CountSource = publiclogs::MessageCount::Source;
@@ -7710,6 +7840,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                     continue;
                 }
                 known.insert(it->id);
+                needsDecorations.insert(it->id, *it);
 
                 messages.push_back(makeUsercardModLogMessage(
                     *it, renderChannel, channelName, targetUserId,
@@ -7724,6 +7855,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                     self->publicHistoryMessages_.insert(
                         self->publicHistoryMessages_.end(), messages.begin(), messages.end());
                     self->rebuildPublicHistoryView(true);
+                    self->requestUsercardHistoryDecorations(std::move(needsDecorations));
                 }
                 self->historyRecheckAdded_ |= !messages.empty();
                 if (page.hasNextPage && !overlapped && emptyPageSkipsLeft > 0)
@@ -7740,6 +7872,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                 self->publicHistoryMessages_.insert(
                     self->publicHistoryMessages_.end(), messages.begin(), messages.end());
                 self->rebuildPublicHistoryView(true);
+                self->requestUsercardHistoryDecorations(std::move(needsDecorations));
                 self->usercardMessagesLoading_ = false;
                 self->usercardMessagesError_.clear();
                 self->updateUsercardMessagesVisibility();

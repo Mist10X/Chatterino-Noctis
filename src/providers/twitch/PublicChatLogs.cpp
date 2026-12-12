@@ -668,6 +668,8 @@ std::optional<QJsonObject> parseLine(const QByteArray &line,
         {"display_name", tags.getOrEmpty("display-name")},
         {"color", tags.getOrEmpty("color")},
         {"badges", tags.getOrEmpty("badges")},
+        {"badge_info", tags.getOrEmpty("badge-info")},
+        {"emotes", tags.getOrEmpty("emotes")},
     };
     if (tags.getOrEmpty("first-msg") == u"1")
     {

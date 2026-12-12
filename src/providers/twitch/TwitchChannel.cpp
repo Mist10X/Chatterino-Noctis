@@ -4,6 +4,7 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/PredictionStake.hpp"
 #include "util/ProviderEmoteCache.hpp"
 #include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/ChannelStats.hpp"
@@ -5450,6 +5451,7 @@ void TwitchChannel::setActivePrediction(
         this->predictionStakeRestoredFor_ = prediction->id;
         QFile file(predictionStakePath(this->predictionStakeAccountId_,
                                        this->roomId()));
+        bool shouldSave = prediction->selfPoints > 0;
         if (file.open(QIODevice::ReadOnly) && file.size() <= 2048)
         {
             const auto saved = QJsonDocument::fromJson(file.readAll()).object();
@@ -5466,7 +5468,13 @@ void TwitchChannel::setActivePrediction(
                 prediction->selfOutcomeId = outcome;
                 prediction->selfPoints = points;
             }
+            if (saved.value("event").toString() == prediction->id &&
+                prediction->selfOutcomeId == outcome && points >= prediction->selfPoints)
+                shouldSave = false;
+            file.close();
         }
+        if (shouldSave)
+            this->rememberPredictionStake(*prediction);
     }
 
     this->lastPredictionUpdateAt_ = QDateTime::currentDateTimeUtc();
@@ -6603,22 +6611,17 @@ void TwitchChannel::refreshActivePrediction()
                     QDateTime::currentDateTimeUtc();
                 if (prediction)
                 {
+                    bool increased;
                     {
-                        auto cur = shared->activePrediction_.access();
-                        if (cur->has_value())
-                        {
-                            if ((*cur)->id == prediction->id &&
-                                (*cur)->selfPoints > 0)
-                            {
-                                prediction->selfPoints = (*cur)->selfPoints;
-                                prediction->selfOutcomeId =
-                                    (*cur)->selfOutcomeId;
-                                prediction->selfResult = (*cur)->selfResult;
-                                prediction->selfPointsWon =
-                                    (*cur)->selfPointsWon;
-                            }
-                        }
+                        const auto cur = shared->activePrediction_.access();
+                        if (*cur && (*cur)->id == prediction->id &&
+                            ((*cur)->status == "RESOLVED" || (*cur)->status == "CANCELED" ||
+                             ((*cur)->status == "LOCKED" && prediction->status == "ACTIVE")))
+                            return;
+                        increased = predictionStake::merge(*prediction, *cur);
                     }
+                    if (increased && shared->predictionStakeRestoredFor_ == prediction->id)
+                        shared->rememberPredictionStake(*prediction);
 
                     qCDebug(chatterinoTwitch)
                         << "[Predictions] Got active prediction:"

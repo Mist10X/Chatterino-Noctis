@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "common/network/NetworkTask.hpp"
+#include "common/network/RequestHints.hpp"
 #include "common/network/PublicContentPath.hpp"
 
 #ifdef NOCTIS_PUBLIC_RELAY
@@ -351,8 +352,8 @@ QNetworkReply *NetworkTask::createPublicRelayReply()
     request.setRawHeader("X-Noctis-Key", credential->key);
     request.setRawHeader("X-Noctis-Version", MIST1X_VERSION);
     request.setRawHeader("X-Noctis-Route", route == 0 ? "tuna" : "cloudpub");
-    if (source.hasRawHeader("X-Noctis-Cache-Class"))
-        request.setRawHeader("X-Noctis-Cache-Class", source.rawHeader("X-Noctis-Cache-Class"));
+    if (source.attribute(noctis::BackgroundChatterAttribute).toBool())
+        request.setRawHeader("X-Noctis-Cache-Class", "background-chatter");
     this->publicRelayGeneration_ = credential->generation;
     this->publicRelayActive_ = true;
     this->publicContentActive_ = isContent;
@@ -416,6 +417,8 @@ QNetworkReply *NetworkTask::createReply()
             {
                 assert(!data->multiPartPayload);
                 auto oneShotRequest = request;
+                if (request.attribute(noctis::ChatUploadAttribute).toBool())
+                    oneShotRequest.setPriority(QNetworkRequest::HighPriority);
                 oneShotRequest.setAttribute(QNetworkRequest::DoNotBufferUploadDataAttribute, true);
                 oneShotRequest.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                                             QNetworkRequest::ManualRedirectPolicy);

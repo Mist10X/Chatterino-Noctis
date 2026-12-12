@@ -425,8 +425,8 @@ void MessageLayout::setBanHistoryMarker(qint64 count, bool reviewed)
         return;
     this->banCount_ = count;
     this->banHistoryReviewed_ = reviewed;
-    this->layoutState_ = -1;
-    this->invalidateBuffer();
+    this->flags.set(MessageLayoutFlag::RequiresLayout);
+    this->flags.set(MessageLayoutFlag::RequiresBufferUpdate);
 }
 
 bool MessageLayout::layout(const MessageLayoutContext &ctx,
@@ -649,7 +649,7 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
                 ctx.messageColors.systemText, QSizeF(side, side), this->scale_);
             action->setLink({Link::DeleteUploadedImage, {}});
             action->setTrailingSpace(false);
-            const auto inset = hasClientIcon
+            const auto inset = hasClientIcon && !showBanMarker
                                    ? (CLIENT_ICON_SIZE + SCROLLBAR_PADDING)
                                    : ACTION_GAP;
             this->container_.addTrailingAction(action, inset * this->scale_);
@@ -658,7 +658,7 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
 
     if (autoModAllow || autoModDeny)
     {
-        const auto inset = hasClientIcon
+        const auto inset = hasClientIcon && !showBanMarker
                                ? (CLIENT_ICON_SIZE + SCROLLBAR_PADDING)
                                : ACTION_GAP;
         addAutoModActions(this->container_, autoModAllow, autoModDeny,

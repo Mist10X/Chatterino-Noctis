@@ -141,6 +141,8 @@ inline int runFeedbackChecks(const QString &reportPath, const QString &screensho
     auto &accounts = getApp()->getAccounts()->twitch;
     accounts.accounts.append(std::make_shared<TwitchAccount>(
         "feedback_fixture", "", "", "730501"));
+    accounts.accounts.append(std::make_shared<TwitchAccount>(
+        "other_feedback_fixture", "", "", "730502"));
     accounts.load();
     accounts.currentUsername = "feedback_fixture";
     showFeedbackDialog(&host);
@@ -240,6 +242,26 @@ inline int runFeedbackChecks(const QString &reportPath, const QString &screensho
               !connection->isVisible() && !serverAccess->isVisible() &&
               send->text() == uiText("Send feedback") && draftRetained());
 
+    primary.status = "503 Service Unavailable";
+    send->click();
+    accounts.currentUsername = "other_feedback_fixture";
+    showFeedbackDialog(&host);
+    QDialog *other = nullptr;
+    for (auto *candidate : host.findChildren<QDialog *>("NoctisFeedbackDialog"))
+        if (candidate != dialog)
+            other = candidate;
+    const auto *otherText = other ? other->findChild<QPlainTextEdit *>("feedbackDescription") : nullptr;
+    check("switching accounts isolates the draft and screenshot",
+          !dialog->isVisible() && other && other->isVisible() && otherText &&
+              otherText->toPlainText().isEmpty());
+    check("an inactive draft completes without retrying as another user",
+          waitFor(uiText("Could not send feedback. Your draft is still here.")) &&
+              primary.submissions == 1 && backup.submissions == 0 && primary.valid);
+    accounts.currentUsername = "feedback_fixture";
+    showFeedbackDialog(&host);
+    check("returning to the original account restores the draft and send button",
+          dialog->isVisible() && send->isEnabled() && draftRetained());
+    primary.submissions = 0;
     const auto denied =
         uiText("Noctis Server did not allow sending. Your draft is still here.");
     primary.status = "401 Unauthorized";

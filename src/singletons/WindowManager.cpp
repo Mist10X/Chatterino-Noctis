@@ -40,6 +40,7 @@
 #include <QApplication>
 #include <QColor>
 #include <QDebug>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -61,6 +62,41 @@
 using namespace Qt::Literals;
 
 namespace {
+
+bool layoutAlreadySaved(const QString &path, const QByteArray &serialized)
+{
+    QFile current(path);
+    if (!current.open(QIODevice::ReadOnly) ||
+        current.size() != serialized.size() ||
+        current.read(serialized.size() + 1) != serialized ||
+        current.error() != QFileDevice::NoError)
+    {
+        return false;
+    }
+
+    // Keep at least one usable rollback even if a backup was deleted or
+    // damaged externally. Never rotate distinct backups for an unchanged save.
+    QFile backup(path + u".bkp-1"_s);
+    if (!backup.open(QIODevice::ReadOnly))
+    {
+        return false;
+    }
+    // A very large old file must not cause an unbounded read on the UI
+    // thread. Fall back to the normal save, retaining it in the next slot.
+    const auto backupSize = backup.size();
+    if (backupSize <= 0 ||
+        backupSize > std::max<qint64>(serialized.size(), 256 * 1024))
+    {
+        return false;
+    }
+    const auto bytes = backup.read(backupSize + 1);
+    if (bytes.size() != backupSize || backup.error() != QFileDevice::NoError)
+    {
+        return false;
+    }
+    const auto document = QJsonDocument::fromJson(bytes);
+    return !document.object().value("windows"_L1).toArray().isEmpty();
+}
 
 std::optional<bool> &shouldMoveOutOfBoundsWindow()
 {
@@ -231,6 +267,7 @@ WindowManager::WindowManager(const Args &appArgs_, const Paths &paths,
     this->forceLayoutChannelViewsListener.add(settings.emoteScale);
     this->forceLayoutChannelViewsListener.add(settings.twitchGifScale);
     this->forceLayoutChannelViewsListener.add(settings.enableEmoteModifiers);
+    this->forceLayoutChannelViewsListener.add(settings.animateEmotes);
     this->forceLayoutChannelViewsListener.add(settings.disabledEmoteModifiers);
     this->forceLayoutChannelViewsListener.add(settings.timestampFormat);
     this->forceLayoutChannelViewsListener.add(
@@ -1040,7 +1077,12 @@ void WindowManager::save()
     obj.insert("windows", windowArr);
     document.setObject(obj);
 
-    // save file
+    const auto serialized = document.toJson(QJsonDocument::Indented);
+    if (layoutAlreadySaved(this->windowLayoutFilePath, serialized))
+    {
+        return;
+    }
+
     std::error_code ec;
     pajlada::Settings::Backup::saveWithBackup(
         qStringToStdPath(this->windowLayoutFilePath),
@@ -1053,8 +1095,8 @@ void WindowManager::save()
                 return;
             }
 
-            file.write(document.toJson(QJsonDocument::Indented));
-            if (!file.commit() || file.error() != QFile::NoError)
+            if (file.write(serialized) != serialized.size() ||
+                !file.commit() || file.error() != QFile::NoError)
             {
                 ec = std::make_error_code(std::errc::io_error);
             }

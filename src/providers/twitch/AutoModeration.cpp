@@ -1,5 +1,6 @@
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutoModerationJournal.hpp"
 #include "providers/twitch/AutoModerationTable.hpp"
 #include "providers/twitch/EventReplyPage.hpp"
 #include "providers/twitch/ModeratorAutoReplies.hpp"
@@ -61,8 +62,6 @@
 namespace chatterino {
 namespace {
 using namespace automoderation;
-constexpr auto MAX_EVENTS = 4096;
-constexpr qint64 DAY_MS = 86400000;
 const qint64 sessionStart = QDateTime::currentMSecsSinceEpoch();
 
 struct SeenTarget {
@@ -80,14 +79,13 @@ struct State {
     bool healthy = true;
     quint64 generation = 0;
     QHash<QString, Config> configs;
-    QList<QJsonObject> journal;
-    QSet<QString> keys;
-    QSet<QString> skipped;
-    QQueue<QString> skippedOrder;
+    ActionHistory history;
+    std::shared_ptr<ActionLog> log;
+    QJsonArray legacy;
+    ActionGate gate;
     QHash<QString, SeenTarget> roles;
     QHash<QString, TimeoutEvidence> timeouts;
     QHash<QString, qint64> timeoutEvidenceFloor;
-    QElapsedTimer lastAction;
 };
 QHash<QString, std::shared_ptr<State>> states;
 boost::signals2::scoped_connection accountChanged;
@@ -125,8 +123,13 @@ std::shared_ptr<State> stateFor(const QString &uid)
     auto state = std::make_shared<State>();
     state->uid = uid;
     states.insert(uid, state);
+    state->log = std::make_shared<ActionLog>(path(uid));
     QFile file(path(uid));
-    if (!file.exists()) return state;
+    if (!file.exists())
+    {
+        state->healthy = state->log->load({}, state->history);
+        return state;
+    }
     if (!file.open(QIODevice::ReadOnly) || file.size() > 4 * 1024 * 1024)
     {
         state->healthy = false; return state;
@@ -141,41 +144,32 @@ std::shared_ptr<State> stateFor(const QString &uid)
         state->healthy = false; return state;
     }
     const auto configs = object.value("channels").toObject();
-    if (configs.size() > 200) { state->healthy = false; return state; }
     for (auto it = configs.begin(); it != configs.end(); ++it)
     {
         auto decoded = decode(it.value().toObject());
         if (!decoded || login(it.key()) != it.key()) { state->healthy = false; return state; }
         state->configs.insert(it.key(), std::move(*decoded));
     }
-    for (const auto &value : object.value("journal").toArray())
-    {
-        const auto item = value.toObject();
-        const auto key = item.value("id").toString();
-        if (key.isEmpty() || key.size() > 160 || state->keys.contains(key) ||
-            state->journal.size() >= MAX_EVENTS)
-        { state->healthy = false; return state; }
-        state->keys.insert(key);
-        state->journal.append(item);
-    }
+    state->legacy = object.value("journal").toArray();
+    state->healthy = state->log->load(state->legacy, state->history);
     return state;
 }
-bool save(State &s)
+bool save(State &s, const QHash<QString, Config> &configs)
 {
     if (!s.healthy) return false;
     QJsonObject channels;
-    for (auto it = s.configs.cbegin(); it != s.configs.cend(); ++it)
+    for (auto it = configs.cbegin(); it != configs.cend(); ++it)
         channels.insert(it.key(), encode(it.value()));
-    QJsonArray journal;
-    for (const auto &entry : s.journal) journal.append(entry);
-    const auto bytes = QJsonDocument(QJsonObject{{"schema",1},{"channels",channels},{"journal",journal}}).toJson();
+    // Keep an unmigrated legacy journal until the first durable sidecar.
+    const auto bytes = QJsonDocument(QJsonObject{
+        {"schema",1},{"channels",channels},{"journal",s.legacy}
+    }).toJson(QJsonDocument::Compact);
     QSaveFile file(path(s.uid));
     if (bytes.size() > 4 * 1024 * 1024 || !file.open(QIODevice::WriteOnly) ||
         file.write(bytes) != bytes.size() || !file.commit())
-    {
-        s.healthy = false;
         return false;
-    }
+    s.configs = configs;
+    ++s.generation;
     return true;
 }
 QString kindText(Kind kind)
@@ -195,31 +189,24 @@ QString targetKey(const QString &room, const QString &uid)
 bool reserve(State &s, const QString &key, const QString &channel,
              const Rule &rule, const QString &target, const QString &status)
 {
-    if (!s.healthy || s.keys.contains(key)) return false;
-    const auto now = QDateTime::currentMSecsSinceEpoch();
-    while (!s.journal.isEmpty() &&
-           s.journal.first().value("at").toInteger() < now - 7 * DAY_MS)
-    {
-        s.keys.remove(s.journal.takeFirst().value("id").toString());
-    }
-    if (s.journal.size() >= MAX_EVENTS) { s.healthy = false; return false; }
-    s.journal.append(QJsonObject{{"id",key},{"channel",channel},{"at",now},
+    return s.healthy && s.history.put(QJsonObject{
+        {"id",key},{"channel",channel},{"at",QDateTime::currentMSecsSinceEpoch()},
         {"kind",int(rule.kind)},{"target",target},{"trigger",rule.title.isEmpty() ? rule.trigger : rule.title},
-        {"status",status},{"wordBan",isWordBan(rule)},{"wordDelete",isWordDelete(rule)}});
-    s.keys.insert(key);
-    return save(s);
+        {"status",status},{"wordBan",isWordBan(rule)},{"wordDelete",isWordDelete(rule)}}, false);
 }
+
 void finish(const std::shared_ptr<State> &s, const QString &key, const QString &status)
 {
-    for (auto it = s->journal.rbegin(); it != s->journal.rend(); ++it)
-    {
-        if (it->value("id").toString() == key)
-        {
-            it->insert("status",status);
-            save(*s);
-            break;
-        }
-    }
+    auto it = s->history.entries.find(key);
+    if (it == s->history.entries.end())
+        return;
+    it->insert("status",status);
+    ActionIo::instance().queue(s->log, *it, [s](bool ok) {
+        if (!ok)
+            s->healthy = false;
+        else
+            s->legacy = {};
+    });
 }
 struct Intent {
     std::shared_ptr<State> state;
@@ -232,7 +219,7 @@ struct Intent {
 };
 bool proceed(const Intent &i)
 {
-    if (!i.state->healthy || activeUid() != i.state->uid ||
+    if (isAppAboutToQuit() || !i.state->healthy || activeUid() != i.state->uid ||
         i.generation != i.state->generation ||
         !freshEvent(i.at, QDateTime::currentMSecsSinceEpoch()) ||
         ((!i.rule.moduleAction.isEmpty() || !i.rule.moduleMatcher.isEmpty()) &&
@@ -246,7 +233,7 @@ bool proceed(const Intent &i)
 }
 void execute(const Intent &i, const QString &targetId, const QString &targetLogin,
              const std::optional<QString> &accountType = std::nullopt,
-             bool roleSnapshotConfirmed = false)
+             bool roleSnapshotConfirmed = false, bool persisted = false)
 {
     if (!proceed(i)) { finish(i.state,i.event,"Action canceled"); return; }
     const auto c = i.state->configs.value(i.channel);
@@ -323,12 +310,39 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
     {
         finish(i.state,i.event,"Test: would perform action"); return;
     }
+    // The intent is already deduplicated in memory. Persist it before
+    // sending anything, then recheck the account, role, time and channel
+    // on the GUI thread. Unconfirmed actions are never retried.
+    if (!persisted)
+    {
+        const auto row = i.state->history.entries.value(i.event);
+        if (row.isEmpty())
+            return;
+        ActionIo::instance().queue(i.state->log, row,
+            [i, targetId, targetLogin, accountType, roleSnapshotConfirmed](bool ok) {
+                if (!ok)
+                {
+                    i.state->healthy = false;
+                    return;
+                }
+                i.state->legacy = {};
+                if (isAppAboutToQuit())
+                    return;
+                execute(i, targetId, targetLogin, accountType, roleSnapshotConfirmed, true);
+            });
+        return;
+    }
     // Twitch's DELETE removes both timeouts and bans. Require the latest
     // live evidence of an active finite timeout in this channel instance and
     // never retry an ambiguous result. A server-side concurrent change is
     // still possible because the endpoint is not conditional.
     if (!proceed(i) || i.state->configs.value(i.channel).dryRun)
     { finish(i.state,i.event,"Action canceled"); return; }
+    if (!i.state->gate.take(i.room))
+    {
+        finish(i.state,i.event,"Skipped: another action was just sent in this channel");
+        return;
+    }
     if (deleteMessage)
     {
         const auto confirmed = [i] { finish(i.state,i.event,"Action confirmed"); };
@@ -456,20 +470,11 @@ void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
     if (const auto timeout=s->timeouts.value(tk); timeout.observedAt>0 && timestamp>timeout.observedAt)
         s->timeouts.insert(tk,{0,timestamp,channel.weakFromThis()}); // later live message disproves it
     const auto key = room + u'/' + event;
-    if (!c.enabled || s->keys.contains(key) || s->skipped.contains(key)) return;
+    if (!c.enabled || s->history.entries.contains(key)) return;
     const auto reward = tags.getOrEmpty("custom-reward-id");
     const auto &bundle=moderatorextension::active();
     const auto rule = match(c,text,reward,&bundle);
     if (!rule) return;
-    if (s->lastAction.isValid() && !s->lastAction.hasExpired(1000))
-    {
-        s->skipped.insert(key);
-        s->skippedOrder.enqueue(key);
-        if (s->skippedOrder.size() > 8192)
-            s->skipped.remove(s->skippedOrder.dequeue());
-        return;
-    }
-    s->lastAction.start();
     const bool words = rule->kind == Kind::Words;
     const auto target = words ? name : rewardTargetLogin(text);
     if (!reserve(*s,key,channel.getName(),*rule,target,"Pending action")) return;
@@ -507,19 +512,10 @@ void observeAutoModerationHeldMessage(TwitchChannel &channel,
         heldAt < sessionStart || eventAt < sessionStart ||
         !freshEvent(heldAt,now) || !freshEvent(eventAt,now)) return;
     const auto key = room + u'/' + messageId;
-    if (s->keys.contains(key) || s->skipped.contains(key)) return;
+    if (s->history.entries.contains(key)) return;
     const auto &bundle=moderatorextension::active();
     const auto rule = match(c,text,{},&bundle,QStringLiteral("held"));
     if (!rule) return;
-    if (s->lastAction.isValid() && !s->lastAction.hasExpired(1000))
-    {
-        s->skipped.insert(key);
-        s->skippedOrder.enqueue(key);
-        if (s->skippedOrder.size() > 8192)
-            s->skipped.remove(s->skippedOrder.dequeue());
-        return;
-    }
-    s->lastAction.start();
     if (!reserve(*s,key,channel.getName(),*rule,name,"Pending action")) return;
     const Intent action{s,key,channel.getName(),room,*rule,
         s->generation,heldAt,bundle.revision,true};
@@ -696,7 +692,7 @@ void openAutoModeration(QWidget *parent,
     removeWord->setObjectName("AutoModerationRemoveWord");
     wordButtons->addWidget(addWord);wordButtons->addWidget(removeWord);wordButtons->addStretch();
     auto *rewardPage = setupPage(bundle.label("rewards","Rewards"));
-    auto *rewardHint = new QLabel(uiText("Enter the target nickname first. Additional text is allowed; only the first nickname is used. Untimeout requires a confirmed active timeout; known permanent bans are excluded."),&dialog);
+    auto *rewardHint = new QLabel(uiText("Enter one nickname first. If you use @, mention only one person. Untimeout requires a confirmed active timeout; known permanent bans are excluded."),&dialog);
     rewardHint->setWordWrap(true);
     rewardPage->addWidget(rewardHint);
     auto *rewards = new AutoModerationTable(6,&dialog);
@@ -976,8 +972,9 @@ void openAutoModeration(QWidget *parent,
     QList<QStringList> displayedHistory;
     auto showHistory = [&] {
         QList<QStringList> rows;
-        for(auto it=s->journal.crbegin();it!=s->journal.crend() && rows.size()<200;++it)
+        for(auto id=s->history.order.crbegin();id!=s->history.order.crend() && rows.size()<200;++id)
         {
+            const auto it = s->history.entries.constFind(*id);
             if(it->value("channel").toString()!=selected) continue;
             const auto at=QDateTime::fromMSecsSinceEpoch(it->value("at").toInteger()).toString("dd.MM HH:mm:ss");
             auto result=uiText(it->value("status").toString());
@@ -1247,10 +1244,10 @@ void openAutoModeration(QWidget *parent,
             if(!tc || !permittedAutoModeration(*tc) || tc->roomId()!=it->roomId)
             {status->setText(uiText("Unable to save rules."));return;}
         }
+        auto nextConfigs = s->configs;
         for(auto it=draft.cbegin();it!=draft.cend();++it)
-            if(rooms.contains(it.key())) s->configs[it.key()]=it.value();
-        ++s->generation;
-        status->setText(save(*s)?uiText("Auto-reply rules saved."):uiText("Unable to save rules."));
+            if(rooms.contains(it.key())) nextConfigs[it.key()]=it.value();
+        status->setText(save(*s,nextConfigs)?uiText("Auto-reply rules saved."):uiText("Unable to save rules."));
     });
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     const auto updateAvailability = [&] {
@@ -1268,6 +1265,11 @@ void openAutoModeration(QWidget *parent,
     };
     QTimer tick(&dialog);tick.setInterval(1000);
     QObject::connect(&tick,&QTimer::timeout,&dialog,[&] {
+        if (!s->healthy && saveButton->isEnabled())
+        {
+            updateAvailability();
+            status->setText(uiText("Moderation data could not be read or saved. Actions are disabled."));
+        }
         if(activeUid()!=uid){dialog.reject();return;}
         if(!selected.isEmpty())
         {

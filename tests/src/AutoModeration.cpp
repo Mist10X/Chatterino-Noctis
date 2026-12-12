@@ -1,4 +1,6 @@
 #include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutoModerationJournal.hpp"
+#include <QTemporaryDir>
 #include "providers/twitch/RaidOriginTracker.hpp"
 #include "Test.hpp"
 
@@ -142,12 +144,15 @@ TEST(AutoModeration, ValidatesNicknameRolesAndFiniteTimeout)
     EXPECT_TRUE(freshEvent(1000,1001));
     EXPECT_FALSE(freshEvent(8000,1000));
 }
-TEST(AutoModeration, RewardTargetUsesOnlyFirstNickname)
+TEST(AutoModeration, RewardTargetRejectsConflictingMentions)
 {
     EXPECT_EQ(rewardTargetLogin("  @ExAmPlE_1 спасибо"), "example_1");
     EXPECT_EQ(rewardTargetLogin("example, second"), "example");
-    EXPECT_EQ(rewardTargetLogin("@example @second"), "example");
-    EXPECT_EQ(rewardTargetLogin("@example,@second"), "example");
+    EXPECT_TRUE(rewardTargetLogin("@example @second").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin("@example,@second").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin("mute @example").isEmpty());
+    EXPECT_TRUE(rewardTargetLogin("please mute @example").isEmpty());
+    EXPECT_EQ(rewardTargetLogin("@example please"), "example");
     EXPECT_EQ(rewardTargetLogin("example,second"), "example");
     EXPECT_EQ(rewardTargetLogin("example second"), "example");
     EXPECT_EQ(rewardTargetLogin(QStringLiteral("замуть @example, пожалуйста")), "example");
@@ -302,4 +307,64 @@ TEST(AutoModeration, RoleRosterMustBeCompleteAndAgreeWithCurrentModerator)
     EXPECT_EQ(checkRoleSnapshot(mods,QJsonArray{QJsonObject{{"login","missing_id"}}},
                                "100","200","400","ordinary"),RoleSnapshot::Unknown);
     EXPECT_EQ(checkRoleSnapshot(mods,mods,"100","200","400","ordinary"),RoleSnapshot::Unknown);
+}
+
+TEST(AutoModeration, FullLegacyJournalRollsAndNeverReplaysReservations)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("account.json");
+    const auto row = [](int id) {
+        return QJsonObject{{"id", QString::number(id)}, {"at", 1000000LL + id * 1000LL},
+                           {"status", "Pending action"}};
+    };
+    QJsonArray legacy;
+    for (int id = 1; id <= 4096; ++id)
+        legacy.append(row(id));
+
+    ActionHistory history;
+    ActionLog file(path);
+    ASSERT_TRUE(file.load(legacy, history));
+    ASSERT_TRUE(file.write(row(4097)));
+    auto updated = row(4097);
+    updated.insert("status", "Action confirmed");
+    ASSERT_TRUE(file.write(updated));
+    ASSERT_TRUE(file.write(row(4098)));
+
+    QFile tail(path + ".events");
+    ASSERT_TRUE(tail.open(QIODevice::Append));
+    ASSERT_EQ(tail.write("{"), 1);
+    tail.close();
+    ActionLog restart(path);
+    ASSERT_TRUE(restart.load(legacy, history));
+    EXPECT_EQ(history.entries.size(), 4096);
+    EXPECT_FALSE(history.entries.contains("1"));
+    EXPECT_EQ(history.entries.value("4097").value("status").toString(), "Action confirmed");
+    EXPECT_EQ(history.entries.value("4098").value("status").toString(),
+              "Action failed or unconfirmed; not retried");
+    EXPECT_FALSE(history.put(row(4098), false));
+    ASSERT_TRUE(restart.write(row(4099)));
+    ASSERT_TRUE(tail.remove());
+    EXPECT_FALSE(restart.write(row(4100)));
+    EXPECT_FALSE(restart.write(row(4101)));
+}
+
+TEST(AutoModeration, BurstRetainsRecentKeysAndRateLimitIsPerRoom)
+{
+    ActionHistory history;
+    for (int id = 1; id <= 4097; ++id)
+    {
+        const QJsonObject row{{"id", QString::number(id)}, {"at", 1000000}};
+        ASSERT_TRUE(history.put(row, false));
+    }
+    EXPECT_TRUE(history.entries.contains("1"));
+    history.entries["1"].insert("status", "Pending action");
+    history.trim(1200000);
+    EXPECT_TRUE(history.entries.contains("1"));
+    EXPECT_FALSE(history.entries.contains("2"));
+    EXPECT_EQ(history.order.size(), ActionHistory::limit);
+    ActionGate gate;
+    EXPECT_TRUE(gate.take("room1"));
+    EXPECT_TRUE(gate.take("room2"));
+    EXPECT_FALSE(gate.take("room1"));
 }

@@ -205,6 +205,16 @@ void MessageView::relayout()
     this->layoutMessage();
 }
 
+void MessageView::clearPendingLinkTooltip()
+{
+    if (this->pendingLinkInfo_)
+    {
+        QObject::disconnect(this->pendingLinkInfo_.data(),
+                            &LinkInfo::stateChanged, this, nullptr);
+        this->pendingLinkInfo_.clear();
+    }
+}
+
 void MessageView::setLinkInfoTooltip(LinkInfo *info)
 {
     assert(info);
@@ -230,11 +240,12 @@ void MessageView::setLinkInfoTooltip(LinkInfo *info)
         .text = info->tooltip(),
         .customWidth = thumbnailSize,
         .customHeight = thumbnailSize,
+        .linkPreview = true,
     });
 
     if (info->isLoaded())
     {
-        this->pendingLinkInfo_.clear();
+        this->clearPendingLinkTooltip();
         return;
     }
 
@@ -243,11 +254,7 @@ void MessageView::setLinkInfoTooltip(LinkInfo *info)
         return;
     }
 
-    if (this->pendingLinkInfo_)
-    {
-        QObject::disconnect(this->pendingLinkInfo_.data(),
-                            &LinkInfo::stateChanged, this, nullptr);
-    }
+    this->clearPendingLinkTooltip();
     QObject::connect(info, &LinkInfo::stateChanged, this,
                      &MessageView::pendingLinkInfoStateChanged);
     this->pendingLinkInfo_ = info;
@@ -255,24 +262,24 @@ void MessageView::setLinkInfoTooltip(LinkInfo *info)
 
 void MessageView::pendingLinkInfoStateChanged()
 {
-    if (!this->pendingLinkInfo_)
+    if (this->pendingLinkInfo_ && this->tooltipWidget_->isVisible())
     {
-        return;
+        this->setLinkInfoTooltip(this->pendingLinkInfo_.data());
     }
-    this->setLinkInfoTooltip(this->pendingLinkInfo_.data());
-    this->tooltipWidget_->applyLastBoundsCheck();
 }
 
 void MessageView::updateHoverTooltip(QMouseEvent *event)
 {
     if (this->messageLayout_ == nullptr)
     {
+        this->clearPendingLinkTooltip();
         return;
     }
 
     if (this->messageLayout_->flags.has(MessageLayoutFlag::Collapsed))
     {
         this->setCursor(Qt::PointingHandCursor);
+        this->clearPendingLinkTooltip();
         this->tooltipWidget_->hide();
         return;
     }
@@ -283,6 +290,7 @@ void MessageView::updateHoverTooltip(QMouseEvent *event)
     if (hoverLayoutElement == nullptr)
     {
         this->setCursor(Qt::ArrowCursor);
+        this->clearPendingLinkTooltip();
         this->tooltipWidget_->hide();
         return;
     }
@@ -298,8 +306,15 @@ void MessageView::updateHoverTooltip(QMouseEvent *event)
                             emoteLinkElement == nullptr &&
                             layeredEmoteElement == nullptr;
 
-    if (element->getTooltip().isEmpty() ||
-        (isLinkValid && isNotEmote && !getSettings()->linkInfoTooltip))
+    const bool showTooltip = !element->getTooltip().isEmpty() &&
+        !(isLinkValid && isNotEmote && !getSettings()->linkInfoTooltip);
+    auto *linkElement = showTooltip ? dynamic_cast<LinkElement *>(element) : nullptr;
+    if (!linkElement || this->pendingLinkInfo_.data() != linkElement->linkInfo())
+    {
+        this->clearPendingLinkTooltip();
+    }
+
+    if (!showTooltip)
     {
         this->tooltipWidget_->hide();
     }
@@ -390,7 +405,7 @@ void MessageView::updateHoverTooltip(QMouseEvent *event)
                     element->getTooltip(), getTooltipScale(scale)));
             }
         }
-        else if (auto *linkElement = dynamic_cast<LinkElement *>(element))
+        else if (linkElement)
         {
             if (linkElement->linkInfo()->canResolve())
             {
@@ -406,11 +421,8 @@ void MessageView::updateHoverTooltip(QMouseEvent *event)
             });
         }
 
-        this->tooltipWidget_->moveTo(
-            event->globalPosition().toPoint() + QPoint(16, 16),
-            widgets::BoundsChecking::CursorPosition);
         this->tooltipWidget_->setWordWrap(isLinkValid);
-        this->tooltipWidget_->show();
+        this->tooltipWidget_->showNearCursor(event->globalPosition().toPoint());
     }
 
     if (isLinkValid)
@@ -458,6 +470,7 @@ void MessageView::mouseMoveEvent(QMouseEvent *event)
 
 void MessageView::leaveEvent(QEvent *event)
 {
+    this->clearPendingLinkTooltip();
     this->tooltipWidget_->hide();
     BaseWidget::leaveEvent(event);
 }

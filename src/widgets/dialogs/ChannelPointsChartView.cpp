@@ -274,6 +274,7 @@ public:
         }
         this->scale_ = scale;
         invalidateGeometry();
+        restoreHover();
         this->updateGeometry();
     }
 
@@ -289,7 +290,6 @@ public:
         {
             return;
         }
-        clearHover();
         const bool preserve = !reset && legacy_ == legacy && this->zoomed();
         const auto previousFrom = viewFrom_;
         const auto previousTo = viewTo_;
@@ -319,6 +319,7 @@ public:
             }
         }
         invalidateGeometry();
+        restoreHover();
         // Only opacity is animated: on-screen points always represent the
         // exact observed balance. An interpolated animation could fake values.
         appearance_.stop();
@@ -358,8 +359,8 @@ public:
 protected:
     void resizeEvent(QResizeEvent *) override
     {
-        clearHover();
         invalidateGeometry();
+        restoreHover();
     }
 
     void changeEvent(QEvent *event) override
@@ -461,7 +462,8 @@ protected:
             this->update();
             return;
         }
-        updateHover(event->position(), event->globalPosition().toPoint());
+        lastHoverPosition_ = event->globalPosition().toPoint();
+        updateHover(event->position(), *lastHoverPosition_);
     }
 
     void mousePressEvent(QMouseEvent *event) override
@@ -525,11 +527,13 @@ protected:
 
     void leaveEvent(QEvent *) override
     {
+        lastHoverPosition_.reset();
         clearHover();
     }
 
     void hideEvent(QHideEvent *) override
     {
+        lastHoverPosition_.reset();
         clearHover();
     }
 
@@ -563,8 +567,8 @@ private:
         }
         viewFrom_ = std::clamp(from, domainFrom_, domainTo_);
         viewTo_ = std::clamp(to, viewFrom_, domainTo_);
-        clearHover();
         invalidateGeometry();
+        restoreHover();
         if (this->rangeChanged)
         {
             this->rangeChanged();
@@ -600,6 +604,15 @@ private:
             this->setProperty("hoverBalance", QVariant{});
             noctistooltip::hideText();
             this->update();
+        }
+    }
+
+    void restoreHover()
+    {
+        if (lastHoverPosition_ && this->isVisible() && !dragFrom_)
+        {
+            updateHover(this->mapFromGlobal(*lastHoverPosition_),
+                        *lastHoverPosition_, true);
         }
     }
 
@@ -976,7 +989,7 @@ private:
         }
     }
 
-    void updateHover(QPointF pos, QPoint global)
+    void updateHover(QPointF pos, QPoint global, bool refreshed = false)
     {
         if (summary_.contains(pos) && !visible_.isEmpty())
         {
@@ -984,11 +997,12 @@ private:
             const qreal spacing = 6 * scale_;
             const qreal width = (summary_.width() - spacing * 2) / 3;
             const auto index = std::clamp(int(pos.x() / std::max(1.0, width + spacing)), 0, 2);
-            if (hoveredSummary_ == index)
+            if (hoveredSummary_ == index && !refreshed)
             {
                 return;
             }
-            clearHover();
+            if (hoveredSummary_ != index)
+                clearHover();
             hoveredSummary_ = index;
             const auto &first = visible_.first();
             const auto &last = visible_.last();
@@ -1018,6 +1032,10 @@ private:
             {
                 noctistooltip::showText(global, details, this,
                     QRectF(index * (width + spacing), 0, width, summary_.height()).toAlignedRect());
+            }
+            else
+            {
+                noctistooltip::hideText();
             }
             return;
         }
@@ -1053,7 +1071,7 @@ private:
         if ((inUnknown || visible_.size() == 1) &&
             std::abs(at.x() - pos.x()) > 13 * scale_)
         {
-            if (hovered_ != -1 || !hoveringGap_)
+            if (hovered_ != -1 || !hoveringGap_ || refreshed)
             {
                 hovered_ = -1;
                 hoveringGap_ = true;
@@ -1064,7 +1082,7 @@ private:
             }
             return;
         }
-        if (index == hovered_ && !hoveringGap_)
+        if (index == hovered_ && !hoveringGap_ && !refreshed)
         {
             return;
         }
@@ -1115,6 +1133,7 @@ private:
     bool legacy_ = false;
     bool geometryDirty_ = true;
     bool hoveringGap_ = false;
+    std::optional<QPoint> lastHoverPosition_;
     std::optional<qreal> dragFrom_;
     std::optional<qreal> dragTo_;
 };

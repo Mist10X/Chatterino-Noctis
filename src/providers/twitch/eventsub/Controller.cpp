@@ -294,11 +294,17 @@ void Controller::reconnectConnection(
         qCDebug(chatterinoTwitchEventSub) << "Using reconnect URL to reconnect";
         // this is epic
         QUrl url(QString::fromStdString(*reconnectURL));
-        this->createConnection(url.host(QUrl::FullyEncoded).toStdString(),
-                               std::to_string(url.port(443)),
-                               url.path(QUrl::FullyEncoded).toStdString(),
-                               std::move(connection));
-        return;
+        if (url.isValid() && url.scheme() == u"wss" && !url.host().isEmpty() &&
+            url.userInfo().isEmpty())
+        {
+            auto path = url.path(QUrl::FullyEncoded);
+            if (path.isEmpty()) path = QStringLiteral("/");
+            if (url.hasQuery()) path += u'?' + url.query(QUrl::FullyEncoded);
+            this->createConnection(url.host(QUrl::FullyEncoded).toStdString(),
+                                   std::to_string(url.port(443)), path.toStdString(),
+                                   std::move(connection));
+            return;
+        }
     }
 
     // no reconnect URL - something happened

@@ -233,6 +233,9 @@ private:
     void finishHistoryRecheck(bool added, bool failed);
     void scheduleHistoryViewportFill();
     void applyPublicHistory(const QJsonObject &data);
+    void requestUsercardHistoryDecorations(QHash<QString, GqlUsercardMessage> rows);
+    void applyUsercardHistoryDecorations(const QJsonObject &page,
+                                          const QHash<QString, GqlUsercardMessage> &rows);
     void rebuildPublicHistoryView(bool preserveAnchor);
     /// The person's chat colour: the card's own (from Twitch), else the one
     /// seen in this channel's chat; empty if unknown.
@@ -350,7 +353,7 @@ private:
     std::vector<MessagePtr> publicHistoryMessages_;
     // History rows can omit display name or color. Retain their source by ID
     // and the colour they were given (Chatterino would pick one by user ID).
-    QHash<QString, GqlUsercardMessage> publicHistoryIncomplete_;
+    QHash<QString, std::pair<GqlUsercardMessage, QJsonObject>> publicHistoryIncomplete_;
     QString publicHistoryColor_;
     QString publicHistoryDisplayName_;
     QHash<QString, QString> publicHistoryTimestamps_;
@@ -377,6 +380,7 @@ private:
     std::optional<qint64> publicBanHistoryCount_;
     QString banHistoryCursor_;
     bool banHistoryLoaded_ = false;
+    bool banHistoryUnresolved_ = false;
     bool banHistoryLoading_ = false;
     bool banHistoryRestart_ = false;
     QPointer<QWidget> moderationReasonPopup_;

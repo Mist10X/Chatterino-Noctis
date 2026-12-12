@@ -527,9 +527,25 @@ struct PublicBanMarkersTestAccess {
         if (markers.markerCount(uid) != 3 || !markers.relayout_.isActive())
             return false;
         markers.relayout_.stop();
-        markers.saveCount(uid, 3, 0);
-        return markers.markerCount(uid) == 0 && markers.cachedCount(uid) == 3 &&
-               markers.relayout_.isActive();
+        markers.reconcileHistory(uid, 3, false, false);
+        if (markers.markerCount(uid) != 3)
+            return false;
+        markers.batchInFlight_.append(uid);
+        markers.reconcileHistory(uid, 3, true, false);
+        if (markers.markerCount(uid) || markers.cachedCount(uid) != 3 ||
+            !markers.relayout_.isActive() || !markers.superseded_.contains(uid))
+            return false;
+        markers.reconcileHistory(uid, 4, true, true);
+        if (markers.markerCount(uid) || markers.cachedCount(uid))
+            return false;
+        markers.saveCount(uid, 4, 2);
+        markers.relayout_.stop();
+        markers.results_.object(uid)->expires = -1;
+        markers.nextExpiry_ = -1;
+        if (markers.markerCount(uid) || markers.cachedCount(uid))
+            return false;
+        markers.expireMarkers();
+        return markers.relayout_.isActive() && !markers.results_.contains(uid);
     }
 };
 #endif

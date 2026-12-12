@@ -1,5 +1,7 @@
 #include "widgets/helper/PublicBanMarkers.hpp"
 
+#include <utility>
+
 #include "Application.hpp"
 #include "common/network/PublicServerAccess.hpp"
 #include "controllers/accounts/AccountController.hpp"
@@ -102,6 +104,8 @@ bool PublicBanMarkers::updateSession()
         this->manualRetry_.clear();
         this->manualInFlight_.clear();
         this->batchInFlight_.clear();
+        this->superseded_.clear();
+        this->nextExpiry_ = 0;
         this->backgroundRetryAt_ = 0;
         this->backgroundBackoff_ = 0;
         if (authorized || !this->results_.isEmpty())
@@ -116,13 +120,14 @@ bool PublicBanMarkers::updateSession()
 std::optional<qint64> PublicBanMarkers::cachedCount(const QString &uid) const
 {
     const auto *old = this->results_.object(uid);
-    return old ? std::optional(old->count) : std::nullopt;
+    return old && old->expires > this->clock_.elapsed() ? std::optional(old->count) : std::nullopt;
 }
 
 qint64 PublicBanMarkers::markerCount(const QString &uid) const
 {
     const auto *result = this->results_.object(uid);
-    return result && result->unresolvedChannelCount > 0 ? result->count : 0;
+    return result && result->expires > this->clock_.elapsed() &&
+                   result->unresolvedChannelCount > 0 ? result->count : 0;
 }
 
 std::optional<qint64> PublicBanMarkers::requestCount(const QString &uid)
@@ -143,7 +148,7 @@ std::optional<qint64> PublicBanMarkers::requestCount(const QString &uid)
         if (!this->dispatch_.isActive())
             this->dispatch_.start();
     }
-    return old ? std::optional(old->count) : std::nullopt;
+    return {};
 }
 
 void PublicBanMarkers::setVisibleAuthors(QWidget *view, QList<VisibleBanAuthor> authors)
@@ -188,6 +193,7 @@ void PublicBanMarkers::pump()
 {
     if (!this->updateSession())
         return;
+    this->expireMarkers();
     this->pumpOnDemand();
     this->pumpVisible();
 }
@@ -205,6 +211,8 @@ void PublicBanMarkers::pumpOnDemand()
         if (!this->updateSession() || this->scope_ != scope)
             return;
         this->manualInFlight_.clear();
+        if (this->superseded_.remove(uid))
+            return;
         if (summary && summary->userId == uid)
         {
             this->saveCount(uid, summary->banCount, summary->unresolvedChannelCount);
@@ -251,14 +259,17 @@ void PublicBanMarkers::pumpVisible()
     noctis::requestPublicBanCounts(this->batchInFlight_, this, [this, scope](auto result) {
         if (!this->updateSession() || this->scope_ != scope)
             return;
-        this->batchInFlight_.clear();
+        const auto batch = std::exchange(this->batchInFlight_, QStringList{});
         if (result)
         {
             this->backgroundBackoff_ = 0;
             this->backgroundRetryAt_ = 0;
             for (auto it = result->counts.cbegin(); it != result->counts.cend(); ++it)
-                this->saveCount(it.key(), it.value(),
-                                result->unresolvedChannelCounts.value(it.key()));
+            {
+                if (!this->superseded_.contains(it.key()))
+                    this->saveCount(it.key(), it.value(),
+                                    result->unresolvedChannelCounts.value(it.key()));
+            }
             if (!this->dispatch_.isActive())
                 this->dispatch_.start();
         }
@@ -268,7 +279,53 @@ void PublicBanMarkers::pumpVisible()
                                                    FIRST_BACKOFF_MS, MAX_BACKOFF_MS);
             this->backgroundRetryAt_ = this->clock_.elapsed() + this->backgroundBackoff_;
         }
+        for (const auto &uid : batch)
+            this->superseded_.remove(uid);
     });
+}
+
+void PublicBanMarkers::reconcileHistory(const QString &uid, std::optional<qint64> total,
+                                        bool complete, bool unresolved)
+{
+    const auto *old = this->results_.object(uid);
+    const bool resolved = (complete && !unresolved) || total == 0;
+    const bool conflict = old && ((total && old->count != *total) ||
+                                  (unresolved && old->unresolvedChannelCount == 0));
+    if (!resolved && !conflict)
+        return;
+
+    // A dossier can disprove a marker. Only the marker endpoint can enable it.
+    if (this->manualInFlight_ == uid || this->batchInFlight_.contains(uid))
+        this->superseded_.insert(uid);
+    if (resolved && total)
+    {
+        this->onDemand_.removeAll(uid);
+        this->saveCount(uid, *total, 0);
+    }
+    else if (this->results_.remove(uid))
+        this->queueRelayout();
+}
+
+void PublicBanMarkers::expireMarkers()
+{
+    const auto now = this->clock_.elapsed();
+    if (!this->nextExpiry_ || now < this->nextExpiry_)
+        return;
+    this->nextExpiry_ = 0;
+    // Scan only when a positive entry expires, even if requests are in backoff.
+    for (const auto &uid : this->results_.keys())
+    {
+        const auto *row = this->results_.object(uid);
+        if (!row || !row->unresolvedChannelCount)
+            continue;
+        if (row->expires <= now)
+        {
+            this->results_.remove(uid);
+            this->queueRelayout();
+        }
+        else if (!this->nextExpiry_ || row->expires < this->nextExpiry_)
+            this->nextExpiry_ = row->expires;
+    }
 }
 
 void PublicBanMarkers::saveCount(const QString &uid, qint64 count,
@@ -277,8 +334,10 @@ void PublicBanMarkers::saveCount(const QString &uid, qint64 count,
     const auto visibleCount = unresolvedChannelCount > 0 ? count : 0;
     if (this->markerCount(uid) != visibleCount)
         this->queueRelayout();
-    this->results_.insert(uid, new Result{count, unresolvedChannelCount,
-        this->clock_.elapsed() + (count ? POSITIVE_TTL : NEGATIVE_TTL)});
+    const auto expires = this->clock_.elapsed() + (count ? POSITIVE_TTL : NEGATIVE_TTL);
+    if (visibleCount && (!this->nextExpiry_ || expires < this->nextExpiry_))
+        this->nextExpiry_ = expires;
+    this->results_.insert(uid, new Result{count, unresolvedChannelCount, expires});
 }
 
 void PublicBanMarkers::queueRelayout()

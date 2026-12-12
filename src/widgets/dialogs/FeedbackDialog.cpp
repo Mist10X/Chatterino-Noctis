@@ -13,6 +13,7 @@
 #include "singletons/Theme.hpp"
 #include "widgets/dialogs/WhatsNewDialog.hpp"
 
+#include <boost/signals2/connection.hpp>
 #include <QBuffer>
 #include <QApplication>
 #include <QClipboard>
@@ -156,6 +157,18 @@ public:
     {
         this->setAttribute(Qt::WA_DeleteOnClose);
         this->setObjectName("NoctisFeedbackDialog");
+        this->setProperty("feedbackAccountId", this->userId_);
+        this->accountChanged_ =
+            getApp()->getAccounts()->twitch.currentUserChanged.connect([this] {
+                if (!this->isActiveAccount())
+                {
+                    for (auto *preview : this->findChildren<QDialog *>(
+                             "NoctisFeedbackScreenshotPreview"))
+                        preview->close();
+                    this->hide();
+                }
+                this->updateConnection();
+            });
         this->setWindowTitle(uiText("Feedback"));
         this->setFont(getApp()->getFonts()->getFont(
             FontStyle::ChatMedium, getSettings()->getClampedUiScale()));
@@ -507,9 +520,9 @@ private:
             const bool ok = error == QNetworkReply::NoError &&
                             (status == 200 || status == 201) && id > 0;
             reply->deleteLater();
-            if (!this->isVisible() || !this->isActiveAccount())
-                return;
-            if (route == 0 &&
+            // Always finish the original account's request. Only an active
+            // draft can start another attempt on the secondary route.
+            if (this->isVisible() && this->isActiveAccount() && route == 0 &&
                 ((status == 0 && error != QNetworkReply::OperationCanceledError) ||
                  status == 502 || status == 503 || status == 504))
             {
@@ -558,6 +571,7 @@ private:
     QByteArray fingerprint_;
     QString reportId_;
     bool sending_ = false;
+    boost::signals2::scoped_connection accountChanged_;
     bool descriptionTooLong_ = false;
 };
 
@@ -628,9 +642,12 @@ void showFeedbackDialog(QWidget *parent)
     const auto account = getApp()->getAccounts()->twitch.getCurrent();
     if (!account || account->isAnon())
         return;
-    if (auto *existing = parent->findChild<QDialog *>("NoctisFeedbackDialog",
-                                                      Qt::FindDirectChildrenOnly))
+    for (auto *existing : parent->findChildren<QDialog *>(
+             "NoctisFeedbackDialog", Qt::FindDirectChildrenOnly))
     {
+        if (existing->property("feedbackAccountId").toString() != account->getUserId())
+            continue;
+        existing->show();
         existing->raise();
         existing->activateWindow();
         return;

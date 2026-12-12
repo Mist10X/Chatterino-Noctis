@@ -6,6 +6,7 @@
 
 #include "common/Literals.hpp"
 #include "common/network/NetworkRequest.hpp"
+#include "common/network/RequestHints.hpp"
 #include "common/network/NetworkResult.hpp"
 
 #include "util/PostToThread.hpp"
@@ -82,8 +83,8 @@ void SeventvAPI::getUserByTwitchID(
     auto sharedOnError = makeSharedErrorCallback(std::move(onError));
     auto request = tuneSeventvRequest(
         NetworkRequest(API_URL_USER.arg(twitchID), NetworkRequestType::Get));
-    Q_UNUSED(backgroundChatter);
     std::move(request)
+        .attribute(noctis::BackgroundChatterAttribute, backgroundChatter)
         .timeout(CHANNEL_USER_TIMEOUT_MS)
         .concurrent()
         .onSuccess(makeJsonSuccessCallback(std::move(onSuccess), sharedOnError))

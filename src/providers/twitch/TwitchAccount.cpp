@@ -14,8 +14,6 @@
 #include "messages/Emote.hpp"
 #include "messages/MessageBuilder.hpp"
 #include "providers/seventv/SeventvAPI.hpp"
-#include "providers/seventv/SeventvEmotes.hpp"
-#include "providers/seventv/SeventvPersonalEmotes.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/TwitchCommon.hpp"
 #include "providers/twitch/TwitchUsers.hpp"
@@ -389,23 +387,6 @@ void TwitchAccount::loadSeventvUserID()
         return;
     }
 
-    const auto loadPersonalEmotes = [](const QString &twitchUserID,
-                                       const QString &emoteSetID) {
-        SeventvEmotes::getEmoteSet(
-            emoteSetID,
-            [twitchUserID, emoteSetID](auto &&emoteMap, const auto &) {
-                getApp()->getSeventvPersonalEmotes()->addEmoteSetForTwitchUser(
-                    emoteSetID, std::forward<decltype(emoteMap)>(emoteMap),
-                    twitchUserID);
-            },
-            [twitchUserID, emoteSetID](const auto &error) {
-                qCDebug(chatterinoSeventv)
-                    << "Failed to fetch personal emote-set. emote-set-id:"
-                    << emoteSetID << "twitch-user-id" << twitchUserID
-                    << "error:" << error;
-            });
-    };
-
     auto *seventv = getApp()->getSeventvAPI();
     if (!seventv)
     {
@@ -416,7 +397,7 @@ void TwitchAccount::loadSeventvUserID()
 
     seventv->getUserByTwitchID(
         this->getUserId(),
-        [this, loadPersonalEmotes](const auto &json, const auto & /*raw*/) {
+        [this](const auto &json, const auto & /*raw*/) {
             const auto user = json["user"].toObject();
             const auto id = user["id"].toString();
             if (id.isEmpty())
@@ -424,19 +405,6 @@ void TwitchAccount::loadSeventvUserID()
                 return;
             }
             this->seventvUserID_ = id;
-
-            for (const auto &emoteSetJson : user["emote_sets"].toArray())
-            {
-                const auto emoteSet = emoteSetJson.toObject();
-                if (SeventvEmoteSetFlags(
-                        SeventvEmoteSetFlag(emoteSet["flags"].toInt()))
-                        .has(SeventvEmoteSetFlag::Personal))
-                {
-                    loadPersonalEmotes(this->getUserId(),
-                                       emoteSet["id"].toString());
-                    break;
-                }
-            }
         },
         [](const auto &result) {
             qCDebug(chatterinoSeventv)
