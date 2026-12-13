@@ -8,6 +8,7 @@
 #include <QDeadlineTimer>
 #include <QHash>
 #include <QMimeData>
+#include <QImage>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -44,6 +45,8 @@ struct RawImageData {
     QString format;
     QString filePath;
     QString mimeType;
+    QImage preview;
+    bool fullResolution = false;
 };
 
 /// What the preview above the input shows while a picture is uploaded.
@@ -55,6 +58,8 @@ struct ImageUploadUpdate {
     ResizingTextEdit *textEdit = nullptr;
     /// Started: the picture itself.
     QByteArray imageData;
+    QImage preview;
+    bool fullResolution = false;
     /// Finished.
     QString link;
     QString deletionLink;
@@ -68,8 +73,12 @@ class ImageUploader final : public QObject
 public:
     enum class DeleteResult { Deleted, OpenedInBrowser, Failed };
 
-    std::pair<std::queue<RawImageData>, QString> getImages(
-        const QMimeData *source) const;
+    static std::pair<std::queue<RawImageData>, QString> getImages(
+        const QMimeData *source);
+
+    void paste(const QMimeData *source, ChannelPtr channel,
+               QPointer<ResizingTextEdit> edit,
+               std::function<bool(const std::queue<RawImageData> &)> approve);
 
     void upload(std::queue<RawImageData> images, ChannelPtr channel,
                 QPointer<ResizingTextEdit> outputTextEdit);
@@ -95,6 +104,7 @@ private:
     void loadDeletionLinks();
     void markDeleted(const QString &imageLink);
 
+    bool beginUpload(const ChannelPtr &channel, QPointer<ResizingTextEdit> edit);
     void uploadNextImage(ChannelPtr channel, QPointer<ResizingTextEdit> textEdit);
     struct PendingImage;
     void submitImage(const std::shared_ptr<PendingImage> &image, bool secondary);
@@ -115,6 +125,7 @@ private:
     QUrl olriteEndpoint_{QStringLiteral("https://olrite.lol/api/upload")};
     QDeadlineTimer kappaHealthUntil_{0};
     bool kappaAvailable_ = true;
+    int kappaRetryMs_ = 30000;
     QTextCursor pastePosition_;
     QMetaObject::Connection draftChange_;
     std::queue<RawImageData> uploadQueue_;

@@ -57,6 +57,7 @@
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/TwitchMention.hpp"
 #include "providers/twitch/TwitchCommon.hpp"
 #include "singletons/Paths.hpp"
 #include "singletons/Settings.hpp"
@@ -811,7 +812,9 @@ QString CommandController::execCustomCommand(
         result = result.mid(1);
     }
 
-    return result.replace("{{", "{");
+    result.replace("{{", "{");
+    return twitchmention::commandText(std::move(result),
+        dynamic_cast<const TwitchChannel *>(channel.get()), message);
 }
 
 QStringList CommandController::getDefaultChatterinoCommandList()

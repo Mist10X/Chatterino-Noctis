@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/api/Helix.hpp"
+#include "providers/twitch/TwitchMention.hpp"
 
 #include "Application.hpp"
 #include "common/Args.hpp"
@@ -43,8 +44,9 @@ HelixChatters::HelixChatters(const QJsonObject &jsonObject)
     const auto &data = jsonObject.value("data").toArray();
     for (const auto &chatter : data)
     {
-        auto userLogin = chatter.toObject().value("user_login").toString();
-        this->chatters.insert(userLogin);
+        const auto row = chatter.toObject();
+        this->chatters.insert(twitchmention::casedLogin(
+            row.value("user_login").toString(), row.value("user_name").toString()));
     }
 }
 

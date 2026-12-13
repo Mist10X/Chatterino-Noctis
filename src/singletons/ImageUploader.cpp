@@ -31,6 +31,8 @@
 #include <QJsonDocument>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QPointer>
 #include <QSaveFile>
 #include <QUuid>
@@ -436,7 +438,10 @@ struct ImageUploader::PendingImage {
 void ImageUploader::rememberKappaHealth(bool available)
 {
     this->kappaAvailable_ = available;
-    this->kappaHealthUntil_ = QDeadlineTimer(available ? 60000 : 30000);
+    // Avoid paying for a failing HEAD on every paste during an outage.
+    // Retry only on demand and reset the backoff after a successful probe.
+    this->kappaRetryMs_ = available ? 30000 : std::min(this->kappaRetryMs_ * 2, 180000);
+    this->kappaHealthUntil_ = QDeadlineTimer(available ? 60000 : this->kappaRetryMs_);
 }
 
 void ImageUploader::uploadNextImage(ChannelPtr channel, QPointer<ResizingTextEdit> textEdit)
@@ -448,6 +453,8 @@ void ImageUploader::uploadNextImage(ChannelPtr channel, QPointer<ResizingTextEdi
         .kind = ImageUploadUpdate::Kind::Started,
         .textEdit = textEdit.data(),
         .imageData = image->data.data,
+        .preview = std::move(image->data.preview),
+        .fullResolution = image->data.fullResolution,
         .queued = this->uploadQueue_.size(),
     });
     if (!image->settings.useKappaFallback())
@@ -491,7 +498,7 @@ void ImageUploader::submitImage(const std::shared_ptr<PendingImage> &image,
     const auto &config = image->settings;
     const bool managed = config.useKappaFallback();
     if (managed && (!getSettings()->imageUploaderEnabled ||
-                    uploadSettings() != config || !image->edit ||
+                    uploadSettings() != config || !image->edit || this->pastePosition_.isNull() ||
                     this->pastePosition_.document() != image->edit->document()))
     {
         this->updated.invoke({.kind = ImageUploadUpdate::Kind::Failed,
@@ -725,7 +732,8 @@ void ImageUploader::handleSuccessfulUpload(QString link, QString deletionLink,
     {
         QTimer::singleShot(UPLOAD_DELAY, this, [this, channel, textEdit, settings = image.settings]() {
             if (!getSettings()->imageUploaderEnabled || uploadSettings() != settings ||
-                !textEdit || this->pastePosition_.document() != textEdit->document())
+                !textEdit || this->pastePosition_.isNull() ||
+                this->pastePosition_.document() != textEdit->document())
             {
                 this->finishUpload();
                 return;
@@ -736,9 +744,25 @@ void ImageUploader::handleSuccessfulUpload(QString link, QString deletionLink,
 }
 
 std::pair<std::queue<RawImageData>, QString> ImageUploader::getImages(
-    const QMimeData *source) const
+    const QMimeData *source)
 {
-    BenchmarkGuard benchmarkGuard("ImageUploader::getImages");
+    // Reuse the validated pixels for the preview. Keep the aggregate budget
+    // bounded even for a batch of large files.
+    qint64 budget = 64LL * 1024 * 1024;
+    const auto prepare = [&](RawImageData item, const QImage &pixels) {
+        if (pixels.sizeInBytes() <= budget)
+        {
+            item.preview = pixels;
+            item.fullResolution = true;
+        }
+        else if (budget >= 1280 * 1280 * 4)
+        {
+            item.preview = pixels.scaled(1280, 1280, Qt::KeepAspectRatio,
+                                         Qt::SmoothTransformation);
+        }
+        budget -= item.preview.sizeInBytes();
+        return item;
+    };
 
     auto tryUploadFromUrls =
         [&]() -> std::pair<std::queue<RawImageData>, QString> {
@@ -768,12 +792,12 @@ std::pair<std::queue<RawImageData>, QString> ImageUploader::getImages(
                 {
                     if (format == "gif" && file.seek(0))
                     {
-                        images.push({file.readAll(), "gif", localPath, "image/gif"});
+                        images.push(prepare({file.readAll(), "gif", localPath, "image/gif"}, image));
                         continue;
                     }
                     if (auto png = convertToPng(image))
                     {
-                        images.push({std::move(*png), "png", localPath, "image/png"});
+                        images.push(prepare({std::move(*png), "png", localPath, "image/png"}, image));
                         continue;
                     }
                 }
@@ -803,9 +827,12 @@ std::pair<std::queue<RawImageData>, QString> ImageUploader::getImages(
             QImageReader reader(&buffer);
             reader.setDecideFormatFromContent(true);
             const auto format = reader.format().toLower();
-            if (QString::fromLatin1(format) == mime.sliced(6) && !reader.read().isNull())
+            if (QString::fromLatin1(format) != mime.sliced(6))
+                continue;
+            const auto image = reader.read();
+            if (!image.isNull())
             {
-                images.push({std::move(bytes), QString::fromLatin1(format), {}, mime});
+                images.push(prepare({std::move(bytes), QString::fromLatin1(format), {}, mime}, image));
                 return {std::move(images), {}};
             }
         }
@@ -814,7 +841,7 @@ std::pair<std::queue<RawImageData>, QString> ImageUploader::getImages(
         auto imageData = convertToPng(image);
         if (imageData)
         {
-            images.push({*imageData, "png", "", "image/png"});
+            images.push(prepare({*imageData, "png", "", "image/png"}, image));
             return {images, {}};
         }
 
@@ -841,21 +868,15 @@ std::pair<std::queue<RawImageData>, QString> ImageUploader::getImages(
     };
 }
 
-void ImageUploader::upload(std::queue<RawImageData> images, ChannelPtr channel,
-                           QPointer<ResizingTextEdit> outputTextEdit)
+bool ImageUploader::beginUpload(const ChannelPtr &channel, QPointer<ResizingTextEdit> outputTextEdit)
 {
-    BenchmarkGuard benchmarkGuard("upload");
     if (this->uploading_)
     {
         channel->addSystemMessage(uiText("Please wait until the upload finishes."));
-        return;
+        return false;
     }
-
-    assert(!images.empty());
     assert(this->uploadQueue_.empty());
-
     this->uploading_ = true;
-    std::swap(this->uploadQueue_, images);
     this->pastePosition_ = outputTextEdit ? outputTextEdit->textCursor() : QTextCursor{};
     if (!this->pastePosition_.isNull())
     {
@@ -877,7 +898,101 @@ void ImageUploader::upload(std::queue<RawImageData> images, ChannelPtr channel,
             });
     }
 
+    return true;
+}
+
+void ImageUploader::upload(std::queue<RawImageData> images, ChannelPtr channel,
+                           QPointer<ResizingTextEdit> outputTextEdit)
+{
+    if (images.empty() || !this->beginUpload(channel, outputTextEdit))
+        return;
+    this->uploadQueue_ = std::move(images);
     this->uploadNextImage(std::move(channel), std::move(outputTextEdit));
+}
+
+void ImageUploader::paste(
+    const QMimeData *source, ChannelPtr channel, QPointer<ResizingTextEdit> edit,
+    std::function<bool(const std::queue<RawImageData> &)> approve)
+{
+    if (!edit || !this->beginUpload(channel, edit))
+        return;
+
+    // Clipboard objects are borrowed and restricted to the UI thread.
+    // Capture the draft anchor and immutable values before returning to Qt.
+    const auto settings = uploadSettings();
+    QList<QUrl> files;
+    if (source->hasUrls())
+        for (const auto &url : source->urls())
+            if (url.isLocalFile())
+                files.append(url);
+    QString mime;
+    QByteArray encoded;
+    QImage pixels;
+    if (files.empty())
+    {
+        for (const auto &format : {QStringLiteral("image/png"), QStringLiteral("image/jpeg"),
+                                    QStringLiteral("image/gif")})
+        {
+            if (source->hasFormat(format))
+            {
+                encoded = source->data(format);
+                if (!encoded.isEmpty())
+                {
+                    mime = format;
+                    break;
+                }
+            }
+        }
+        if (encoded.isEmpty())
+            pixels = qvariant_cast<QImage>(source->imageData());
+    }
+
+    using Prepared = std::pair<std::queue<RawImageData>, QString>;
+    auto *watcher = new QFutureWatcher<Prepared>(this);
+    connect(watcher, &QFutureWatcher<Prepared>::finished, this,
+            [this, watcher, channel, edit, settings, approve = std::move(approve)] {
+        watcher->deleteLater();
+        const auto valid = [&] {
+            return !isAppAboutToQuit() && edit && getSettings()->imageUploaderEnabled &&
+                   uploadSettings() == settings && !this->pastePosition_.isNull() &&
+                   this->pastePosition_.document() == edit->document();
+        };
+        if (!valid())
+        {
+            if (edit && !isAppAboutToQuit())
+                this->updated.invoke({.kind = ImageUploadUpdate::Kind::Failed,
+                                      .textEdit = edit.data()});
+            this->finishUpload();
+            return;
+        }
+        auto [images, error] = watcher->result();
+        if (images.empty())
+        {
+            channel->addSystemMessage(
+                uiText("An error occurred trying to process your image: %1").arg(error));
+            this->finishUpload();
+            return;
+        }
+        if (!error.isEmpty())
+            channel->addSystemMessage(error);
+        if (!approve(images) || !valid())
+        {
+            this->finishUpload();
+            return;
+        }
+        this->uploadQueue_ = std::move(images);
+        this->uploadNextImage(channel, edit);
+    });
+    watcher->setFuture(QtConcurrent::run([files, mime, encoded, pixels] {
+        QMimeData snapshot;
+        if (!files.empty())
+            snapshot.setUrls(files);
+        else if (!encoded.isEmpty())
+            snapshot.setData(mime, encoded);
+        else
+            snapshot.setImageData(pixels);
+        return ImageUploader::getImages(&snapshot);
+    }));
 }
 
 }  // namespace chatterino

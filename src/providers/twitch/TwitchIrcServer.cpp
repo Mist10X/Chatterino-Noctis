@@ -2153,11 +2153,40 @@ bool TwitchIrcServer::trySendChatMessage(
             "Message was not sent: the Twitch send connection is reconnecting. "
             "Please try again."));
     };
-    // A disconnected write socket must not consume the normal send quota.
-    if (!this->ensureWriteConnection())
+    // ensureWriteConnection may bind a replacement account. Never carry a
+    // message into that new session, or retry it once IRC was attempted.
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    const auto uid = account->getUserId();
+    const bool bound = this->writeRecovery_.belongsTo(uid);
+    const bool ready = this->ensureWriteConnection();
+    if (!ready || this->writeConnection_->hasDelayedPing())
     {
-        reportNotSent();
-        return false;
+        if (bound && !isAppAboutToQuit() && !account->isAnon() &&
+            account == getApp()->getAccounts()->twitch.getCurrent() &&
+            !account->getOAuthClient().isEmpty() && !account->getOAuthToken().isEmpty() &&
+            !channel->isAnonymous() && !channel->roomId().isEmpty() &&
+            this->writeRecovery_.allowsHelixBackup(
+                uid, account->hasHelixChatWriteScope(), message))
+        {
+            using Kind = TwitchChannel::OwnRestriction::Kind;
+            const auto &restriction = channel->ownRestrictionOf(uid);
+            if (restriction.kind != Kind::Banned &&
+                !(restriction.kind == Kind::TimedOut &&
+                  restriction.until > QDateTime::currentDateTimeUtc()))
+            {
+                if (!this->prepareToSend(channel))
+                    return false;
+                sendHelixMessage(channel, message, replyId);
+                return true;
+            }
+        }
+        // Without a verified backup, a slow PONG alone must not disable
+        // working IRC. A disconnected socket must not consume send quota.
+        if (!ready)
+        {
+            reportNotSent();
+            return false;
+        }
     }
     if (!this->prepareToSend(channel))
     {

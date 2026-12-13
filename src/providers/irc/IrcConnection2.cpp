@@ -273,6 +273,13 @@ IrcConnection::~IrcConnection()
     this->disconnect();
 }
 
+bool IrcConnection::hasDelayedPing() const
+{
+    return irc::pingDelayed(this->waitingForPong_.load(),
+                            this->recentlyReceivedMessage_.load(),
+                            std::chrono::steady_clock::now() - this->pingSentAt_);
+}
+
 std::chrono::milliseconds IrcConnection::smartReconnect()
 {
     if (this->reconnectTimer_.isActive())

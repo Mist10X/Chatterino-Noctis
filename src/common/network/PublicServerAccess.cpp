@@ -185,6 +185,66 @@ std::optional<PublicServerCredential> loadCredential(const QByteArray &uid,
     return readCredential(path, uid, state);
 }
 
+// One encrypted notice per profile. DPAPI's extra entropy binds it to the
+// current installation, account and relay client. It cannot grant access.
+QString noticeCachePath()
+{
+    return QDir(getApp()->getPaths().miscDirectory)
+        .filePath(QStringLiteral("active-server-notice.dpapi"));
+}
+
+std::optional<PublicServerNotice> loadNotice(QByteArray binding)
+{
+    QFile file(noticeCachePath());
+    const QFileInfo info(file);
+    if (binding.isEmpty() || info.isSymLink() || !info.isFile() ||
+        !file.open(QIODevice::ReadOnly))
+        return {};
+    auto encoded = file.read(8193);
+    if (encoded.isEmpty() || encoded.size() > 8192 || file.error() != QFileDevice::NoError)
+        return {};
+    DATA_BLOB input{DWORD(encoded.size()), reinterpret_cast<BYTE *>(encoded.data())};
+    DATA_BLOB entropy{DWORD(binding.size()), reinterpret_cast<BYTE *>(binding.data())};
+    DATA_BLOB output{};
+    if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &output))
+        return {};
+    const auto json = QJsonDocument::fromJson(QByteArray::fromRawData(
+        reinterpret_cast<const char *>(output.pbData), output.cbData)).object();
+    SecureZeroMemory(output.pbData, output.cbData);
+    LocalFree(output.pbData);
+    auto notice = readPublicServerNotice(json, QDateTime::currentMSecsSinceEpoch());
+    if (!notice)
+        file.remove();
+    return notice;
+}
+
+void saveNotice(QByteArray binding, const std::optional<PublicServerNotice> &notice)
+{
+    if (binding.isEmpty())
+        return;
+    const auto path = noticeCachePath();
+    if (!notice)
+    {
+        QFile::remove(path);
+        return;
+    }
+    if (QFileInfo(path).isSymLink())
+        return;
+    auto plain = serializePublicNotice(*notice);
+    DATA_BLOB input{DWORD(plain.size()), reinterpret_cast<BYTE *>(plain.data())};
+    DATA_BLOB entropy{DWORD(binding.size()), reinterpret_cast<BYTE *>(binding.data())};
+    DATA_BLOB output{};
+    if (!CryptProtectData(&input, nullptr, &entropy, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &output))
+        return;
+    QSaveFile file(path);
+    if (file.open(QIODevice::WriteOnly) &&
+        file.write(reinterpret_cast<const char *>(output.pbData), output.cbData) == output.cbData)
+        file.commit();
+    LocalFree(output.pbData);
+}
+
 class PublicAccess : public QObject
 {
 public:
@@ -253,6 +313,7 @@ public:
             this->applicationRetries_ = 0;
             this->timer_.setInterval(25000);
             this->setNotice(std::nullopt);
+            this->noticeBinding_.clear();
         }
         if (uid.isEmpty())
         {
@@ -273,8 +334,16 @@ public:
         }
         CredentialState state = CredentialState::Missing;
         if (!this->credential_)
+        {
             this->credential_ = loadCredential(uid, interactive || autoApplicationEnabled(),
                 interactive && this->status_ == QStringLiteral("credential_unreadable"), state);
+            if (this->credential_)
+            {
+                this->noticeBinding_ = noticeCacheBinding(
+                    *this->credential_, modsaccess::installationId());
+                this->setNotice(loadNotice(this->noticeBinding_), false);
+            }
+        }
         if (!this->credential_)
         {
             this->status_ = state == CredentialState::Unreadable
@@ -306,11 +375,12 @@ public:
         return std::nullopt;
     }
 
-    void clearRejectedNotice(quint64 generation)
+    void refreshAfterLeaseRejection(quint64 generation)
     {
-        // A queued relay denial must not clear a newly approved session.
+        // The relay can also reject an expired lease during an outage. Ask
+        // for the account's status before removing an active announcement.
         if (generation == this->generation_ && !publicServerCredential())
-            this->setNotice(std::nullopt);
+            this->update(false);
     }
 
     bool shouldShowPrompt() const
@@ -370,7 +440,7 @@ public:
     }
 
 private:
-    void setNotice(std::optional<PublicServerNotice> notice)
+    void setNotice(std::optional<PublicServerNotice> notice, bool persist = true)
     {
         const auto now = QDateTime::currentMSecsSinceEpoch();
         if (notice && notice->expiresAtMs <= now)
@@ -379,6 +449,8 @@ private:
             return;
 
         this->notice_ = std::move(notice);
+        if (persist)
+            saveNotice(this->noticeBinding_, this->notice_);
         this->noticeTimer_.stop();
         if (this->notice_)
             this->updateNoticeExpiry(now);
@@ -627,10 +699,15 @@ private:
             if ((status == QStringLiteral("approved") || status == QStringLiteral("pending")) &&
                 (code != 200 || reply->error() != QNetworkReply::NoError))
                 status.clear();
-            if (recognized && (code == 401 || code == 403 ||
-                (!transientPublicStatus(status) && status != QStringLiteral("approved"))))
+            if (recognized && (code == 401 || code == 403))
             {
                 this->setNotice(std::nullopt);
+            }
+            else if (recognized && code == 200 && reply->error() == QNetworkReply::NoError &&
+                     (!application || status != QStringLiteral("approved")))
+            {
+                this->setNotice(noticeAfterStatus(this->notice_, status, result,
+                                                  QDateTime::currentMSecsSinceEpoch()));
             }
             if (transientPublicStatus(status) && route == 0 &&
                 (!automatic || autoApplicationEnabled()))
@@ -733,15 +810,6 @@ private:
             this->status_ = transientPublicStatus(status) && stillAuthorized
                 ? QStringLiteral("reconnecting")
                 : status.isEmpty() || status == QStringLiteral("verify") ? QStringLiteral("unavailable") : status;
-            if (!application && status == QStringLiteral("approved"))
-            {
-                this->setNotice(readPublicServerNotice(result.value("notice"),
-                                                       QDateTime::currentMSecsSinceEpoch()));
-            }
-            else if (!transientPublicStatus(status))
-            {
-                this->setNotice(std::nullopt);
-            }
             this->requestCode_.clear();
             if (status == QStringLiteral("pending"))
             {
@@ -757,6 +825,7 @@ private:
     QTimer timer_;
     QTimer noticeTimer_;
     std::optional<PublicServerNotice> notice_;
+    QByteArray noticeBinding_;
     QPointer<QNetworkReply> reply_;
     boost::signals2::scoped_connection connection_;
     std::optional<PublicServerCredential> credential_;
@@ -875,7 +944,7 @@ void rejectPublicServerLease(quint64 generation)
     }
     postToThread([generation] {
         if (controller)
-            controller->clearRejectedNotice(generation);
+            controller->refreshAfterLeaseRejection(generation);
     });
 }
 

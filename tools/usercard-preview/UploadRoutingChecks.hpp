@@ -19,6 +19,10 @@ public:
         uploader.kappaEndpoint_ = std::move(primary);
         uploader.olriteEndpoint_ = std::move(backup);
     }
+    static int retryMs(const ImageUploader &uploader)
+    {
+        return uploader.kappaRetryMs_;
+    }
     static void expireHealth(ImageUploader &uploader)
     {
         uploader.kappaHealthUntil_ = QDeadlineTimer(0);
@@ -230,6 +234,7 @@ inline int checkRouting(const QString &reportPath)
           backup.lastHeaders.contains("x-olrite-preserve: true") &&
           backup.lastBody.contains("name=\"file\""));
     backup.response = backupReply("olrite.lol/i/fixtureB", backupDeleteURL);
+    check("outageProbeBackoff", ImageUploaderTestAccess::retryMs(*uploader) == 60000);
     check("cachedOutageAndBareBackupHostname", paste(backupURL) &&
           primary.heads == 1 && primary.posts == 0 && backup.posts == 2);
     backup.response = backupReply("javascript:alert(1)", backupDeleteURL);
@@ -243,6 +248,7 @@ inline int checkRouting(const QString &reportPath)
           primary.heads == 2 && primary.posts == 1 && backup.posts == 4 &&
           deletion == deleteURL && primary.lastBody.contains("name=\"file\""));
 
+    check("healthyPrimaryResetsBackoff", ImageUploaderTestAccess::retryMs(*uploader) == 30000);
     primary.dropPost = true;
     check("lostReplyNeverSendsSameImageToBackup", paste({}) && primary.heads == 2 &&
           primary.posts == 2 && backup.posts == 4);

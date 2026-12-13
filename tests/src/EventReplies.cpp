@@ -4,6 +4,7 @@
 #include "mocks/BaseApplication.hpp"
 #include "providers/twitch/EventReplyPage.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
+#include "providers/twitch/ReplyVariants.hpp"
 #include "singletons/Paths.hpp"
 #include "Test.hpp"
 
@@ -11,6 +12,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QTimer>
+#include <QSet>
 
 namespace chatterino::eventreply {
 namespace {
@@ -129,6 +131,9 @@ TEST(EventReplyPage, ConfiguresTwoVerifiedChannelsAndRejectsRemovedRole)
     auto *reward = page.findChild<QComboBox *>("EventReplyReward");
     auto *kind = page.findChild<QComboBox *>("EventReplyKind");
     auto *repeats = page.findChild<QSpinBox *>("EventReplyRepeats");
+    auto *delay = page.findChild<QSpinBox *>("EventReplyDelay");
+    ASSERT_NE(delay, nullptr);
+    EXPECT_EQ(delay->value(), 0);
     auto *text = page.findChild<QPlainTextEdit *>("EventReplyText");
     ASSERT_TRUE(picker && add && save && reward && kind && repeats && text);
     ASSERT_EQ(picker->count(), 2);
@@ -138,15 +143,19 @@ TEST(EventReplyPage, ConfiguresTwoVerifiedChannelsAndRejectsRemovedRole)
     ASSERT_EQ(catalogRequests, 1);
     ASSERT_GE(reward->findData(rewardId), 0);
     reward->setCurrentIndex(reward->findData(rewardId));
-    text->setPlainText(QStringLiteral("Reward for @{ник}"));
+    text->setPlainText(QStringLiteral("Reward for @{ник}\nCheers @{ник}"));
     repeats->setValue(20);
+    delay->setValue(2);
     save->click();
     const auto firstSaved = loadRules(account);
     ASSERT_EQ(firstSaved.size(), 1);
     EXPECT_EQ(firstSaved[0].roomId, firstRoom);
     EXPECT_EQ(firstSaved[0].rewardId, rewardId);
     EXPECT_EQ(firstSaved[0].text, "Reward for @{user}");
+    EXPECT_EQ(firstSaved[0].replyVariants, QStringList{"Cheers @{user}"});
+    EXPECT_EQ(text->toPlainText(), "Reward for @{user}\nCheers @{user}");
     EXPECT_EQ(firstSaved[0].repeats, 20);
+    EXPECT_EQ(firstSaved[0].delaySeconds, 2);
 
     page.setOpen(false);
     picker->setCurrentIndex(picker->findData(secondRoom));
@@ -166,6 +175,40 @@ TEST(EventReplyPage, ConfiguresTwoVerifiedChannelsAndRejectsRemovedRole)
     EXPECT_EQ(saved[1].text, "@{raider} brought {viewers}");
 }
 #endif
+
+TEST(EventReplies, SelectsVariantsAndPersistsThemWithLegacyFirstText)
+{
+    mock::BaseApplication app;
+    Rule raid{"100", Kind::Raid, {}, {}, 3, 5, true};
+    replyvariants::readEditor(QStringLiteral(" Thanks, {raider}! \n\n Welcome, {viewers} viewers! "),
+                              raid.text, raid.replyVariants);
+    ASSERT_EQ(raid.text, "Thanks, {raider}!");
+    ASSERT_EQ(raid.replyVariants, QStringList{"Welcome, {viewers} viewers!"});
+    EXPECT_EQ(replyvariants::editorText(raid.text, raid.replyVariants),
+              "Thanks, {raider}!\nWelcome, {viewers} viewers!");
+
+    const Event event{Kind::Raid, "raid", "100", "guest", 42};
+    QRandomGenerator random(42);
+    QSet<QString> outputs;
+    const auto expand = [&](const QString &text) { return render(text, event); };
+    for (int i = 0; i < 16; ++i)
+        outputs.insert(replyvariants::choose(raid.text, raid.replyVariants, expand, random));
+    EXPECT_EQ(outputs, (QSet<QString>{"Thanks, guest!", "Welcome, 42 viewers!"}));
+    EXPECT_EQ(replyvariants::choose(QString{}, raid.replyVariants, expand, random),
+              "Welcome, 42 viewers!");
+
+    ASSERT_TRUE(saveRules("704", {raid}).isEmpty());
+    const QDir settings(app.getPaths().settingsDirectory);
+    QFile saved(settings.filePath("noctis-event-replies-704.json"));
+    ASSERT_TRUE(saved.copy(settings.filePath("noctis-event-replies-705.json")));
+    const auto reopened = loadRules("705");
+    ASSERT_EQ(reopened, Rules{raid});
+    EXPECT_TRUE(outputs.contains(renderReply(reopened.front(), event)));
+
+    raid.replyVariants.append("/ban guest");
+    EXPECT_FALSE(saveRules("705", {raid}).isEmpty());
+    EXPECT_EQ(loadRules("705"), reopened);
+}
 
 TEST(EventReplies, QueuesEventSeriesBehindCommandsAndCancelsOnSwitch)
 {

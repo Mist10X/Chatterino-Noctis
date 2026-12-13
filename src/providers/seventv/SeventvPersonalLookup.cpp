@@ -5,6 +5,7 @@
 #include "common/QLogging.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
+#include "providers/seventv/SeventvCacheWriter.hpp"
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/seventv/SeventvAPI.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
@@ -19,7 +20,6 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QSaveFile>
 #include <QTimer>
 
 #include <algorithm>
@@ -82,6 +82,7 @@ SeventvPersonalLookup::SeventvPersonalLookup()
         {
             this->save();
         }
+        seventv::CacheWriter::instance().drain();
     });
 }
 
@@ -89,6 +90,7 @@ void SeventvPersonalLookup::setStorePath(const QString &path)
 {
     this->pace_->stop();
     this->saveTimer_->stop();
+    seventv::CacheWriter::instance().drain();
     this->path_ = path;
     this->loaded_ = false;
     this->known_.clear();
@@ -178,26 +180,24 @@ void SeventvPersonalLookup::save()
     {
         return;
     }
-    // QJsonObject keeps keys sorted. Appending in that order avoids shifting
-    // the existing entries on every insertion from the hash table.
-    auto userIDs = this->known_.keys();
-    std::sort(userIDs.begin(), userIDs.end());
-    QJsonObject users;
-    for (const auto &userID : userIDs)
-    {
-        const auto &known = *this->known_.constFind(userID);
-        if (fresh(known.emoteSetID, known.at))
+    // QHash is implicitly shared. The next update detaches from this snapshot.
+    seventv::CacheWriter::instance().save(this->path_, [snapshot = this->known_] {
+        // QJsonObject keeps keys sorted. Appending in that order avoids shifting
+        // the existing entries on every insertion from the hash table.
+        auto userIDs = snapshot.keys();
+        std::sort(userIDs.begin(), userIDs.end());
+        QJsonObject users;
+        for (const auto &userID : userIDs)
         {
-            users.insert(userID, QJsonObject{{"set", known.emoteSetID},
-                                            {"at", double(known.at)}});
+            const auto &known = *snapshot.constFind(userID);
+            if (fresh(known.emoteSetID, known.at))
+            {
+                users.insert(userID, QJsonObject{{"set", known.emoteSetID},
+                                                {"at", double(known.at)}});
+            }
         }
-    }
-    QSaveFile file(this->path_);
-    if (file.open(QIODevice::WriteOnly))
-    {
-        file.write(QJsonDocument(users).toJson(QJsonDocument::Compact));
-        file.commit();
-    }
+        return users;
+    });
 }
 
 void SeventvPersonalLookup::store(const QString &userID,

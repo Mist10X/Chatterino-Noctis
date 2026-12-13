@@ -7,11 +7,13 @@
 #include "providers/twitch/ModeratorModule.hpp"
 #include "providers/twitch/ModeratorReplyFeatures.hpp"
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
+#include "providers/twitch/AutoReplyDelay.hpp"
 #include "providers/twitch/AutoReplyMessage.hpp"
 #include "providers/twitch/AutoReplyWords.hpp"
 #include "providers/twitch/AutoReplyRuleIndex.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/EventReplies.hpp"
+#include "providers/twitch/ReplyVariants.hpp"
 #include "providers/twitch/RepeatCommandPage.hpp"
 
 #include "Application.hpp"
@@ -100,6 +102,10 @@ struct Rule {
     bool allWords = false;
     QList<QStringList> wordSets;
     bool repeatCommand = false;
+    QStringList replyVariants;
+    int delaySeconds = 0;
+    int userCooldown = 10;
+    int funCooldown = -1;  // Negative for ordinary replies.
 
     QString label() const { return title.isEmpty() ? triggers.value(0) : title; }
 };
@@ -117,12 +123,18 @@ bool fresh(const QElapsedTimer &timer, int limit)
 
 bool validRule(const Rule &r)
 {
+    if (r.funCooldown >= 0 &&
+        (!r.exact || r.allWords || r.repeatCommand ||
+         !std::ranges::all_of(r.triggers, autoreply::validFunTrigger)))
+        return false;
     return moderator::validChannel(r.channel) &&
            !r.triggers.empty() && r.triggers.size() <= 30 &&
            std::all_of(r.triggers.begin(), r.triggers.end(), [](const auto &trigger) {
                return !trigger.simplified().isEmpty() && trigger.size() <= 500;
            }) && r.title.size() <= 80 && moderator::validReply(r.reply) &&
-           (!r.repeatCommand || (r.exact && !r.allWords && repeatcommand::validOutput(r.reply) &&
+           std::ranges::all_of(r.replyVariants, moderator::validReply) &&
+           (!r.repeatCommand || (r.exact && !r.allWords && r.replyVariants.isEmpty() &&
+                repeatcommand::validOutput(r.reply) &&
                std::all_of(r.triggers.begin(), r.triggers.end(), repeatcommand::validTrigger)));
 }
 
@@ -230,6 +242,9 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 struct ModeratorAutoReplies::Impl {
     ModeratorAutoReplies &owner;
     QTimer timer;
+    autoreply::UserCooldowns userCooldowns;
+    autoreply::DelayQueue replyDelay;
+    autoreply::DelayQueue eventDelay;
     boost::signals2::scoped_connection accountChanged;
     pajlada::Signals::SignalHolder settingsConnections;
     std::optional<moderator::Policy> policy;
@@ -256,6 +271,9 @@ struct ModeratorAutoReplies::Impl {
         int eligible = 0;
         std::vector<moderator::MatchRule> inputs;
         QList<qsizetype> indices;
+        std::vector<moderator::MatchRule> funInputs;
+        QList<qsizetype> funIndices;
+        QSet<QString> funKeys;
     };
     QHash<QString, ChannelRules> preparedChannels;
     AutoReplyRuleIndex replyIndex;
@@ -281,6 +299,14 @@ struct ModeratorAutoReplies::Impl {
             auto &group = preparedChannels[rule.channel];
             if (++group.eligible > limit || rule.repeatCommand)
                 continue;
+            if (rule.funCooldown >= 0)
+            {
+                group.funInputs.push_back({rule.triggers, true, false, {}});
+                group.funIndices.append(index);
+                for (const auto &trigger : rule.triggers)
+                    group.funKeys.insert(trigger.simplified().toCaseFolded());
+                continue;
+            }
             group.inputs.push_back({rule.triggers, rule.exact, rule.allWords, rule.wordSets});
             group.indices.append(index);
             for (const auto &trigger : rule.triggers)
@@ -304,6 +330,7 @@ struct ModeratorAutoReplies::Impl {
     QHash<QString, moderator::CategoryState> categoryStates;
     QHash<QString, QElapsedTimer> lastReplies;
     QHash<QString, QElapsedTimer> lastAccountReply;
+    QHash<QString, QElapsedTimer> lastChannelSend;
     QSet<QString> seenEvents;
     QQueue<QString> eventOrder;
     repeatcommand::Batch repeatBatch;
@@ -400,6 +427,8 @@ struct ModeratorAutoReplies::Impl {
 
     void loadRules()
     {
+        replyDelay.cancel();
+        eventDelay.cancel();
         invalidateRuleIndex();
         rules.clear();
         enabled = false;
@@ -424,8 +453,11 @@ struct ModeratorAutoReplies::Impl {
                    object.value("exact").toBool(true), object.value("enabled").toBool(true), object.value("title").toString(),
                    object.value("allWords").toBool(false)};
             r.repeatCommand = object.value("repeatCommand").toBool(false);
+            r.delaySeconds = std::clamp(object.value("delaySeconds").toInt(), 0, autoreply::MaxDelaySeconds);
+            r.replyVariants = replyvariants::fromJson(object.value("replyVariants").toArray());
             for (const auto &value : object.value("triggers").toArray())
                 r.triggers.append(value.toString());
+            autoreply::loadFunSettings(r, object, cooldown);
             if (prepareRule(r) && rules.size() < MAX_LOCAL_RULES)
                 rules.append(std::move(r));
         }
@@ -447,7 +479,11 @@ struct ModeratorAutoReplies::Impl {
             for (const auto &trigger : r.triggers)
                 triggers.append(trigger);
             array.append(QJsonObject{{"channel", r.channel}, {"triggers", triggers},
-                                     {"reply", r.reply}, {"exact", r.allWords || r.exact}, {"allWords", r.allWords},
+                                     {"reply", r.reply},
+                                     {"replyVariants", QJsonArray::fromStringList(r.replyVariants)},
+                                     {"delaySeconds", r.delaySeconds},
+                                      {"funCooldown", r.funCooldown}, {"userCooldown", r.userCooldown},
+                                     {"exact", r.allWords || r.exact}, {"allWords", r.allWords},
                                      {"repeatCommand", r.repeatCommand},
                                      {"enabled", r.enabled}, {"title", r.title}});
         }
@@ -458,6 +494,8 @@ struct ModeratorAutoReplies::Impl {
             {"manualTimers", moderator::encodeTimers(newTimers)}, {"mentionAuthor", mention}}).toJson();
         if (raw.size() > 1024 * 1024 || !file.open(QIODevice::WriteOnly) || file.write(raw) != raw.size() || !file.commit())
             return false;
+        replyDelay.cancel();
+        eventDelay.cancel();
         repeatBatch.cancel();
         invalidateRuleIndex();
         rules = std::move(preparedRules);
@@ -488,6 +526,8 @@ struct ModeratorAutoReplies::Impl {
     }
     void invalidateRoles()
     {
+        replyDelay.cancel();
+        eventDelay.cancel();
         repeatBatch.cancel();
         roleToken.cancel();
         ++roleGeneration;
@@ -898,19 +938,24 @@ void ModeratorAutoReplies::observeEvent(TwitchChannel &channel,
     const auto rule = eventreply::match(eventreply::loadRules(uid), event);
     if (!rule)
         return;
-    const auto output = eventreply::render(rule->text, event);
+    const auto output = eventreply::renderReply(*rule, event);
     if (output.isEmpty() || !moderatorextension::claimReplyEvent(event.roomId, event.id))
         return;
 
     const auto weak = channel.weakFromThis();
-    state.repeatBatch.enqueue(rule->repeats, [weak, uid, event, rule, output, ready] {
+    auto send = [weak, uid, event, rule, output, ready] {
         const auto live = weak.lock();
         if (!live || !ready(*live) || eventreply::match(eventreply::loadRules(uid), event) != rule)
             return false;
         bool sent = false;
         live->sendMessageSignal.invoke(output, sent);
         return sent;
-    });
+    };
+
+    state.eventDelay.schedule(rule->delaySeconds,
+        [this, repeats = rule->repeats, send = std::move(send)]() mutable {
+            impl_->repeatBatch.enqueue(repeats, std::move(send));
+        });
 }
 
 void ModeratorAutoReplies::observeStream(TwitchChannel &channel)
@@ -984,7 +1029,7 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
             if (!expanded) return;
             output = *expanded;
         }
-        output = output.simplified();
+        output = twitchmention::commandText(output.simplified(), &channel);
         if (!moderator::validReply(output) || !repeatcommand::validOutput(output) ||
             !moderatorextension::claimReplyEvent(channel.roomId(), id)) return;
         const auto uid = s.account;
@@ -1013,45 +1058,160 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         });
         return;
     }
-    if (!moderator::acceptsRole(s.senderRoles, moderator::senderRole(tags))) return;
-    auto &last = s.lastReplies[s.account + '/' + channel.getName()];
+    const bool allowRegular = moderator::acceptsRole(s.senderRoles, moderator::senderRole(tags));
+    if (!allowRegular && !text.startsWith(u'!'))
+        return;
+    const auto roomKey = s.account + '/' + channel.getName();
     auto &global = s.lastAccountReply[s.account];
-    if (fresh(last, 1000 * std::max(s.cooldown, s.policy->minimumCooldown)) ||
-        fresh(global, 1000))
+    auto &channelSend = s.lastChannelSend[roomKey];
+    if (fresh(channelSend, 1000 * s.policy->minimumCooldown) || fresh(global, 1000) ||
+        (!text.startsWith(u'!') && fresh(s.lastReplies[roomKey], 1000 * s.cooldown)))
         return;
     s.ensureRuleIndex(s.policy->maximumRules);
     const auto group = s.preparedChannels.constFind(channel.getName());
-    // The local index only rejects misses. Keep signed selection, eligibility
-    // order, role checks and per-channel policy limits authoritative.
-    if (group == s.preparedChannels.cend() || group->inputs.empty() ||
-        s.replyIndex.match(channel.getName(), text.simplified().toCaseFolded()) < 0)
+    if (group == s.preparedChannels.cend())
         return;
-    const auto matched = s.matcher->match(text, group->inputs);
-    if (!matched || *matched >= group->inputs.size())
-        return;
-    const auto &rule = s.rules.at(group->indices.at(static_cast<qsizetype>(*matched)));
-    auto reply = rule.reply.trimmed();
-    if (reply.contains(u'{'))
+    // The local index only rejects misses. Keep signed selection authoritative.
+    const auto match = [&](const QString &input) -> std::optional<size_t> {
+        if (s.replyIndex.match(channel.getName(), input.simplified().toCaseFolded()) < 0)
+            return std::nullopt;
+        return s.matcher->match(input, group->inputs);
+    };
+    std::optional<size_t> matched;
+    if (allowRegular)
+        matched = match(text);
+    if (allowRegular && !matched && tags.has("reply-parent-user-login"))
     {
-        auto expanded = s.expand(channel, reply);
-        if (!expanded) return;
-        reply = *expanded;
+        const auto addressed = autoreply::replyTriggerText(
+            tags.getOrEmpty("reply-parent-user-login"), text);
+        if (!addressed.isEmpty())
+            matched = match(addressed);
     }
-    if (!moderator::validReply(reply) || !s.permittedChannel(channel))
-        return;
-    if (s.mentionAuthor)
+    QString targetLogin;
+    const auto *indices = &group->indices;
+    if (!matched && text.startsWith(u'!') && !group->funInputs.empty())
     {
-        reply = autoreply::withAuthorMention(login, reply);
-        if (reply.isEmpty())
+        indices = &group->funIndices;
+        matched = autoreply::matchFun(text, targetLogin,
+            [&](const QString &input) -> std::optional<size_t> {
+                if (!group->funKeys.contains(input.toCaseFolded()))
+                    return std::nullopt;
+                return s.matcher->match(input, group->funInputs);
+            });
+    }
+    if (!matched || *matched >= static_cast<size_t>(indices->size()))
+        return;
+    const auto &rule = s.rules.at(indices->at(static_cast<qsizetype>(*matched)));
+    const auto key = autoreply::cooldownKey(rule, roomKey);
+    const auto pause = rule.funCooldown < 0 ? s.cooldown : rule.funCooldown;
+    auto &last = s.lastReplies[key];
+    const int personal = rule.funCooldown < 0 ? 0 : rule.userCooldown;
+    const auto userKey = personal ? key + u'/' + sender : QString{};
+    if (fresh(last, 1000 * pause) || s.userCooldowns.active(userKey))
+        return;
+    const auto author = twitchmention::casedLogin(login, tags.getOrEmpty("display-name"));
+    const auto dispatch = [this, id, author, targetLogin, key, pause, roomKey, userKey, personal](
+                              TwitchChannel &channel, const Rule &rule,
+                              const QStringList &participants) {
+        auto &s = *impl_;
+        auto &last = s.lastReplies[key];
+        auto &channelSend = s.lastChannelSend[roomKey];
+        auto &global = s.lastAccountReply[s.account];
+        bool standalone = false;
+        auto reply = replyvariants::choose(rule.reply, rule.replyVariants,
+            [&](const QString &text) {
+                auto output = text.trimmed();
+                standalone = rule.funCooldown >= 0 || output.startsWith("{user}");
+                if (output.contains(u'{'))
+                    output = autoreply::expandParticipants(
+                        output, channel, author,
+                        getApp()->getAccounts()->twitch.getCurrent()->getUserName(), targetLogin, participants);
+                if (output.contains(u'{'))
+                    output = s.expand(channel, output).value_or(QString{});
+                return moderator::validReply(output) ? output : QString{};
+            });
+        if (reply.isEmpty() || !s.permittedChannel(channel))
             return;
-    }
-    if (!moderatorextension::claimReplyEvent(channel.roomId(),id))
+        if (s.mentionAuthor && !standalone)
+        {
+            reply = autoreply::withAuthorMention(author, reply);
+            if (reply.isEmpty())
+                return;
+        }
+        if (!moderatorextension::claimReplyEvent(channel.roomId(),id))
+            return;
+        const auto send = [reply = std::move(reply), id,
+                           plain = standalone || s.mentionAuthor](TwitchChannel &target) {
+            if (plain)
+                target.sendMessage(reply);
+            else
+                target.sendReply(reply, id);
+        };
+        if (rule.delaySeconds == 0)
+        {
+            last.start();
+            channelSend.start();
+            s.userCooldowns.start(userKey, personal);
+            global.start();
+            send(channel);
+            return;
+        }
+
+        s.replyDelay.schedule(rule.delaySeconds,
+            [this, weak = channel.weakFromThis(), uid = s.account,
+             room = channel.roomId(), send, key, pause, roomKey, userKey, personal] {
+                if (isAppAboutToQuit())
+                    return;
+                auto &state = *impl_;
+                const auto live = weak.lock();
+                if (!state.enabled || state.account != uid || !live ||
+                    live->roomId() != room || !state.permittedChannel(*live))
+                    return;
+                const auto &restriction = live->ownRestrictionOf(uid);
+                using Kind = TwitchChannel::OwnRestriction::Kind;
+                if (restriction.kind == Kind::Banned ||
+                    (restriction.kind == Kind::TimedOut &&
+                     restriction.until > QDateTime::currentDateTimeUtc()))
+                    return;
+                auto &last = state.lastReplies[key];
+                auto &global = state.lastAccountReply[uid];
+                auto &channelSend = state.lastChannelSend[roomKey];
+                if (fresh(last, 1000 * pause) || state.userCooldowns.active(userKey) ||
+                    fresh(channelSend, 1000 * state.policy->minimumCooldown) ||
+                    fresh(global, 1000))
+                    return;
+                last.start();
+                channelSend.start();
+                state.userCooldowns.start(userKey, personal);
+                global.start();
+                send(*live);
+            });
+    };
+    if (!autoreply::needsParticipants(rule, targetLogin))
+    {
+        dispatch(channel, rule, {});
         return;
-    last.start(); global.start();
-    if (s.mentionAuthor)
-        channel.sendMessage(reply);
-    else
-        channel.sendReply(reply, id);
+    }
+    autoreply::requestParticipants(channel,
+        [this, weak = channel.weakFromThis(), guard = s.replyDelay.guard(), room = channel.roomId(),
+         rule, uid = s.account, dispatch, key, pause, roomKey, userKey]
+        (const QStringList &names) {
+            if (guard.expired() || isAppAboutToQuit())
+                return;
+            const auto live = weak.lock();
+            auto &state = *impl_;
+            if (!live || live->roomId() != room || !state.enabled || state.account != uid || !state.policy || !state.permittedChannel(*live) ||
+                fresh(state.lastReplies[key], 1000 * pause) || state.userCooldowns.active(userKey) ||
+                fresh(state.lastChannelSend[roomKey], 1000 * state.policy->minimumCooldown) ||
+                fresh(state.lastAccountReply[uid], 1000))
+                return;
+            const auto &limit = live->ownRestrictionOf(uid);
+            if (limit.kind == Restriction::Banned ||
+                (limit.kind == Restriction::TimedOut &&
+                 limit.until > QDateTime::currentDateTimeUtc()))
+                return;
+            dispatch(*live, rule, names);
+        });
 }
 
 void ModeratorAutoReplies::open(QWidget *parent)
@@ -1091,6 +1251,15 @@ void ModeratorAutoReplies::open(QWidget *parent)
         const int tab=primary->addTab(bundle.label(id,titles[page]));
         primary->setTabData(tab,page);
     }
+    const int funTab = primary->addTab(uiText("Fun commands"));
+    primary->setTabData(funTab, 3);
+    const auto rulesTab = [&] {
+        for (int i = 0; i < primary->count(); ++i)
+            if (primary->tabData(i).toInt() == 0)
+                return i;
+        return 0;
+    }();
+    bool funPage = false;
     auto *enabled = new QCheckBox(uiText("Enable replies to chat messages"), &dialog);
     auto *help = new QPushButton(uiText("Help"), &dialog);
     help->setObjectName("ModeratorHelpButton");
@@ -1150,7 +1319,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
     auto *editor = new QFrame(splitter);
     editor->setObjectName("RuleEditor");
     auto *fields = new QVBoxLayout(editor);
-    fields->setContentsMargins(14, 12, 14, 12);
+    fields->setContentsMargins(14, 8, 14, 8);
     auto *form = new QFormLayout;
     auto *channelName = new QLabel(editor);
     auto *group = new QLineEdit(editor);
@@ -1165,16 +1334,52 @@ void ModeratorAutoReplies::open(QWidget *parent)
     matchMode->addItem(uiText("Contains phrase"));
     matchMode->addItem(uiText("All words"));
     form->addRow(uiText("Matching mode"), matchMode);
+    auto *funCooldown = new QSpinBox(editor);
+    funCooldown->setObjectName("FunCommandCooldown");
+    funCooldown->setRange(0, autoreply::MaxFunCooldown);
+    funCooldown->setSuffix(uiText(" sec"));
+    funCooldown->setKeyboardTracking(false);
+    auto *userCooldown = new QSpinBox(editor);
+    userCooldown->setObjectName("FunUserCooldown");
+    userCooldown->setRange(0, autoreply::MaxFunCooldown);
+    userCooldown->setSuffix(uiText(" sec"));
+    userCooldown->setKeyboardTracking(false);
+    auto *pauses = new QWidget(editor);
+    auto *pauseRow = new QHBoxLayout(pauses);
+    pauseRow->setContentsMargins(0, 0, 0, 0);
+    pauseRow->addWidget(funCooldown, 1);
+    auto *perUser = new QLabel(uiText("Per user"), pauses);
+    perUser->setBuddy(userCooldown);
+    pauseRow->addWidget(perUser);
+    pauseRow->addWidget(userCooldown, 1);
+    form->addRow(uiText("Global cooldown"), pauses);
+    form->setRowVisible(pauses, false);
+    auto *delay = new QSpinBox(editor);
+    delay->setObjectName("AutoReplyDelay");
+    delay->setRange(0, autoreply::MaxDelaySeconds);
+    delay->setSuffix(uiText(" sec"));
+    delay->setSpecialValueText(uiText("No delay"));
+    delay->setKeyboardTracking(false);
     fields->addLayout(form);
     auto *ruleEnabled = new QCheckBox(uiText("Enable rule"), editor);
     auto *flags = new QHBoxLayout;
-    flags->addWidget(ruleEnabled); flags->addStretch();
+    flags->addWidget(ruleEnabled);
+    flags->addStretch();
+    auto *delayLabel = new QLabel(uiText("Delay before replying"), editor);
+    delayLabel->setBuddy(delay);
+    flags->addWidget(delayLabel);
+    flags->addWidget(delay);
     fields->addLayout(flags);
     const int lineHeight = QFontMetrics(font).lineSpacing();
     auto *edit = new QPlainTextEdit(editor);
     edit->setObjectName("ModeratorTriggerVariants");
     edit->setPlaceholderText(uiText("One question per line"));
-    const auto updateTriggerHint = [edit, matchMode] {
+    const auto updateTriggerHint = [edit, matchMode, &funPage] {
+        if (funPage)
+        {
+            edit->setPlaceholderText(uiText("!command <user> · one command per line"));
+            return;
+        }
         edit->setPlaceholderText(uiText(matchMode->currentIndex() == 3
             ? "One command per line, e.g. !tg. Type !tg 5 in chat."
             : matchMode->currentIndex() == 2
@@ -1204,13 +1409,16 @@ void ModeratorAutoReplies::open(QWidget *parent)
         return label;
     };
     auto *triggerLabel = addTextField(uiText("Question variants"), edit);
-    addTextField(uiText("Reply text"), reply);
+    addTextField(uiText("Reply variants · one per line"), reply);
+    reply->setPlaceholderText(uiText("A reply is picked at random."));
     QObject::connect(matchMode, &QComboBox::currentIndexChanged, &dialog, [matchMode, triggerLabel] {
         triggerLabel->setText(uiText(matchMode->currentIndex() == 3 ? "Repeat commands" : "Question variants"));
     });
     fields->addWidget(textFields, 1);
     auto *variables = new QLabel(uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"), editor);
     variables->setObjectName("SecondaryText");
+    variables->setToolTip(uiText("Use {user} for the author and {random_user} for a random chatter."));
+    variables->setTextFormat(Qt::PlainText);
     variables->setWordWrap(true);
     fields->addWidget(variables);
     splitter->addWidget(table);
@@ -1321,6 +1529,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
 
     auto *buttons = new QHBoxLayout;
     auto *add = new QPushButton(uiText("Add rule or group"), &dialog);
+    add->setObjectName("AutoReplyAdd");
     auto *remove = new QPushButton(uiText("Remove selected"), &dialog);
     auto *save = new QPushButton(uiText("Save rules"), &dialog);
     save->setObjectName("SaveRules");
@@ -1344,7 +1553,13 @@ void ModeratorAutoReplies::open(QWidget *parent)
         auto &r = draft[activeRule];
         r.title = group->text().trimmed();
         r.triggers = edit->toPlainText().split(u'\n');
-        r.reply = reply->toPlainText().trimmed().replace(u'\n', u' ');
+        replyvariants::readEditor(reply->toPlainText(), r.reply, r.replyVariants);
+        r.delaySeconds = delay->value();
+        if (r.funCooldown >= 0)
+        {
+            r.funCooldown = funCooldown->value();
+            r.userCooldown = userCooldown->value();
+        }
         r.exact = matchMode->currentIndex() != 1;
         r.allWords = matchMode->currentIndex() == 2;
         r.repeatCommand = false;
@@ -1364,14 +1579,27 @@ void ModeratorAutoReplies::open(QWidget *parent)
         group->setEnabled(valid);
         edit->setEnabled(valid); reply->setEnabled(valid); matchMode->setEnabled(valid);
         ruleEnabled->setEnabled(valid); remove->setEnabled(valid);
+        delay->setEnabled(valid);
+        delay->setValue(valid ? draft[activeRule].delaySeconds : 0);
+        funCooldown->setEnabled(valid);
+        userCooldown->setEnabled(valid);
+        funCooldown->setValue(valid && funPage ? draft[activeRule].funCooldown : 5);
+        userCooldown->setValue(valid && funPage ? draft[activeRule].userCooldown : 10);
         group->setText(valid ? draft[activeRule].title : QString{});
         edit->setPlainText(valid ? draft[activeRule].triggers.join(u'\n') : QString{});
-        reply->setPlainText(valid ? draft[activeRule].reply : QString{});
+        reply->setPlainText(valid ? replyvariants::editorText(draft[activeRule].reply,
+                                                              draft[activeRule].replyVariants)
+                                 : QString{});
         matchMode->setCurrentIndex(!valid ? 0 : draft[activeRule].allWords ? 2 : draft[activeRule].exact ? 0 : 1);
         updateTriggerHint();
-        triggerLabel->setText(uiText(valid && draft[activeRule].repeatCommand ? "Repeat commands" : "Question variants"));
+        triggerLabel->setText(funPage ? uiText("Command variants") : uiText("Question variants"));
         ruleEnabled->setChecked(!valid || draft[activeRule].enabled);
         filling = false;
+    };
+    const auto countRules = [&](int tab) {
+        return std::count_if(draft.cbegin(), draft.cend(), [&](const Rule &r) {
+            return r.channel == allowed[tab];
+        });
     };
     auto loadChannel = [&](int tab) {
         updateRule(); activeRule = -1; visibleRows.clear();
@@ -1384,7 +1612,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
             for (int i = 0; i < draft.size(); ++i)
             {
                 const auto &r = draft[i];
-                if (r.channel != allowed[tab]) continue;
+                if (r.channel != allowed[tab] || (r.funCooldown >= 0) != funPage) continue;
                 visibleRows.append(i);
                 const int row = table->rowCount();
                 table->insertRow(row);
@@ -1394,7 +1622,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
         }
         if (table->rowCount()) table->selectRow(0);
         selectRow(table->rowCount() ? 0 : -1);
-        add->setEnabled(valid && draft.size() < MAX_LOCAL_RULES && visibleRows.size() < maximumRules);
+        add->setEnabled(valid && draft.size() < MAX_LOCAL_RULES && countRules(tab) < maximumRules);
         save->setEnabled(valid);
     };
     auto accessStillValid = [&] {
@@ -1446,6 +1674,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
     QObject::connect(edit, &QPlainTextEdit::textChanged, &dialog, updateRule);
     QObject::connect(reply, &QPlainTextEdit::textChanged, &dialog, updateRule);
     QObject::connect(matchMode, &QComboBox::currentIndexChanged, &dialog, updateRule);
+    QObject::connect(delay, &QSpinBox::valueChanged, &dialog, updateRule);
     QObject::connect(deliveryMode, &QComboBox::currentIndexChanged, &dialog, [&](int) {
         if (!saveOptions(s.enabled, s.cooldown, s.senderRoles, deliveryMode->currentData().toBool()))
         {
@@ -1459,8 +1688,12 @@ void ModeratorAutoReplies::open(QWidget *parent)
         if (!accessStillValid() || !s.rolesValid()) { dialog.reject(); return; }
         const auto tab = tabs->currentIndex();
         if (tab < 0 || tab >= allowed.size() || draft.size() >= MAX_LOCAL_RULES ||
-            visibleRows.size() >= maximumRules) return;
-        draft.append(Rule{allowed[tab], {}, {}, true, true});
+            countRules(tab) >= maximumRules) return;
+        Rule rule;
+        rule.channel = allowed[tab];
+        if (funPage)
+            rule.funCooldown = 5;
+        draft.append(rule);
         activeRule = -1;
         loadChannel(tab);
         table->selectRow(table->rowCount() - 1);
@@ -1475,6 +1708,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
         updateRule();
         if (!accessStillValid() || !s.rolesValid()) { dialog.reject(); return; }
         const auto selectLocation = [&](qsizetype rule, qsizetype line) {
+            primary->setCurrentIndex(draft.at(rule).funCooldown >= 0 ? funTab : rulesTab);
             tabs->setCurrentIndex(static_cast<int>(allowed.indexOf(draft.at(rule).channel)));
             const auto row = visibleRows.indexOf(static_cast<int>(rule));
             if (row >= 0)
@@ -1487,6 +1721,16 @@ void ModeratorAutoReplies::open(QWidget *parent)
         for (qsizetype row = 0; row < draft.size(); ++row)
         {
             const auto &r = draft.at(row);
+            if (r.funCooldown >= 0 && allowed.contains(r.channel))
+            {
+                for (qsizetype i = 0; i < r.triggers.size(); ++i)
+                    if (!r.triggers[i].trimmed().isEmpty() && !autoreply::validFunTrigger(r.triggers[i]))
+                    {
+                        selectLocation(row, i);
+                        status->setText(uiText("Enter !command or !command <user>."));
+                        return;
+                    }
+            }
             if (!r.allWords || !allowed.contains(r.channel)) continue;
             for (qsizetype line = 0; line < r.triggers.size(); ++line)
             {
@@ -1615,8 +1859,22 @@ void ModeratorAutoReplies::open(QWidget *parent)
     QObject::connect(&timerTick, &QTimer::timeout, &dialog, refreshTimer);
     QObject::connect(primary, &QTabBar::currentChanged, &dialog, [&](int index) {
         const int page=primary->tabData(index).toInt();
-        pages->setCurrentIndex(page);
-        for (auto *action : {add, remove, save}) action->setVisible(page == 0 && !allowed.isEmpty());
+        pages->setCurrentIndex(page == 3 ? 0 : page);
+        if ((page == 0 || page == 3) && funPage != (page == 3))
+        {
+            funPage = page == 3;
+            form->setRowVisible(matchMode, !funPage);
+            form->setRowVisible(pauses, funPage);
+            add->setText(funPage ? uiText("Add command") : uiText("Add rule or group"));
+            table->horizontalHeaderItem(0)->setText(funPage ? uiText("Command") : uiText("Rule or group"));
+            variables->setText(funPage ? uiText("{user} · author     {target} · tagged or random chatter\n{random_user} · always random")
+                                       : uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"));
+            variables->setToolTip(funPage ? uiText("Add <user> after the command to accept an optional @mention. All lines in a rule share one cooldown.")
+                                          : uiText("Use {user} for the author and {random_user} for a random chatter."));
+            loadChannel(tabs->currentIndex());
+        }
+        for (auto *action : {add, remove, save})
+            action->setVisible((page == 0 || page == 3) && !allowed.isEmpty());
         if (page == 2)
         {
             const auto name = tabs->tabText(tabs->currentIndex());

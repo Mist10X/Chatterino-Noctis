@@ -4,6 +4,7 @@
 
 #include "util/IrcHelpers.hpp"
 #include "providers/irc/IrcHeartbeat.hpp"
+#include "providers/twitch/IrcWriteRecovery.hpp"
 
 #include "Test.hpp"
 
@@ -15,6 +16,32 @@
 #include <thread>
 
 using namespace chatterino;
+
+TEST(IrcHelpers, SlowPingBeforeDisconnect)
+{
+    using namespace std::chrono_literals;
+    EXPECT_FALSE(irc::pingDelayed(true, false, 4999ms));
+    EXPECT_TRUE(irc::pingDelayed(true, false, 5s));
+    EXPECT_FALSE(irc::pingExpired(5s));
+    EXPECT_FALSE(irc::pingDelayed(false, false, 10s));
+    EXPECT_FALSE(irc::pingDelayed(true, true, 10s));
+}
+
+TEST(IrcHelpers, HelixBackupRequiresBoundScopedSenderAndPlainChat)
+{
+    IrcWriteRecovery recovery;
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", true, u"text"));
+    recovery.bindAccount("42");
+    EXPECT_TRUE(recovery.allowsHelixBackup("42", true, u"hello"));
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", false, u"text"));
+    EXPECT_FALSE(recovery.allowsHelixBackup("43", true, u"text"));
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", true, u"  /command arg"));
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", true, u".command"));
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", true, u"\001ACTION hi\001"));
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", true, u"  "));
+    recovery.unbindAccount();
+    EXPECT_FALSE(recovery.allowsHelixBackup("42", true, u"text"));
+}
 
 TEST(IrcHelpers, DelayedHeartbeat)
 {

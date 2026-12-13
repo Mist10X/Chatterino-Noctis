@@ -79,6 +79,63 @@ TEST(PublicServerNotice, UsesTheUnicodeCodepointLimitAndRejectsControls)
         EXPECT_FALSE(readPublicServerNotice(noticePayload(invalid), now));
 }
 
+TEST(PublicServerNotice, OutageAndLeaseExpiryDoNotClearOrExtendNotice)
+{
+    constexpr qint64 now = 1860000000000LL;
+    const auto active = readPublicServerNotice(noticePayload("Maintenance"), now);
+    ASSERT_TRUE(active);
+    for (const auto &status : QStringList{"", "busy", "unavailable", "approved"})
+    {
+        EXPECT_EQ(noticeAfterStatus(active, status, {}, now + 90000), active);
+        EXPECT_FALSE(noticeAfterStatus(active, status, {}, active->expiresAtMs));
+    }
+    const QJsonObject expiredLease{{"lease_seconds", 0}, {"notice", QJsonValue::Null}};
+    EXPECT_EQ(noticeAfterStatus(active, "approved", expiredLease, now), active);
+    EXPECT_EQ(noticeAfterStatus(active, "approved", {{"notice", QJsonObject{}}}, now),
+              active);
+    EXPECT_FALSE(noticeAfterStatus({}, "approved",
+        {{"lease_seconds", 0}, {"notice", noticePayload("New")}}, now));
+}
+
+TEST(PublicServerNotice, ExplicitWithdrawalDenialAndReplacementAreAuthoritative)
+{
+    constexpr qint64 now = 1860000000000LL;
+    const auto active = readPublicServerNotice(noticePayload("Maintenance"), now);
+    ASSERT_TRUE(active);
+    for (const auto &status : QStringList{"blocked", "denied", "pending", "request", "verify"})
+        EXPECT_FALSE(noticeAfterStatus(active, status, {}, now));
+    const QJsonObject revoked{{"lease_seconds", 60}, {"notice", QJsonValue::Null}};
+    EXPECT_FALSE(noticeAfterStatus(active, "approved", revoked, now));
+    auto other = noticePayload("New");
+    other["id"] = QStringLiteral("c39040fe-c93e-4e31-b785-e584cf35f827");
+    EXPECT_EQ(noticeAfterStatus(active, "approved", {{"notice", other}}, now),
+              readPublicServerNotice(other, now));
+}
+
+TEST(PublicServerNotice, CachePreservesDeadlineAndIsBoundToRecipient)
+{
+    constexpr qint64 now = 1860000000000LL;
+    const auto active = readPublicServerNotice(noticePayload("Перезагрузка"), now);
+    ASSERT_TRUE(active);
+    const auto json = QJsonDocument::fromJson(serializePublicNotice(*active)).object();
+    EXPECT_EQ(readPublicServerNotice(json, now + 91000), active);
+    EXPECT_FALSE(readPublicServerNotice(json, active->expiresAtMs));
+
+    PublicServerCredential account{"client-a", "private-key", "101", 1};
+    const auto binding = noticeCacheBinding(account, "installation-a");
+    ASSERT_FALSE(binding.isEmpty());
+    EXPECT_FALSE(binding.contains(account.key));
+    EXPECT_TRUE(noticeCacheBinding(account, {}).isEmpty());
+    EXPECT_NE(binding, noticeCacheBinding(account, "installation-b"));
+    account.generation++;
+    EXPECT_EQ(binding, noticeCacheBinding(account, "installation-a"));
+    account.twitchId = "102";
+    EXPECT_NE(binding, noticeCacheBinding(account, "installation-a"));
+    account.twitchId = "101";
+    account.id = "client-b";
+    EXPECT_NE(binding, noticeCacheBinding(account, "installation-a"));
+}
+
 TEST(PublicBanCounts, RequestIdsMustBeCanonicalDistinctAndLexicographicallySorted)
 {
     EXPECT_TRUE(ban_counts::validUserIds({"42"}));

@@ -41,6 +41,7 @@
 #include "providers/translation/Translator.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/TwitchMention.hpp"
 #include "providers/twitch/TwitchEmotes.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/youtube/YouTubeChannel.hpp"
@@ -4421,8 +4422,12 @@ void ChannelView::handleMouseClick(QMouseEvent *event,
                                 getSettings()->mentionUsersWithComma;
                             const bool isFirstWord =
                                 split->getInput().isEditFirstWord();
+                            const auto name = twitchmention::resolve(
+                                link.value, dynamic_cast<const TwitchChannel *>(
+                                                this->underlyingChannel().get()),
+                                layout->getMessage());
                             auto userMention = formatUserMention(
-                                link.value, isFirstWord, commaMention);
+                                name, isFirstWord, commaMention);
                             insertText("@" + userMention + " ");
                         }
                         break;

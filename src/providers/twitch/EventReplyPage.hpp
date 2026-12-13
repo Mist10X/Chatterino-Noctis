@@ -3,7 +3,9 @@
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutoReplyDelay.hpp"
 #include "providers/twitch/EventReplies.hpp"
+#include "providers/twitch/ReplyVariants.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 
@@ -116,12 +118,20 @@ public:
         this->repeats_->setObjectName("EventReplyRepeats");
         this->repeats_->setRange(1, repeatcommand::MaxMessages);
         this->form_->addRow(uiText("Number of sends"), this->repeats_);
+        this->delay_ = new QSpinBox(this->editor_);
+        this->delay_->setObjectName("EventReplyDelay");
+        this->delay_->setRange(0, autoreply::MaxDelaySeconds);
+        this->delay_->setSuffix(uiText(" sec"));
+        this->delay_->setSpecialValueText(uiText("No delay"));
+        this->delay_->setKeyboardTracking(false);
+        this->form_->addRow(uiText("Delay before replying"), this->delay_);
         editorLayout->addLayout(this->form_);
 
-        auto *messageLabel = new QLabel(uiText("Reply text"), this->editor_);
+        auto *messageLabel = new QLabel(uiText("Reply variants · one per line"), this->editor_);
         this->text_ = new QPlainTextEdit(this->editor_);
         this->text_->setObjectName("EventReplyText");
         this->text_->setTabChangesFocus(true);
+        this->text_->setPlaceholderText(uiText("A reply is picked at random."));
         this->text_->setFixedHeight(this->text_->fontMetrics().lineSpacing() * 2 + 20);
         messageLabel->setBuddy(this->text_);
         editorLayout->addWidget(messageLabel);
@@ -192,8 +202,13 @@ public:
         connect(this->repeats_, &QSpinBox::valueChanged, this, [this](int value) {
             this->edit([value](Rule &rule) { rule.repeats = value; });
         });
+        connect(this->delay_, &QSpinBox::valueChanged, this, [this](int value) {
+            this->edit([value](Rule &rule) { rule.delaySeconds = value; });
+        });
         connect(this->text_, &QPlainTextEdit::textChanged, this, [this] {
-            this->edit([this](Rule &rule) { rule.text = this->text_->toPlainText(); });
+            this->edit([this](Rule &rule) {
+                replyvariants::readEditor(this->text_->toPlainText(), rule.text, rule.replyVariants);
+            });
         });
         connect(this->enabled_, &QCheckBox::toggled, this, [this](bool checked) {
             this->edit([checked](Rule &rule) { rule.enabled = checked; });
@@ -442,8 +457,9 @@ private:
         this->loading_ = true;
         this->kind_->setCurrentIndex(this->kind_->findData(int(shown.kind)));
         this->repeats_->setValue(shown.repeats);
+        this->delay_->setValue(shown.delaySeconds);
         this->minimumGifts_->setValue(shown.minimumGifts);
-        this->text_->setPlainText(shown.text);
+        this->text_->setPlainText(replyvariants::editorText(shown.text, shown.replyVariants));
         this->enabled_->setChecked(rule.enabled);
         this->preset_->clear();
         this->preset_->addItem(uiText("Manual settings"), QString{});
@@ -460,6 +476,7 @@ private:
         this->kind_->setEnabled(!linked);
         this->minimumGifts_->setEnabled(!linked);
         this->repeats_->setEnabled(!linked);
+        this->delay_->setEnabled(!linked);
         this->reward_->setEnabled(!linked);
         this->text_->setReadOnly(linked);
         this->setRowVisible(this->rewardRow_, shown.kind == Kind::Reward);
@@ -604,7 +621,10 @@ private:
             this->preview_->setText(uiText("Preset unavailable"));
             return;
         }
-        const auto sample = eventreply::render(this->text_->toPlainText(),
+        QString first;
+        QStringList variants;
+        replyvariants::readEditor(this->text_->toPlainText(), first, variants);
+        const auto sample = eventreply::render(first,
             Event{.kind = kind, .roomId = rule.roomId, .user = user, .count = count,
                   .rewardId = this->reward_->currentData().toString()});
         if (sample.isEmpty())
@@ -651,6 +671,7 @@ private:
     QLabel *status_;
     QSpinBox *minimumGifts_;
     QSpinBox *repeats_;
+    QSpinBox *delay_;
     QPlainTextEdit *text_;
     QCheckBox *enabled_;
     QPushButton *refreshRewards_;

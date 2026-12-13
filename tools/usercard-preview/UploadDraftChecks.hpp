@@ -226,12 +226,22 @@ inline int run(const QString &reportPath)
           edit->toPlainText() == "pair " + firstLink + " " + secondLink + " caption" &&
           host.requests == beforeBatch + 2);
 
+    draft("preparing", 9);
+    const int beforePrepare = failed;
+    const int previousRequests = host.requests;
+    paste(clipboard);
+    edit->clear();
+    type("new caption");
+    check("clearingDuringPreparationCancelsBeforePost",
+          publiclogchecks::waitUntil([&]{ return failed > beforePrepare; }, 5000) &&
+          host.requests == previousRequests && edit->toPlainText() == "new caption");
+
     draft("previous", 8);
     paste(clipboard);
+    const bool acceptedReplacement = host.ready();
     const int beforeReplacement = failed;
     edit->clear();
     type("fresh draft");
-    const bool acceptedReplacement = host.ready();
     if (acceptedReplacement)
         host.reply(link);
     check("clearedAndReusedEditorRejectsEarlierUpload", acceptedReplacement &&

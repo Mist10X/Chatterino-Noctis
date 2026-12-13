@@ -49,6 +49,9 @@ TEST(ImageUploaderFiles, skipsNonImagesInMixedSelections)
     const auto [images, skipped] = ImageUploader{}.getImages(&selection);
     ASSERT_EQ(images.size(), 1U);
     EXPECT_EQ(images.front().filePath, photo);
+    EXPECT_TRUE(images.front().fullResolution);
+    EXPECT_EQ(images.front().preview.size(), image.size());
+    EXPECT_EQ(images.front().preview.pixelColor(0, 0), QColor(Qt::white));
     EXPECT_TRUE(skipped.contains("note.png"));
 }
 

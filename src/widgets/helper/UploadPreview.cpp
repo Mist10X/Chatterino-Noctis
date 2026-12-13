@@ -114,8 +114,13 @@ void UploadPreview::apply(const ImageUploadUpdate &update)
     {
         case Kind::Started: {
             QPixmap pixmap;
-            pixmap.loadFromData(update.imageData);
-            this->pendingOriginal_ = qint64(pixmap.width()) * pixmap.height() * 4 <= 64LL * 1024 * 1024 ? pixmap : QPixmap{};
+            if (update.preview.isNull())
+                pixmap.loadFromData(update.imageData);
+            else
+                pixmap = QPixmap::fromImage(update.preview);
+            const bool original = (update.preview.isNull() || update.fullResolution) &&
+                                  qint64(pixmap.width()) * pixmap.height() * 4 <= 64LL * 1024 * 1024;
+            this->pendingOriginal_ = original ? pixmap : QPixmap{};
             // Keep enough real pixels for the expanded preview at 200% DPI.
             const QSize maxSize(1280, 1280);
             this->pendingThumbnail_ =
@@ -126,7 +131,7 @@ void UploadPreview::apply(const ImageUploadUpdate &update)
             const int height = int(THUMB_HEIGHT * ratio);
             if (!pixmap.isNull())
             {
-                pixmap = pixmap.scaled(int(height * 16 / 9), height,
+                pixmap = this->pendingThumbnail_.scaled(int(height * 16 / 9), height,
                                        Qt::KeepAspectRatio,
                                        Qt::SmoothTransformation);
                 pixmap.setDevicePixelRatio(ratio);

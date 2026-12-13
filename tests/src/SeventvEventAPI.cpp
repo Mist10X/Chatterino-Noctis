@@ -11,11 +11,15 @@
 #include "messages/Emote.hpp"
 #include "providers/liveupdates/Diag.hpp"
 #include "providers/seventv/eventapi/Client.hpp"
+#include "providers/seventv/SeventvCacheWriter.hpp"
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/seventv/eventapi/Message.hpp"
 #include "Test.hpp"
 
+#include <QFile>
 #include <QString>
+#include <QTemporaryDir>
+#include <QThread>
 #include <QtCore/qtestsupport_core.h>
 
 #include <optional>
@@ -23,6 +27,30 @@
 using namespace chatterino;
 using namespace chatterino::seventv::eventapi;
 using namespace std::chrono_literals;
+
+TEST(SeventvCacheWriter, SerializesSnapshotsOffGuiAndDrainsLastWrite)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath("seven.json");
+    auto &writer = seventv::CacheWriter::instance();
+    const auto caller = QThread::currentThreadId();
+    QJsonObject snapshot{{"version", 1}};
+    writer.save(path, [snapshot] { return snapshot; });
+    snapshot["version"] = 2;
+    writer.save(path, [snapshot, caller] {
+        auto result = snapshot;
+        result["worker"] = QThread::currentThreadId() != caller;
+        return result;
+    });
+    snapshot["version"] = 3;
+    writer.drain();
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto saved = QJsonDocument::fromJson(file.readAll()).object();
+    EXPECT_EQ(saved.value("version").toInt(), 2);
+    EXPECT_TRUE(saved.value("worker").toBool());
+}
 
 TEST(SeventvEventAPI, CachedChannelIdentityRestoresExactSubscription)
 {

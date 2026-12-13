@@ -26,6 +26,7 @@ public:
 
     /// Schedules a reconnect; returns its delay, or 0 if one is already queued.
     std::chrono::milliseconds smartReconnect();
+    [[nodiscard]] bool hasDelayedPing() const;
 
     /// Name used in Logs/connection.log ("read", "write", ...).
     void setDiagnosticsLabel(const QString &label);

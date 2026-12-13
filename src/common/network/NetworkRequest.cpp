@@ -178,6 +178,8 @@ NetworkRequest NetworkRequest::payload(const QByteArray &payload) &&
 NetworkRequest NetworkRequest::singleUseUpload() &&
 {
     this->data->singleUseUpload = true;
+    // Interactive chat sends and image uploads share the queue with background fetches.
+    this->data->request.setPriority(QNetworkRequest::HighPriority);
     return std::move(*this);
 }
 

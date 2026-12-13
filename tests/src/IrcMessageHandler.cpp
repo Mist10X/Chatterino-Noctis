@@ -14,6 +14,7 @@
 #include <QComboBox>
 #include <QLineEdit>
 #include <QSpinBox>
+#include <QPlainTextEdit>
 #include <QTableWidget>
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/AutoModerationJournal.hpp"
@@ -1454,7 +1455,8 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
     ASSERT_TRUE(saveRules(uid, {
         {raidRoom->roomId(), Kind::Raid, {}, "Raid from {raider} with {viewers}", 3, 5, true},
         {subRoom->roomId(), Kind::PaidSubscription, {}, "Thanks {user}", 1, 5, true},
-        {subRoom->roomId(), Kind::GiftBatch, {}, "Thanks {user} for {count} gifts", 1, 5, true},
+        {subRoom->roomId(), Kind::GiftBatch, {}, "Thanks {user} for {count} gifts",
+         1, 5, true, {}, {}, 1},
     }).isEmpty());
 
     QStringList sent;
@@ -1465,12 +1467,17 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
             TwitchChannelTestAccess::setMod(*raidRoom, false);
         }));
     QEventLoop received;
+    std::chrono::steady_clock::time_point giftReceivedAt;
     pajlada::Signals::ScopedConnection subConnection(subRoom->sendMessageSignal.connect(
         [&](const QString &text, bool &ok) {
             sent.append(text);
             ok = true;
             if (text == "Thanks giftmod for 7 gifts")
+            {
+                EXPECT_GE(std::chrono::steady_clock::now() - giftReceivedAt,
+                          std::chrono::seconds(1));
                 received.quit();
+            }
         }));
     const auto incoming = [&](const TwitchChannel &target, const QByteArray &id,
                               const QByteArray &eventTags, const QByteArray &login = "viewer",
@@ -1499,6 +1506,7 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
              "resub;msg-param-sub-plan=Prime", "primeviewer");
     incoming(*subRoom, "7585621c-4603-4605-a92d-727a3bf70ea7",
              "resub;msg-param-sub-plan=3000;msg-param-was-gifted=false", "returningviewer", "vip/1");
+    giftReceivedAt = std::chrono::steady_clock::now();
     incoming(*subRoom, "7585621c-4603-4605-a92d-727a3bf70ea8",
              "submysterygift;msg-param-mass-gift-count=7", "giftmod", "moderator/1");
     QTimer::singleShot(2000, &received, &QEventLoop::quit);
@@ -1511,6 +1519,9 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
     initializeHelix(&app.helix);
+    app.settings.enableDirectReplySound = false;
+    app.settings.enableThreadHighlightTaskbar = false;
+    app.settings.enableThreadHighlight = false;
     app.settings.enablePinnedMessages = false;
     auto &accounts = app.accounts.twitch;
     accounts.accounts.append(
@@ -1527,9 +1538,26 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed = {"1000"};
     policy.minimumCooldown = 0;
-    policy.source = "return function(text,rules) if text==rules[1].triggers[1] then return 1 end end";
+    policy.source = "return function(text,rules) for i=1,#rules do if text==rules[i].triggers[1] then return i end end end";
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "1000",
         {"example", "another"}, "example", 1, "fixture answer", true, 0);
+    QFile variedRules(QDir(app.getPaths().settingsDirectory)
+                          .filePath("moderator-auto-replies-1000.json"));
+    ASSERT_TRUE(variedRules.open(QIODevice::WriteOnly));
+    ASSERT_GT(variedRules.write(R"({"enabled":true,"cooldown":0,"senderRoles":["viewer"],"rules":[
+        {"channel":"example","triggers":["fixture question"],"allWords":true,
+         "reply":"{timer}","replyVariants":["fixture answer"]},
+        {"channel":"example","triggers":["!snejok"],"exact":true,
+         "reply":"{user} кинул снежок в {random_user} snejok"},
+        {"channel":"example","triggers":["!снежок <user>"],"funCooldown":0,
+         "userCooldown":10,"reply":"{user} -> {target}"},
+        {"channel":"example","triggers":["!test"],"funCooldown":0,
+         "userCooldown":0,"reply":"fun {user}"},
+        {"channel":"example","triggers":["!ordinary"],"exact":true,"reply":"regular"},
+        {"channel":"example","triggers":["@fixturemod hi"],
+         "reply":"delayed answer","delaySeconds":1}]})"), 0);
+    variedRules.close();
+    ModeratorAutoRepliesTestAccess::reloadRules(*module);
     ASSERT_TRUE(module->hasGrant());
     EXPECT_EQ(module->channels(), (QStringList{"another", "example", "fixturemod"}));
     auto ownChannel=std::make_shared<TwitchChannel>("fixturemod");
@@ -1549,6 +1577,37 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
             correctTabs = tabs && tabs->count() == 3 &&
                 tabs->tabText(0) == "another" && tabs->tabText(1) == "example" &&
                 tabs->tabText(2) == "fixturemod";
+            auto *primary = dialog->findChild<QTabBar *>("ModeratorReplyTabs");
+            auto *add = dialog->findChild<QPushButton *>("AutoReplyAdd");
+            auto *rules = dialog->findChild<QTableWidget *>("ModeratorRulesTable");
+            auto *input = dialog->findChild<QPlainTextEdit *>("ModeratorTriggerVariants");
+            auto *reply = dialog->findChild<QPlainTextEdit *>("ModeratorReplyText");
+            auto *pause = dialog->findChild<QSpinBox *>("FunCommandCooldown");
+            auto *personal = dialog->findChild<QSpinBox *>("FunUserCooldown");
+            if (correctTabs && primary && add && rules && reply && input && pause && personal)
+            {
+                tabs->setCurrentIndex(0);
+                primary->setCurrentIndex(3);
+                EXPECT_EQ(rules->rowCount(), 0);
+                add->click();
+                EXPECT_EQ(rules->rowCount(), 1);
+                EXPECT_TRUE(reply->toPlainText().isEmpty());
+                EXPECT_TRUE(input->toPlainText().isEmpty());
+                EXPECT_EQ(pause->value(), 5);
+                EXPECT_EQ(personal->value(), 10);
+                input->setPlainText("!game <user>");
+                reply->setPlainText("{user} test {target}");
+                pause->setValue(12);
+                personal->setValue(34);
+                primary->setCurrentIndex(0);
+                EXPECT_EQ(rules->rowCount(), 0);
+                primary->setCurrentIndex(3);
+                EXPECT_EQ(reply->toPlainText(), "{user} test {target}");
+                EXPECT_EQ(pause->value(), 12);
+                EXPECT_EQ(personal->value(), 34);
+            }
+            else
+                ADD_FAILURE() << "Missing custom command controls";
             dialog->reject();
         }
     });
@@ -1561,15 +1620,18 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     pajlada::Signals::ScopedConnection connection(channel->sendReplySignal.connect(
         [&](const QString &text, const QString &id, bool &sent) {
             ++sends;
-            EXPECT_EQ(text, "fixture answer");
-            EXPECT_EQ(id, sends == 1 ? "live-event" : "second-event");
+            EXPECT_EQ(text, sends == 3 ? "delayed answer" : "fixture answer");
+            EXPECT_EQ(id, sends == 3 ? "delayed-event" :
+                          sends == 1 ? "live-event" : "second-event");
             sent = true;
         }));
     auto incoming = [&](const QByteArray &id, bool live, const QByteArray &badges = "",
-                        const QByteArray &text = "question for the fixture") {
+                        const QByteArray &text = "question for the fixture",
+                        const QByteArray &extraTags = "") {
         const auto data = "@id=" + id + ";tmi-sent-ts=1790452460376;room-id=11148817;"
-            "user-id=2000;display-name=viewer;badges=" + badges +
-            ";badge-info=;flags=;user-type=;emotes= :viewer!viewer@viewer.tmi.twitch.tv "
+            "user-id=2000;display-name=VieWer;badges=" + badges +
+            ";badge-info=;flags=;user-type=;emotes=" + extraTags +
+             " :viewer!viewer@viewer.tmi.twitch.tv "
             "PRIVMSG #example :" + text;
         std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
         auto *priv = dynamic_cast<Communi::IrcPrivateMessage *>(message.get());
@@ -1597,9 +1659,86 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     EXPECT_EQ(sends, 1);
     incoming("second-event", true);
     EXPECT_EQ(sends, 2);
+    QThread::msleep(1100);
+    incoming("no-parent", true, "", "hi");
+    incoming("wrong-parent", true, "", "hi", ";reply-parent-user-login=other");
+    const QByteArray parentTags =
+        ";reply-parent-user-login=fixturemod;reply-parent-user-id=1000;"
+        "reply-parent-msg-id=00000000-0000-4000-8000-000000000033";
+    incoming("delayed-event", true, "", "hi", parentTags);
+    incoming("delayed-event", true, "", "hi", parentTags);
+    EXPECT_EQ(sends, 2);
+    QEventLoop delayed;
+    QTimer::singleShot(400, &delayed, &QEventLoop::quit);
+    delayed.exec();
+    EXPECT_EQ(sends, 2);
+    QTimer::singleShot(900, &delayed, &QEventLoop::quit);
+    delayed.exec();
+    ASSERT_EQ(sends, 3);
+
+    QThread::msleep(1100);
+    QStringList plain;
+    pajlada::Signals::ScopedConnection messages(channel->sendMessageSignal.connect(
+        [&](const QString &text, bool &sent) {
+            plain.append(text);
+            sent = true;
+        }));
+    channel->updateOnlineChatters({"VIEWER", "fixturemod", "not a login"});
+    // Only the connected roster contains QuietViewer. Lucky only spoke
+    // recently and can still be explicitly targeted.
+    app.settings.chatterListDataMode = QStringLiteral("twitch");
+    ResultCallback<HelixChatters> rosterReady;
+    EXPECT_CALL(app.helix, getChatters).Times(1).WillOnce(
+        [&](const QString &room, const QString &uid, size_t limit, const QObject *,
+            const auto &success, const auto &) {
+            EXPECT_EQ(room, "11148817");
+            EXPECT_EQ(uid, "1000");
+            EXPECT_EQ(limit, 5000U);
+            rosterReady = success;
+        });
+    EXPECT_TRUE(plain.isEmpty());
+    channel->addRecentChatter("Lucky");
+    incoming("history-snow", false, "", "!snejok");
+    incoming("wrong-room", true, "", "!snejok", ";source-room-id=3000");
+    EXPECT_TRUE(plain.isEmpty());
+    incoming("snow", true, "", "!snejok");
+    incoming("snow", true, "", "!snejok");
+    EXPECT_TRUE(plain.isEmpty());
+    ASSERT_TRUE(rosterReady);
+    HelixChatters snapshot;
+    snapshot.chatters = {"viewer", "fixturemod", "bad login", "QuietViewer"};
+    snapshot.total = 4;
+    rosterReady(snapshot);
+    EXPECT_EQ(plain, QStringList{QStringLiteral("VieWer кинул снежок в QuietViewer snejok")});
+    EXPECT_EQ(sends, 3);
+
+    QThread::msleep(1100);
+    incoming("throw-bad", true, "", "!снежок @other extra");
+    incoming("throw", true, "", "!снежок @lucky");
+    ASSERT_EQ(plain.size(), 2);
+    EXPECT_EQ(plain.back(), "VieWer -> Lucky");
+    QThread::msleep(1100);
+    incoming("throw-again", true, "", "!снежок @other");
+    EXPECT_EQ(plain.size(), 2);
+    // Viewer-only regular rules must not block fun commands from other roles.
+    for (const QByteArray badge : {"moderator/1", "vip/1", "broadcaster/1"})
+    {
+        const auto before = plain.size();
+        incoming("ordinary-" + badge, true, badge, "!ordinary");
+        incoming("fun-" + badge, true, badge, "!test");
+        ASSERT_EQ(plain.size(), before + 1);
+        EXPECT_EQ(plain.back(), "fun VieWer");
+        EXPECT_EQ(sends, 3);
+        QThread::msleep(1100);  // Public account-wide rate limit
+    }
+    incoming("lose-role-while-pending", true, "", "hi", parentTags);
     TwitchChannelTestAccess::setMod(*channel, false);
     incoming("role-lost", true);
-    EXPECT_EQ(sends, 2);
+    incoming("fun-role-lost", true, "moderator/1", "!test");
+    EXPECT_EQ(plain.size(), 5);
+    QTimer::singleShot(1200, &delayed, &QEventLoop::quit);
+    delayed.exec();
+    EXPECT_EQ(sends, 3);
     ModeratorAutoRepliesTestAccess::setAccess(*module, false);
     ModeratorAutoRepliesTestAccess::pollWithoutLease(*module);
     EXPECT_TRUE(module->hasGrant());
@@ -1673,12 +1812,12 @@ TEST(IrcMessageHandler, ModeratorAutoReplyCanMentionTheAuthorWithoutReplying)
     pajlada::Signals::ScopedConnection messageConnection(channel->sendMessageSignal.connect(
         [&](const QString &text, bool &sent) {
             ++messages;
-            EXPECT_EQ(text, "@fixture_viewer Fixture answer");
+            EXPECT_EQ(text, "@Fixture_Viewer Fixture answer");
             sent = true;
         }));
     pajlada::Signals::ScopedConnection replyConnection(channel->sendReplySignal.connect(
         [&](const QString &, const QString &, bool &) { ++replies; }));
-    Communi::TagsRef::MapType tags{{"id", "invalid-login"}, {"user-id", "2000"},
+    Communi::TagsRef::MapType tags{{"id", "invalid-login"}, {"user-id", "2000"}, {"display-name", "Fixture_Viewer"},
                                    {"room-id", "3000"}, {"badges", "vip/1"}};
     module->maybeReply(*channel, Communi::TagsRef(tags), "fixture question", "bad login");
     EXPECT_EQ(messages, 0);

@@ -4889,13 +4889,13 @@ void TwitchChannel::updateSevenTVActivity()
         return;
     }
 
-    if (this->nextSeventvActivity_.isValid() &&
-        QDateTime::currentDateTimeUtc() < this->nextSeventvActivity_)
+    const auto now = QDateTime::currentDateTimeUtc();
+    if (this->nextSeventvActivity_.isValid() && now < this->nextSeventvActivity_)
     {
         return;
     }
     // Make sure to not send activity again before receiving the response
-    this->nextSeventvActivity_ = this->nextSeventvActivity_.addSecs(300);
+    this->nextSeventvActivity_ = now.addSecs(300);
 
     qCDebug(chatterinoSeventv) << "Sending activity in" << this->getName();
 

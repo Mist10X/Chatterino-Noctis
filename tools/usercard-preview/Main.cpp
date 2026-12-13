@@ -77,6 +77,7 @@
 #    include "widgets/helper/PublicBanBatchQueue.hpp"
 #    include "widgets/helper/PublicBanMarkers.hpp"
 #    ifdef NOCTIS_PUBLIC_RELAY
+#        include "common/network/PublicServerNoticeProtocol.hpp"
 #        include "widgets/helper/PublicServerNoticeBanner.hpp"
 #        include <QTemporaryDir>
 #    endif
@@ -2631,6 +2632,12 @@ int main(int argc, char **argv)
         QApplication::processEvents();
         auto *body = banner->findChild<QLabel *>("NoctisServerNoticeBody");
         auto *close = banner->findChild<QPushButton *>("NoctisDismissServerNotice");
+        const auto offline = noctis::noticeAfterStatus(
+            notice, QStringLiteral("unavailable"), {}, notice.expiresAtMs - 1000);
+        banner->setNotice(offline);
+        QApplication::processEvents();
+        if (!banner->isVisible() || !body || body->text() != notice.text)
+            return 86;
         const bool appeared = banner->isVisible() && first->y() > withoutBanner &&
             first->y() == banner->geometry().bottom() + 1 &&
             body && body->textFormat() == Qt::PlainText && body->text() == notice.text &&
@@ -2665,7 +2672,14 @@ int main(int argc, char **argv)
                 second->x() != banner->x() || second->width() != banner->width())
                 return 84;
         }
-        banner->setNotice(std::nullopt);
+        banner->setNotice(noctis::noticeAfterStatus(
+            offline, QStringLiteral("unavailable"), {}, notice.expiresAtMs));
+        if (!banner->isHidden() || reopenAvailable)
+            return 87;
+        banner->setNotice(notice);
+        banner->setNotice(noctis::noticeAfterStatus(
+            notice, QStringLiteral("approved"), {{"notice", QJsonValue::Null}},
+            notice.expiresAtMs - 1000));
         const bool revoked = banner->isHidden() && !reopenAvailable;
         std::fprintf(stderr, "server notice: shown=%d reflow=%d dismissed=%d reopened=%d revoked=%d\n",
                      appeared, reflowed, dismissed, reopened, revoked);

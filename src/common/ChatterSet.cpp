@@ -19,21 +19,22 @@ void ChatterSet::addRecentChatter(const QString &userName)
 }
 
 void ChatterSet::updateOnlineChatters(
-    const std::unordered_set<QString> &lowerCaseUsernames)
+    const std::unordered_set<QString> &usernames)
 {
     BenchmarkGuard bench("update online chatters");
 
     cache::lru_cache<QString, QString> tmp(ChatterSet::CHATTER_LIMIT);
 
-    for (auto &&chatter : lowerCaseUsernames)
+    for (auto &&chatter : usernames)
     {
-        if (this->items.exists(chatter))
+        const auto key = chatter.toLower();
+        if (this->items.exists(key))
         {
-            tmp.put(chatter, this->items.get(chatter));
+            tmp.put(key, chatter == key ? this->items.get(key) : chatter);
         }
-        else if (lowerCaseUsernames.size() < ChatterSet::CHATTER_LIMIT)
+        else if (usernames.size() < ChatterSet::CHATTER_LIMIT)
         {
-            tmp.put(chatter, chatter);
+            tmp.put(key, chatter);
         }
     }
 

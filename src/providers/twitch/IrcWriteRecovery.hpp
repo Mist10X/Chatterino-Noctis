@@ -47,6 +47,17 @@ public:
         return loggedIn && !id.isEmpty() && this->belongsTo(id);
     }
 
+    // Consulted only before handing any bytes to IRC. Never convert IRC
+    // commands or CTCP actions to literal public chat messages.
+    bool allowsHelixBackup(const QString &sender, bool hasScope,
+                           QStringView message) const
+    {
+        message = message.trimmed();
+        return hasScope && !sender.isEmpty() && this->belongsTo(sender) &&
+               !message.isEmpty() && !message.startsWith(u'/') &&
+               !message.startsWith(u'.') && !message.contains(QChar(1));
+    }
+
     void noteWrite(const QString &channel, Clock::time_point now,
                    const QString &nonce = {})
     {

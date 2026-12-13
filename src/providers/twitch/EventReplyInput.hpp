@@ -3,6 +3,7 @@
 
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/EventReplies.hpp"
+#include "providers/twitch/TwitchMention.hpp"
 
 #include <IrcTagsRef>
 #include <QJsonObject>
@@ -51,7 +52,8 @@ inline std::optional<Event> fromUserNotice(Communi::TagsRef tags,
         return Event{.kind = Kind::PaidSubscription,
                      .id = id,
                      .roomId = roomId,
-                     .user = tags.getOrEmpty("login")};
+                     .user = twitchmention::casedLogin(tags.getOrEmpty("login"),
+                                                       tags.getOrEmpty("display-name"))};
     }
 
     if (type == u"submysterygift")
@@ -64,7 +66,8 @@ inline std::optional<Event> fromUserNotice(Communi::TagsRef tags,
         return Event{.kind = Kind::GiftBatch,
                      .id = id,
                      .roomId = roomId,
-                     .user = tags.getOrEmpty("login"),
+                     .user = twitchmention::casedLogin(tags.getOrEmpty("login"),
+                                                       tags.getOrEmpty("display-name")),
                      .count = count};
     }
 
@@ -77,7 +80,10 @@ inline std::optional<Event> fromUserNotice(Communi::TagsRef tags,
     return Event{.kind = Kind::Raid,
                  .id = id,
                  .roomId = roomId,
-                 .user = tags.getOrEmpty("msg-param-login"),
+                 .user = twitchmention::casedLogin(tags.getOrEmpty("msg-param-login"),
+                    tags.getOrEmpty("msg-param-displayName").isEmpty()
+                        ? tags.getOrEmpty("display-name")
+                        : tags.getOrEmpty("msg-param-displayName")),
                  .count = count};
 }
 
@@ -96,7 +102,7 @@ inline std::optional<Event> fromRewardMessage(Communi::TagsRef tags,
     return Event{.kind = Kind::Reward,
                  .id = tags.getOrEmpty("id").toLower(),
                  .roomId = roomId,
-                 .user = login,
+                 .user = twitchmention::casedLogin(login, tags.getOrEmpty("display-name")),
                  .rewardId = id.toLower()};
 }
 
@@ -128,7 +134,8 @@ inline std::optional<Event> fromRedemption(const QJsonObject &data, qint64 now)
     return Event{.kind = Kind::Reward,
                  .id = id.toLower(),
                  .roomId = room,
-                 .user = user.value("login").toString(),
+                 .user = twitchmention::casedLogin(user.value("login").toString(),
+                                                   user.value("display_name").toString()),
                  .rewardId = rewardId.toLower()};
 }
 

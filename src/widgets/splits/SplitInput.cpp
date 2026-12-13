@@ -852,23 +852,10 @@ void SplitInput::handleImagePaste(const QMimeData *source)
         return;
     }
 
-    auto *imageUploader = getApp()->getImageUploader();
-
-    auto [images, imageProcessError] = imageUploader->getImages(source);
-    if (images.empty())
-    {
-        channel->addSystemMessage(
-            uiText(QString("An error occurred trying to process your image: %1"))
-                .arg(imageProcessError));
-        return;
-    }
-
-    if (!imageProcessError.isEmpty())
-    {
-        channel->addSystemMessage(imageProcessError);
-    }
-    if (getSettings()->askOnImageUpload.getValue())
-    {
+    QPointer<ResizingTextEdit> edit = this->ui_.textEdit;
+    auto confirm = [edit](const std::queue<RawImageData> &images) {
+        if (!getSettings()->askOnImageUpload.getValue())
+            return true;
         QStringList names;
         for (auto pending = images; !pending.empty(); pending.pop())
         {
@@ -877,7 +864,7 @@ void SplitInput::handleImagePaste(const QMimeData *source)
                              ? uiText("Clipboard image (%1)").arg(image.format)
                              : QFileInfo(image.filePath).fileName());
         }
-        QMessageBox msgBox(this->window());
+        QMessageBox msgBox(edit->window());
         msgBox.setWindowTitle(uiText("Chatterino Noctis"));
         msgBox.setTextFormat(Qt::PlainText);
         msgBox.setText(uiText("Image upload"));
@@ -905,7 +892,7 @@ void SplitInput::handleImagePaste(const QMimeData *source)
         else if (clickedButton == cancel)
         {
             // Not continuing with image upload
-            return;
+            return false;
         }
         else
         {
@@ -913,12 +900,11 @@ void SplitInput::handleImagePaste(const QMimeData *source)
             // cancel is already handled as the "escape" option, so this should never happen
             qCWarning(chatterinoImageuploader)
                 << "Unhandled button pressed:" << clickedButton;
-            return;
+            return false;
         }
-    }
-
-    QPointer<ResizingTextEdit> edit = this->ui_.textEdit;
-    imageUploader->upload(std::move(images), channel, edit);
+        return true;
+    };
+    getApp()->getImageUploader()->paste(source, channel, edit, std::move(confirm));
 }
 
 void SplitInput::initLayout()

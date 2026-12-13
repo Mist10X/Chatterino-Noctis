@@ -11,6 +11,7 @@
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "messages/Image.hpp"
+#include "providers/seventv/SeventvCacheWriter.hpp"
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/seventv/paints/LinearGradientPaint.hpp"
 #include "providers/seventv/paints/PaintDropShadow.hpp"
@@ -28,7 +29,6 @@
 #include <QSet>
 #include <QFile>
 #include <QJsonDocument>
-#include <QSaveFile>
 #include <QTimer>
 #include <QThread>
 #include <QPointer>
@@ -194,6 +194,7 @@ SeventvPaints::~SeventvPaints()
     {
         this->save();
     }
+    seventv::CacheWriter::instance().drain();
 }
 
 void SeventvPaints::ensureLoaded() const
@@ -369,72 +370,72 @@ void SeventvPaints::save()
         return;
     }
 
-    QJsonObject root;
+    // Copy only the serializable values while locked. In particular, never
+    // release the last Paint (which may own a pixmap) on the writer thread.
+    struct Assignment {
+        QString user;
+        QString id;
+        qint64 at;
+        QJsonObject definition;
+    };
+    struct Snapshot {
+        std::vector<Assignment> twitch, kick, badges;
+        std::vector<std::pair<QString, qint64>> lookups;
+    } snapshot;
+    const auto now = nowSeconds();
     {
         std::shared_lock lock(this->mutex_);
         this->dirty_ = false;
-
-        QJsonObject paints;
-        auto users = [&](const auto &map, const auto &confirmed) {
-            QJsonObject out;
+        auto collect = [&](const auto &map, const auto &confirmed, auto &out) {
+            out.reserve(map.size());
             for (const auto &[name, paint] : map)
             {
                 auto json = this->paintJson_.find(paint->id);
                 auto when = confirmed.find(name);
-                if (json == this->paintJson_.end() || when == confirmed.end())
-                {
-                    continue;
-                }
-                paints[paint->id] = json->second;
-                out[name] = QJsonObject{
-                    {QStringLiteral("paintId"), paint->id},
-                    {QStringLiteral("lastConfirmed"), static_cast<double>(when->second)},
-                };
+                if (json != this->paintJson_.end() && when != confirmed.end())
+                    out.push_back({name, paint->id, when->second, json->second});
             }
-            return out;
         };
-        root[QStringLiteral("twitch")] =
-            users(this->twitchPaintMap_, this->twitchConfirmed_);
-        root[QStringLiteral("kick")] = users(this->kickPaintMap_, this->kickConfirmed_);
-        root[QStringLiteral("paints")] = paints;
-
-        QJsonObject badges, userBadges, lookups;
+        collect(this->twitchPaintMap_, this->twitchConfirmed_, snapshot.twitch);
+        collect(this->kickPaintMap_, this->kickConfirmed_, snapshot.kick);
+        snapshot.badges.reserve(this->twitchBadges_.size());
         for (const auto &[userID, entry] : this->twitchBadges_)
         {
             auto json = this->badgeJson_.find(entry.first);
-            if (json == this->badgeJson_.end())
-            {
-                continue;
-            }
-            badges[entry.first] = json->second;
-            userBadges[userID] = QJsonObject{
-                {QStringLiteral("badgeId"), entry.first},
-                {QStringLiteral("lastConfirmed"), static_cast<double>(entry.second)},
-            };
+            if (json != this->badgeJson_.end())
+                snapshot.badges.push_back({userID, entry.first, entry.second, json->second});
         }
-        const auto fresh = nowSeconds() - LOOKUP_AFTER_S;
         for (const auto &[login, when] : this->lookupTimes_)
         {
-            if (when >= fresh)
-            {
-                lookups[login] = static_cast<double>(when);
-            }
+            if (when >= now - LOOKUP_AFTER_S)
+                snapshot.lookups.emplace_back(login, when);
         }
-        root[QStringLiteral("badges")] = badges;
-        root[QStringLiteral("twitchBadges")] = userBadges;
-        root[QStringLiteral("lookups")] = lookups;
-        root[QStringLiteral("version")] = 1;
-        root[QStringLiteral("savedAt")] = static_cast<double>(nowSeconds());
     }
 
-    QSaveFile file(this->file_);
-    if (!file.open(QFile::WriteOnly) ||
-        file.write(QJsonDocument(root).toJson(QJsonDocument::Compact)) < 0 ||
-        !file.commit())
-    {
-        qCWarning(chatterinoSeventv)
-            << "Couldn't save 7TV paints to" << this->file_;
-    }
+    seventv::CacheWriter::instance().save(this->file_, [data = std::move(snapshot), now] {
+        QJsonObject paints, badges, lookups;
+        auto users = [](const auto &rows, QJsonObject &definitions, const QString &key) {
+            QJsonObject assignments;
+            for (const auto &row : rows)
+            {
+                definitions[row.id] = row.definition;
+                assignments[row.user] = QJsonObject{
+                    {key, row.id},
+                    {QStringLiteral("lastConfirmed"), static_cast<double>(row.at)},
+                };
+            }
+            return assignments;
+        };
+        const auto twitch = users(data.twitch, paints, QStringLiteral("paintId"));
+        const auto kick = users(data.kick, paints, QStringLiteral("paintId"));
+        const auto userBadges = users(data.badges, badges, QStringLiteral("badgeId"));
+        for (const auto &[login, when] : data.lookups)
+            lookups[login] = static_cast<double>(when);
+        return QJsonObject{{"twitch", twitch}, {"kick", kick}, {"paints", paints},
+                           {"badges", badges}, {"twitchBadges", userBadges},
+                           {"lookups", lookups}, {"version", 1},
+                           {"savedAt", static_cast<double>(now)}};
+    });
 }
 
 void SeventvPaints::noteTwitchChatter(const QString &login,

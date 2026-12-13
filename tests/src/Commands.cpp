@@ -22,6 +22,7 @@
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/TwitchMention.hpp"
 #include "singletons/Settings.hpp"
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
@@ -908,6 +909,29 @@ TEST(Commands, parseUnbanActions)
             ASSERT_EQ(oActions.error(), test.expectedError);
         }
     }
+}
+
+TEST(Commands, MentionsKeepTwitchCase)
+{
+    MockApplication app;
+    StrictMock<mock::Helix> helix;
+    initializeHelix(&helix);
+    auto channel = std::make_shared<TwitchChannel>("test_room");
+    channel->updateOnlineChatters({"MiSt1X_X", "MiSt1X_X2", "OtherUser"});
+    channel->updateOnlineChatters({"mist1x_x", "mist1x_x2", "otheruser"});
+    Message msg;
+    msg.loginName = "author";
+    msg.displayName = "AuThor";
+    EXPECT_EQ(twitchmention::resolve("author", channel.get(), &msg), "AuThor");
+    EXPECT_EQ(twitchmention::resolve("otheruser", channel.get(), &msg), "OtherUser");
+    const Command cmd("!hi", "hi @{user.name}, @{1}! @otheruser x@otheruser https://x/@otheruser");
+    EXPECT_EQ(app.commands.execCustomCommand({"!hi", "mist1x_x"}, cmd, true,
+                                            channel, &msg),
+              "hi @AuThor, @MiSt1X_X! @OtherUser x@otheruser https://x/@otheruser");
+    msg.displayName = QStringLiteral("別名");
+    EXPECT_EQ(twitchmention::resolve("author", channel.get(), &msg), "author");
+    EXPECT_EQ(twitchmention::resolve("UnKnown", channel.get(), &msg), "UnKnown");
+    EXPECT_EQ(twitchmention::casedLogin("ak", QStringLiteral("aK")), "ak");
 }
 
 TEST(Commands, E2E)

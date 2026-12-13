@@ -15,6 +15,7 @@
 #include "controllers/hotkeys/HotkeyController.hpp"
 #include "messages/Message.hpp"
 #include "providers/twitch/api/Helix.hpp"
+#include "providers/twitch/AutoReplyMessage.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
@@ -1259,7 +1260,128 @@ QString countLabel(int count, const QString &singular, const QString &plural)
                                        uiText(count == 1 ? singular : plural));
 }
 
+// Only commands needing a random recipient use this cache. A new request
+// shares one roster across concurrent commands in the same room and account.
+struct ReplyRoster
+{
+    QStringList names;
+    std::vector<autoreply::ParticipantCallback> waiting;
+    QDeadlineTimer deadline{15000};
+};
+
+QHash<QString, std::shared_ptr<ReplyRoster>> &replyRosters()
+{
+    static QHash<QString, std::shared_ptr<ReplyRoster>> cache;
+    return cache;
+}
+
+QString replyScope(const TwitchChannel &channel)
+{
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    if (!account || account->isAnon() || channel.roomId().isEmpty() ||
+        account->getUserId().isEmpty() || channel.isAnonymous())
+        return {};
+    return account->getUserId() + u'/' + channel.roomId() + u'/' +
+           channel.getName() + u'/' + getSettings()->chatterListDataMode.getValue() +
+           (channel.hasModRights() ? "/mod" : "/viewer");
+}
+
+QStringList helixParticipants(const HelixChatters &snapshot)
+{
+    QStringList result;
+    result.reserve(static_cast<qsizetype>(snapshot.chatters.size()));
+    QSet<QString> seen;
+    for (const auto &name : snapshot.chatters)
+    {
+        const auto login = normalizedLogin(name);
+        if (login.isEmpty() || seen.contains(login))
+            continue;
+        seen.insert(login);
+        result.append(name);
+    }
+    return result;
+}
+
+void finishRoster(const std::shared_ptr<ReplyRoster> &roster, QStringList names)
+{
+    if (roster->deadline.hasExpired())
+        return;
+    roster->names = std::move(names);
+    roster->deadline = QDeadlineTimer(roster->names.isEmpty() ? 5000 : 30000);
+    auto callbacks = std::exchange(roster->waiting, {});
+    for (const auto &callback : callbacks)
+        callback(roster->names);
+}
+
 }  // namespace
+
+void autoreply::requestParticipants(TwitchChannel &channel, ParticipantCallback ready)
+{
+    const auto key = replyScope(channel);
+    if (key.isEmpty())
+        return;
+    auto &cache = replyRosters();
+    cache.removeIf([](auto it) { return it.value()->deadline.hasExpired(); });
+    if (auto existing = cache.value(key))
+    {
+        if (existing->waiting.empty())
+            ready(existing->names);
+        else if (existing->waiting.size() < 32)
+            existing->waiting.push_back(std::move(ready));
+        return;
+    }
+    if (cache.size() >= 32)
+        return;
+
+    const auto roster = std::make_shared<ReplyRoster>();
+    cache.insert(key, roster);
+    roster->waiting.push_back(std::move(ready));
+    const auto mode = getSettings()->chatterListDataMode.getValue();
+    const auto current = [weak = channel.weakFromThis(), key, roster] {
+        if (isAppAboutToQuit() || roster->deadline.hasExpired() ||
+            replyRosters().value(key) != roster || roster->waiting.empty())
+            return false;
+        const auto live = weak.lock();
+        return live && replyScope(*live) == key;
+    };
+    const auto community = [current, roster, mode, login = channel.getName()] {
+        if (!current())
+            return;
+        // Respect local/Twitch-only settings. Community requests contain
+        // just the channel login and use the panel's own queue and cache.
+        if (mode != "best" && mode != "community")
+        {
+            finishRoster(roster, {});
+            return;
+        }
+        requestCommunityChatters(login, false,
+            [current, roster](std::shared_ptr<const CommunityPayload> payload, bool) {
+                if (!current())
+                    return;
+                QStringList names;
+                if (payload)
+                {
+                    names.reserve(static_cast<qsizetype>(payload->users.size()));
+                    for (const auto &user : payload->users)
+                        names.append(user.login);
+                }
+                finishRoster(roster, std::move(names));
+            });
+    };
+    if (!channel.hasModRights() || (mode != "best" && mode != "twitch"))
+    {
+        community();
+        return;
+    }
+    getHelix()->getChatters(channel.roomId(),
+        getApp()->getAccounts()->twitch.getCurrent()->getUserId(),
+        TWITCH_CHATTER_LIMIT, nullptr,
+        [current, roster](const HelixChatters &snapshot) {
+            if (current())
+                finishRoster(roster, helixParticipants(snapshot));
+        },
+        [community](HelixGetChattersError, const QString &) { community(); });
+}
 
 class ChatterListWidgetPrivate
 {
@@ -1788,7 +1910,7 @@ public:
                                     break;
                                 }
                                 this->model->add(
-                                    login, login, NoRole, 1,
+                                    login.toLower(), login, NoRole, 1,
                                     MessagePlatform::AnyOrTwitch, channelName,
                                     this->channelDisplayName(
                                         MessagePlatform::AnyOrTwitch,

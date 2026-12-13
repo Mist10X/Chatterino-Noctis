@@ -54,6 +54,19 @@ TEST(EventReplyInput, PaidSubscriptionAcceptsNewAndReturningNonGiftPaidTiers)
     EXPECT_FALSE(notice("subgift", ";msg-param-sub-plan=1000;msg-param-community-gift-id=123"));
 }
 
+TEST(EventReplyInput, UsesOnlyMatchingDisplayNames)
+{
+    const auto sub = notice("sub", ";msg-param-sub-plan=1000;display-name=VieWer");
+    ASSERT_TRUE(sub);
+    EXPECT_EQ(sub->user, "VieWer");
+    const auto gift = notice("submysterygift", ";msg-param-mass-gift-count=7;display-name=other");
+    ASSERT_TRUE(gift);
+    EXPECT_EQ(gift->user, "viewer");
+    const auto raid = notice("raid", ";msg-param-login=raider;msg-param-viewerCount=2;msg-param-displayName=RaIDer");
+    ASSERT_TRUE(raid);
+    EXPECT_EQ(raid->user, "RaIDer");
+}
+
 TEST(EventReplyInput, GiftSummaryAndRaidAreDistinctLiveEvents)
 {
     const auto gift = notice("submysterygift", ";msg-param-mass-gift-count=7;msg-param-sender-count=100");
@@ -82,7 +95,7 @@ TEST(EventReplyInput, GiftSummaryAndRaidAreDistinctLiveEvents)
 TEST(EventReplyInput, CanonicalRedemptionSourcesAreDisjoint)
 {
     const auto line = "@id=" + EVENT.toUtf8() + ";room-id=" + ROOM.toUtf8() +
-                      ";user-id=441166175;custom-reward-id=" + REWARD.toUtf8() +
+                      ";user-id=441166175;display-name=ViEwer;custom-reward-id=" + REWARD.toUtf8() +
                       ";tmi-sent-ts=" + QByteArray::number(NOW) +
                       " :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #pajlada :My nick";
     std::unique_ptr<Communi::IrcMessage> input(
@@ -92,13 +105,13 @@ TEST(EventReplyInput, CanonicalRedemptionSourcesAreDisjoint)
     EXPECT_EQ(chat->kind, Kind::Reward);
     EXPECT_EQ(chat->id, EVENT);
     EXPECT_EQ(chat->rewardId, REWARD);
-    EXPECT_EQ(chat->user, QStringLiteral("viewer"));
+    EXPECT_EQ(chat->user, QStringLiteral("ViEwer"));
 
     QJsonObject reward{{"id", REWARD}, {"channel_id", ROOM},
                        {"is_user_input_required", true}};
     QJsonObject data{{"id", EVENT}, {"channel_id", ROOM},
                      {"redeemed_at", "2024-10-12T05:29:22.985000001Z"},
-                     {"user", QJsonObject{{"id", "441166175"}, {"login", "viewer"}}},
+                     {"user", QJsonObject{{"id", "441166175"}, {"login", "viewer"}, {"display_name", "VIewer"}}},
                      {"reward", reward}};
     EXPECT_FALSE(fromRedemption(data, NOW));
     reward["is_user_input_required"] = false;
@@ -108,7 +121,7 @@ TEST(EventReplyInput, CanonicalRedemptionSourcesAreDisjoint)
     EXPECT_EQ(noInput->kind, Kind::Reward);
     EXPECT_EQ(noInput->id, EVENT);
     EXPECT_EQ(noInput->rewardId, REWARD);
-    EXPECT_EQ(noInput->user, QStringLiteral("viewer"));
+    EXPECT_EQ(noInput->user, QStringLiteral("VIewer"));
     EXPECT_FALSE(fromRedemption(data, NOW + 30001));
 
     reward.remove("is_user_input_required");

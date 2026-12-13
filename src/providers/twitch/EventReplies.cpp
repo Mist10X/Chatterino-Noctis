@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "providers/twitch/EventReplies.hpp"
+#include "providers/twitch/AutoReplyDelay.hpp"
 
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
+#include "providers/twitch/ReplyVariants.hpp"
 #include "singletons/Paths.hpp"
 
 #include <QDir>
@@ -62,11 +64,13 @@ bool validRule(const Rule &rule)
     return automoderation::validId(rule.roomId) && !kinds().key(rule.kind).isEmpty() &&
            (rule.kind == Kind::Reward ? automoderation::rewardId(rule.rewardId)
                                       : rule.rewardId.isEmpty()) &&
+           rule.delaySeconds >= 0 && rule.delaySeconds <= autoreply::MaxDelaySeconds &&
            rule.repeats >= 1 && rule.repeats <= repeatcommand::MaxMessages &&
            rule.minimumGifts >= 1 && rule.minimumGifts <= MAX_GIFT_THRESHOLD &&
            (rule.presetId.isEmpty() ||
             moderatorextension::validActionId(rule.presetId)) &&
-           validText(rule.text.trimmed());
+           validText(rule.text.trimmed()) &&
+           std::ranges::all_of(rule.replyVariants, validText);
 }
 
 QString ruleKey(const Rule &rule)
@@ -103,6 +107,10 @@ std::optional<Rule> decodeRule(const QJsonValue &value)
               item.value("repeats").toInt(),
               item.value("minimumGifts").toInt(), item.value("enabled").toBool(),
               item.value("presetId").toString()};
+    rule.delaySeconds = std::clamp(item.value("delaySeconds").toInt(), 0, autoreply::MaxDelaySeconds);
+    rule.replyVariants = replyvariants::fromJson(item.value("replyVariants").toArray());
+    for (auto &variant : rule.replyVariants)
+        variant = normalizeVariables(std::move(variant), rule.kind);
     return validRule(rule) ? std::optional<Rule>(std::move(rule)) : std::nullopt;
 }
 
@@ -187,7 +195,9 @@ QString saveRules(const QString &accountId, const Rules &rules)
     auto normalized = rules;
     for (auto &rule : normalized)
     {
-        rule.text = normalizeVariables(std::move(rule.text), rule.kind);
+        rule.text = normalizeVariables(rule.text.trimmed(), rule.kind);
+        for (auto &variant : rule.replyVariants)
+            variant = normalizeVariables(variant.trimmed(), rule.kind);
         if (!validRule(rule))
         {
             return uiText("Check the event, message and number of sends.");
@@ -203,7 +213,9 @@ QString saveRules(const QString &accountId, const Rules &rules)
             {"kind", kinds().key(rule.kind)},
             {"rewardId", rule.rewardId.toLower()},
             {"text", rule.text},
+            {"replyVariants", QJsonArray::fromStringList(rule.replyVariants)},
             {"repeats", rule.repeats},
+            {"delaySeconds", rule.delaySeconds},
             {"minimumGifts", rule.minimumGifts},
             {"enabled", rule.enabled},
             {"presetId", rule.presetId},
@@ -294,6 +306,12 @@ QString render(const QString &text, const Event &event)
         result.replace("{count}", QString::number(event.count));
     }
     return validText(result) ? result : QString{};
+}
+
+QString renderReply(const Rule &rule, const Event &event)
+{
+    return replyvariants::choose(rule.text, rule.replyVariants,
+        [&event](const QString &text) { return render(text, event); });
 }
 
 }  // namespace chatterino::eventreply

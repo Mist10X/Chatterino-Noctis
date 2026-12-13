@@ -3752,6 +3752,15 @@
   "Add rule or group": "Добавить правило или группу",
   "Use {timer} in a reply. It is sent only while this channel's timer is running.": "Добавьте {timer} в текст ответа. Ответ отправляется, пока таймер этого канала запущен.",
   "Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}": "Переменные: {game}, {game_time}, {game_since}, {game_total}, {timer}",
+  "Use {user} for the author and {random_user} for a random chatter.": "{user} подставляет автора, {random_user} выбирает случайного участника чата.",
+  "{user} · author     {target} · tagged or random chatter\n{random_user} · always random": "{user} · автор     {target} · по тегу или случайно\n{random_user} · всегда случайно",
+  "Add <user> after the command to accept an optional @mention. All lines in a rule share one cooldown.": "Добавь <user> после команды, чтобы можно было указать @ник. У всех строк одного правила общая перезарядка.",
+  "Fun commands": "Развлечения",
+  "Global cooldown": "Общая пауза",
+  "Per user": "На участника",
+  "Command variants": "Варианты команды",
+  "!command <user> · one command per line": "!команда <user> · по одной команде на строку",
+  "Enter !command or !command <user>.": "Введи !команда или !команда <user>.",
   "Category timers use saved observations. If an observation is missing, timing starts with the first reading available.": "Таймеры категорий используют сохранённые наблюдения. При отсутствии записи отсчёт начинается с первого доступного наблюдения.",
   "No group name": "Без названия",
   "Question conflict: “%1” — “%2” (rule %3), line %4 and “%5” (rule %6), line %7.": "Конфликт «%1»: «%2» (правило %3), строка %4 и «%5» (правило %6), строка %7.",
@@ -3817,5 +3826,9 @@
   "FolhinhaBot badges reloaded.": "Значки FolhinhaBot обновлены.",
   "A prediction bet is already being submitted.": "Ставка уже отправляется.",
   "This prediction is no longer open for betting.": "Ставки на этот прогноз уже закрыты.",
-  "The account changed before the prediction was confirmed.": "Аккаунт сменился до подтверждения ставки."
+  "The account changed before the prediction was confirmed.": "Аккаунт сменился до подтверждения ставки.",
+  "Reply variants · one per line": "Варианты ответа · по одному на строку",
+  "A reply is picked at random.": "Ответ выбирается случайно.",
+  "No delay": "Без задержки",
+  "Delay before replying": "Задержка ответа"
 }

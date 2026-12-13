@@ -3,6 +3,7 @@
 
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 #include <optional>
 
@@ -32,6 +33,8 @@ struct Rule {
     int minimumGifts = 5;
     bool enabled = false;
     QString presetId;
+    QStringList replyVariants;
+    int delaySeconds = 0;
 
     bool operator==(const Rule &) const = default;
 };
@@ -50,6 +53,7 @@ QList<Preset> presets(const QString &roomId);
 std::optional<Rule> resolve(const Rule &rule);
 std::optional<Rule> match(const Rules &rules, const Event &event);
 QString render(const QString &text, const Event &event);
+QString renderReply(const Rule &rule, const Event &event);
 void observe(TwitchChannel &channel, const Event &event);
 
 }  // namespace eventreply
