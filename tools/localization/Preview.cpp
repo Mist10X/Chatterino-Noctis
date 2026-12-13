@@ -887,7 +887,8 @@ int main(int argc, char **argv)
                         for (auto *label : guide->findChildren<QLabel *>()) text += label->text() + u'\n';
                         bool complete = text.contains(uiText("Full match")) && text.contains(uiText("Contains phrase")) &&
                             text.contains(uiText("All words"));
-                        for (auto token : {"{game}", "{game_time}", "{game_since}", "{game_total}", "{timer}"})
+                        for (auto token : {"{game}", "{game_time}", "{game_since}", "{game_total}", "{timer}",
+                                           "{user}", "{target}", "{random_user}", "<user>", "{count}", "{raider}", "{viewers}"})
                             complete &= text.contains(token);
                         check(complete, "guide documents all matching modes and variables");
                         auto *scroll = guide->findChild<QScrollArea *>("ModeratorHelpScroll");
@@ -896,6 +897,24 @@ int main(int argc, char **argv)
                         guide->grab().save(output+"/moderator-help.png");
                         if (scroll) { scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum()); qt.processEvents(); }
                         guide->grab().save(output+"/moderator-help-bottom.png");
+                        auto *nav = guide->findChild<QTabBar *>("AutoReplyGuideTabs");
+                        check(nav && nav->count() == 3 && nav->currentIndex() == 0 &&
+                              nav->tabText(0) == uiText("Variables"), "guide opens with variable reference");
+                        if (nav && nav->count() == 3)
+                        {
+                            for (int i = 0; i < 3; ++i)
+                            {
+                                nav->setCurrentIndex(i);
+                                qt.processEvents();
+                                for (auto *area : guide->findChildren<QScrollArea *>("ModeratorHelpScroll"))
+                                {
+                                    if (!area->isVisible()) continue;
+                                    check(area->widget()->width() <= area->viewport()->width(),
+                                          "help page fits the viewport without horizontal scrolling");
+                                }
+                                if (i == 1) guide->grab().save(output+"/moderator-examples.png");
+                            }
+                        }
                         guide->accept();
                     });
                     help->click();

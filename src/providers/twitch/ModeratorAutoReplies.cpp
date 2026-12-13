@@ -3,6 +3,7 @@
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
+#include "providers/twitch/AutoReplyGuide.hpp"
 #include "providers/twitch/CategoryTracker.hpp"
 #include "providers/twitch/ModeratorModule.hpp"
 #include "providers/twitch/ModeratorReplyFeatures.hpp"
@@ -157,86 +158,6 @@ public:
     explicit RuleDialog(QWidget *parent) : QDialog(parent) {}
 };
 
-void openModeratorHelp(QDialog &parent, const QFont &font)
-{
-    QDialog help(&parent);
-    help.setObjectName("ModeratorHelpDialog");
-    help.setWindowTitle(uiText("Auto-reply guide"));
-    help.setFont(font);
-    const auto screen = parent.screen()->availableGeometry();
-    help.resize(std::min(640, screen.width() - 36), std::min(630, screen.height() - 48));
-    auto *layout = new QVBoxLayout(&help);
-    layout->setContentsMargins(14, 14, 14, 12);
-    auto *scroll = new QScrollArea(&help);
-    scroll->setObjectName("ModeratorHelpScroll");
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setWidgetResizable(true);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *content = new QWidget(scroll);
-    content->setObjectName("ModeratorHelpContent");
-    auto *sections = new QVBoxLayout(content);
-    sections->setContentsMargins(0, 0, 8, 0);
-    sections->setSpacing(10);
-    const auto add = [&](const QString &title, const QString &body) {
-        auto *card = new QFrame(content);
-        card->setObjectName("ModeratorHelpSection");
-        auto *box = new QVBoxLayout(card);
-        box->setContentsMargins(12, 10, 12, 10);
-        box->setSpacing(5);
-        auto *heading = new QLabel(title, card);
-        heading->setObjectName("ModeratorHelpHeading");
-        heading->setWordWrap(true);
-        auto headingFont = font;
-        headingFont.setWeight(QFont::DemiBold);
-        heading->setFont(headingFont);
-        auto *text = new QLabel(body, card);
-        text->setFont(font);
-        text->setTextFormat(Qt::PlainText);
-        text->setWordWrap(true);
-        text->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        box->addWidget(heading);
-        box->addWidget(text);
-        sections->addWidget(card);
-    };
-    add(uiText("Quick start"), uiText("Select a channel where you are a moderator, add a rule or group, enter the questions and reply text, then save. Enable auto-replies and the rule. In Options select the roles of people to answer."));
-    add(uiText("Full match"), uiText("The whole message must equal the question. Letter case and repeated spaces are ignored, punctuation is not. Example: !playlist matches !playlist, but not please !playlist."));
-    add(uiText("Contains phrase"), uiText("The question must occur as one continuous phrase inside the message. Example: what game matches hey what game is this. A fragment may also occur inside another word, so avoid very short triggers."));
-    add(uiText("All words"), uiText("All the words on one line must be present as separate, whole words, in any order. Case and punctuation are ignored. Example: long watching movie matches How long have you been watching this movie? but not How long have you been watching?"));
-    add(uiText("Repeat commands"), uiText("Configure !tg and a plain message. Send !tg 5 from your own moderator account to request five messages (1–%1). Only one batch runs at a time, through normal Twitch limits.")
-                                       .arg(repeatcommand::MaxMessages));
-    add(uiText("Question variants"), uiText("Write each alternative on a separate line. Any one matching line is enough; words from different lines are not mixed. Only one reply is selected: full match first, then the shortest matching phrase, then the most specific word set. Identical variants or reordered identical word sets are marked as conflicts."));
-    add(uiText("Reply variables"), uiText("{game} — current category name.\n{game_time} — time in the current uninterrupted category segment.\n{game_since} — local time when that segment began.\n{game_total} — total time in this category during the current stream, including earlier visits.\n{timer} — elapsed time of the channel's manual timer."));
-    add(uiText("Manual timer"), uiText("Choose the channel and start the timer now, a specified number of minutes ago, or from a specific date and time. It survives restarting Noctis. Use it for activities such as watching a movie without changing category. Stop it when the activity ends."));
-    add(uiText("When replies are sent"), uiText("Category variables do not trigger replies while offline or in Just Chatting. The manual timer requires a live stream and a running timer. Category timers use saved observations and resume after a restart. Replies are sent only on verified moderator channels; the configured channel pause, account-wide anti-flood and Twitch limits still apply. Duplicate events are never sent again."));
-    sections->addStretch();
-    scroll->setWidget(content);
-    layout->addWidget(scroll, 1);
-    auto *close = new QPushButton(uiText("Close"), &help);
-    close->setFont(font);
-    close->setObjectName("ModeratorHelpClose");
-    layout->addWidget(close, 0, Qt::AlignRight);
-    QObject::connect(close, &QPushButton::clicked, &help, &QDialog::accept);
-    QObject::connect(&parent, &QDialog::finished, &help, &QDialog::reject);
-    installMoltorinoDialogTheme(&help, [&help] {
-        const auto *t = getTheme();
-        help.setStyleSheet(QStringLiteral(R"(
-QDialog#ModeratorHelpDialog, QScrollArea, QWidget#ModeratorHelpContent {
- background:%1; color:%2; border:0;
-}
-QFrame#ModeratorHelpSection { background:%3; border:1px solid %4; border-radius:8px; }
-QLabel { background:transparent; color:%2; }
-QLabel#ModeratorHelpHeading { color:%5; }
-QPushButton#ModeratorHelpClose { background:%3; color:%2; border:1px solid %4; border-radius:5px; padding:5px 14px; }
-QPushButton#ModeratorHelpClose:hover { border-color:%5; }
-QScrollBar:vertical { width:10px; background:transparent; }
-QScrollBar::handle:vertical { background:%4; min-height:26px; border-radius:4px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
-)").arg(t->messages.backgrounds.regular.name(), t->messages.textColors.regular.name(),
-        t->messages.backgrounds.alternate.name(), t->tabs.dividerLine.name(),
-        t->tabs.selected.line.regular.name()));
-    });
-    automationdialog::run(help);
-}
 }
 
 struct ModeratorAutoReplies::Impl {
@@ -1263,7 +1184,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
     auto *enabled = new QCheckBox(uiText("Enable replies to chat messages"), &dialog);
     auto *help = new QPushButton(uiText("Help"), &dialog);
     help->setObjectName("ModeratorHelpButton");
-    QObject::connect(help, &QPushButton::clicked, &dialog, [&dialog, font] { openModeratorHelp(dialog, font); });
+    QObject::connect(help, &QPushButton::clicked, &dialog, [&dialog, font] { autoreply::openGuide(dialog, font); });
     enabled->setChecked(s.enabled);
     header->addWidget(primary);
     header->addStretch();
@@ -1415,7 +1336,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
         triggerLabel->setText(uiText(matchMode->currentIndex() == 3 ? "Repeat commands" : "Question variants"));
     });
     fields->addWidget(textFields, 1);
-    auto *variables = new QLabel(uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"), editor);
+    auto *variables = new QLabel(uiText("Rules · {user}, {random_user}\nStream · {game}, {game_time}, {game_since}, {game_total}, {timer}"), editor);
     variables->setObjectName("SecondaryText");
     variables->setToolTip(uiText("Use {user} for the author and {random_user} for a random chatter."));
     variables->setTextFormat(Qt::PlainText);
@@ -1868,7 +1789,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
             add->setText(funPage ? uiText("Add command") : uiText("Add rule or group"));
             table->horizontalHeaderItem(0)->setText(funPage ? uiText("Command") : uiText("Rule or group"));
             variables->setText(funPage ? uiText("{user} · author     {target} · tagged or random chatter\n{random_user} · always random")
-                                       : uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"));
+                                       : uiText("Rules · {user}, {random_user}\nStream · {game}, {game_time}, {game_since}, {game_total}, {timer}"));
             variables->setToolTip(funPage ? uiText("Add <user> after the command to accept an optional @mention. All lines in a rule share one cooldown.")
                                           : uiText("Use {user} for the author and {random_user} for a random chatter."));
             loadChannel(tabs->currentIndex());
