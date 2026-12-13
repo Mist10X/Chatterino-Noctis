@@ -3831,7 +3831,6 @@
   "A reply is picked at random.": "Ответ выбирается случайно.",
   "No delay": "Без задержки",
   "Delay before replying": "Задержка ответа",
-  "Rules · {user}, {random_user}\nStream · {game}, {game_time}, {game_since}, {game_total}, {timer}": "Правила · {user}, {random_user}\nЭфир · {game}, {game_time}, {game_since}, {game_total}, {timer}",
   "Variables": "Переменные",
   "People in chat": "Участники чата",
   "Who sent the message or command. Use @{user} to mention them.": "Кто написал сообщение или вызвал команду. Для упоминания напишите @{user}.",

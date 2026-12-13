@@ -891,7 +891,10 @@ int main(int argc, char **argv)
                                            "{user}", "{target}", "{random_user}", "<user>", "{count}", "{raider}", "{viewers}"})
                             complete &= text.contains(token);
                         check(complete, "guide documents all matching modes and variables");
-                        auto *scroll = guide->findChild<QScrollArea *>("ModeratorHelpScroll");
+                        qt.processEvents();
+                        QScrollArea *scroll = nullptr;
+                        for (auto *area : guide->findChildren<QScrollArea *>("ModeratorHelpScroll"))
+                            if (area->isVisible()) scroll = area;
                         check(scroll && scroll->horizontalScrollBar()->maximum() == 0 &&
                               scroll->verticalScrollBar()->maximum() > 0, "guide wraps text and offers vertical scrolling");
                         guide->grab().save(output+"/moderator-help.png");

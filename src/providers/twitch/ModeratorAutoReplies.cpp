@@ -1336,7 +1336,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
         triggerLabel->setText(uiText(matchMode->currentIndex() == 3 ? "Repeat commands" : "Question variants"));
     });
     fields->addWidget(textFields, 1);
-    auto *variables = new QLabel(uiText("Rules · {user}, {random_user}\nStream · {game}, {game_time}, {game_since}, {game_total}, {timer}"), editor);
+    auto *variables = new QLabel(uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"), editor);
     variables->setObjectName("SecondaryText");
     variables->setToolTip(uiText("Use {user} for the author and {random_user} for a random chatter."));
     variables->setTextFormat(Qt::PlainText);
@@ -1789,7 +1789,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
             add->setText(funPage ? uiText("Add command") : uiText("Add rule or group"));
             table->horizontalHeaderItem(0)->setText(funPage ? uiText("Command") : uiText("Rule or group"));
             variables->setText(funPage ? uiText("{user} · author     {target} · tagged or random chatter\n{random_user} · always random")
-                                       : uiText("Rules · {user}, {random_user}\nStream · {game}, {game_time}, {game_since}, {game_total}, {timer}"));
+                                       : uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"));
             variables->setToolTip(funPage ? uiText("Add <user> after the command to accept an optional @mention. All lines in a rule share one cooldown.")
                                           : uiText("Use {user} for the author and {random_user} for a random chatter."));
             loadChannel(tabs->currentIndex());
