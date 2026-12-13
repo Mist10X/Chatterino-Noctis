@@ -867,9 +867,10 @@ int main(int argc, char **argv)
                 check(tabs && tabs->count() == 3 && tabs->tabText(0) == "another" &&
                       tabs->tabText(1) == "example" && tabs->tabText(2) == "fixturemod",
                       "approved dialog contains verified channels and own channel only");
-                check(primary && primary->count() == 3 && primary->tabText(0) == uiText("Reply rules") &&
-                      primary->tabText(1) == uiText("Options") && primary->tabText(2) == uiText("Manual timer"),
-                      "moderator dialog has Owner-style Rules, Options and Timer pages");
+                check(primary && primary->count() == 4 && primary->tabText(0) == uiText("Reply rules") &&
+                      primary->tabText(1) == uiText("Options") && primary->tabText(2) == uiText("Manual timer") &&
+                      primary->tabText(3) == uiText("Fun commands"),
+                      "moderator dialog has Rules, Options, Timer and Fun commands pages");
                 auto *help = dialog->findChild<QPushButton *>("ModeratorHelpButton");
                 check(help && help->isVisible() && help->parentWidget() == dialog,
                       "help button is inside the moderator dialog");
@@ -938,6 +939,23 @@ int main(int argc, char **argv)
                 dialog->grab().save(output+"/moderator-dialog.png");
                 if (primary)
                 {
+                    primary->setCurrentIndex(3);
+                    qt.processEvents();
+                    auto *sharedPause = dialog->findChild<QSpinBox *>("FunCommandCooldown");
+                    auto *personalPause = dialog->findChild<QSpinBox *>("FunUserCooldown");
+                    auto *addCommand = dialog->findChild<QPushButton *>("AutoReplyAdd");
+                    check(addCommand && addCommand->isVisible() && addCommand->text() == uiText("Add command") &&
+                          matchMode && !matchMode->isVisible(),
+                          "fun commands replace ordinary matching controls");
+                    check(sharedPause && sharedPause->isVisible() && sharedPause->value() == 5 &&
+                          personalPause && personalPause->isVisible() && personalPause->value() == 10,
+                          "fun commands show separate channel and participant cooldowns");
+                    dialog->grab().save(output+"/moderator-fun.png");
+                    primary->setCurrentIndex(0);
+                    qt.processEvents();
+                    check(matchMode && matchMode->isVisible() && sharedPause && !sharedPause->isVisible() &&
+                          personalPause && !personalPause->isVisible(),
+                          "back to rules restores matching and hides fun cooldowns");
                     primary->setCurrentIndex(1);
                     qt.processEvents();
                     auto *viewers = dialog->findChild<QCheckBox *>("ModeratorSenderRole_viewer");
