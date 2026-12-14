@@ -231,7 +231,8 @@ private:
     bool trySendChatMessage(const std::shared_ptr<TwitchChannel> &channel,
                             const QString &message, const QString &replyId = {});
     void reportUnconfirmedWrites();
-    void notifyUnconfirmedChannels(const QStringList &channels);
+    void notifyUnconfirmedChannels(const QStringList &channels,
+                                   const IrcWriteRecovery::Nonces &nonces);
 
     void refreshModeratedChannels();
     void applyModeratedChannelInfo();

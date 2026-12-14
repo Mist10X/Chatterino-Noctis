@@ -9,6 +9,8 @@
 #include "providers/moltorino/MoltorinoFeatureFlags.hpp"
 #include "widgets/BaseWidget.hpp"
 
+#include <chrono>
+#include <functional>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -21,9 +23,6 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
-#if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
-#    include <functional>
-#endif
 #include <array>
 #include <memory>
 #include <optional>
@@ -195,9 +194,12 @@ protected:
     QString outgoingTranslationTargetLanguage() const;
     bool shouldTranslateOutgoingMessage(const QString &message) const;
     QString currentOutgoingMessageBody() const;
+    std::function<void()> rejectedDraft(const ChannelPtr &channel);
+    quint64 inputRevision_ = 0;
     bool maybeSendTranslatedMessage(const QString &message,
                                     const std::vector<QString> &arguments,
-                                    const ChannelPtr &channel);
+                                    const ChannelPtr &channel,
+                                    std::chrono::steady_clock::time_point inputAt);
     void postTranslatedMessageSend(const QString &message,
                                    const std::vector<QString> &arguments);
     bool updateCommandCompletion(const QString &query, int start, int end);

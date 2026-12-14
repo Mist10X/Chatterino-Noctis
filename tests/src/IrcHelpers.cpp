@@ -5,6 +5,7 @@
 #include "util/IrcHelpers.hpp"
 #include "providers/irc/IrcHeartbeat.hpp"
 #include "providers/twitch/IrcWriteRecovery.hpp"
+#include "providers/twitch/ChatSendTracker.hpp"
 
 #include "Test.hpp"
 
@@ -99,4 +100,148 @@ TEST(IrcHelpers, ParseTagString)
             << actual << " (" << input << ") did not match expected value "
             << expected;
     }
+}
+
+TEST(IrcHelpers, DeliveryTracksEarlyEchoFilterAndFirstPaint)
+{
+    using namespace std::chrono_literals;
+    static ChatSendTracker::Timing result;
+    ChatSendTracker tracker([](const auto &sample, const char *) { result = sample; });
+    const auto at = ChatSendTracker::Clock::now();
+    bool restored = false;
+    ChatSendTracker::Input input{at, [&] { restored = true; }};
+    tracker.input = &input;
+    const auto ticket = tracker.begin("1", ChatSendTransport::Helix, {}, at + 20ms);
+    tracker.input = nullptr;
+    ASSERT_TRUE(input.attempted);
+    tracker.observe("1", "m", {}, at + 25ms);
+    tracker.processed("1", "m", true, at + 30ms);
+    tracker.painted("1", "m", at + 33ms);
+    tracker.painted("1", "m", at + 34ms);
+    EXPECT_FALSE(tracker.confirm("1", "m", {}, ticket, at + 55ms));
+    EXPECT_EQ(result.ticket, ticket);
+    EXPECT_EQ(result.input, at);
+    EXPECT_EQ(result.dispatched, at + 20ms);
+    EXPECT_EQ(result.confirmed, at + 55ms);
+    EXPECT_EQ(result.received, at + 25ms);
+    EXPECT_EQ(result.processed, at + 30ms);
+    EXPECT_EQ(result.painted, at + 33ms);
+    tracker.fail(ticket, true);
+    EXPECT_FALSE(restored);
+
+    tracker.begin("2", ChatSendTransport::Irc, "b", at + 56ms);
+    tracker.observe("2", "n", "b", at + 75ms);
+    tracker.processed("2", "n", false, at + 76ms);
+    tracker.painted("2", "n", at + 78ms);
+    EXPECT_FALSE(tracker.confirm("2", "n", "b", 0, at + 85ms));
+    EXPECT_TRUE(result.filtered);
+    EXPECT_FALSE(result.painted);
+}
+
+TEST(IrcHelpers, DeliveryRestoresOnlyExactRejection)
+{
+    const auto now = ChatSendTracker::Clock::now();
+    ChatSendTracker tracker;
+    int restored = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto nonce = QString::number(i);
+        ChatSendTracker::Input input{now, [&] { ++restored; }};
+        tracker.input = &input;
+        auto ticket = tracker.begin("1", ChatSendTransport::Irc, nonce, now);
+        tracker.input = nullptr;
+        if (i == 0) tracker.reject(nonce, false);
+        if (i == 1) tracker.fail(ticket, false);
+        if (i == 2) tracker.reject(nonce, true);
+        if (i == 3) tracker.fail(ticket, true);
+        tracker.fail(ticket, true);
+    }
+    EXPECT_EQ(restored, 2);
+}
+
+TEST(IrcHelpers, LateDeliveryRetiresOnlyMatchingWarning)
+{
+    using namespace std::chrono_literals;
+    const auto now = ChatSendTracker::Clock::now();
+    ChatSendTracker tracker;
+    int resolved = 0;
+    tracker.begin("1", ChatSendTransport::Irc, "a", now);
+    EXPECT_TRUE(tracker.confirm("1", "x", "a", 0, now + 5ms));
+    EXPECT_TRUE(tracker.awaiting("1", "x", now + 12s));
+    tracker.warned("1", "x", [&] { ++resolved; });
+    tracker.observe("2", "x", "a", now + 13s);
+    tracker.observe("1", "y", "b", now + 14s);
+    EXPECT_EQ(resolved, 0);
+    tracker.observe("1", "x", "a", now + 15s);
+    tracker.observe("1", "x", "a", now + 16s);
+    EXPECT_EQ(resolved, 1);
+    EXPECT_FALSE(tracker.awaiting("1", "x", now + 17s));
+    EXPECT_TRUE(tracker.prune(now + 61s));
+}
+
+TEST(IrcHelpers, LateDeliveryNoncesAndGroupedWarnings)
+{
+    using namespace std::chrono_literals;
+    const auto now = ChatSendTracker::Clock::now();
+    IrcWriteRecovery pending;
+    pending.bindAccount("1");
+    ChatSendTracker tracker;
+    for (const auto &nonce : QStringList{"a", "b"})
+    {
+        tracker.begin("1", ChatSendTransport::Irc, nonce, now);
+        pending.noteWrite("First", now, nonce);
+    }
+    bool resolved = false;
+    IrcWriteRecovery::Nonces slotsByChannel;
+    EXPECT_EQ(pending.takeExpiredUnconfirmedChannels(now + 13s, &slotsByChannel),
+              QStringList{"First"});
+    EXPECT_EQ(slotsByChannel.value("first"), (QStringList{"a", "b"}));
+    tracker.unknown(slotsByChannel.value("first"), [&] { resolved = true; });
+    QString nonce;
+    EXPECT_FALSE(pending.noteResponse("first", "id1", &nonce));
+    EXPECT_EQ(nonce, "a");
+    EXPECT_FALSE(tracker.confirm("1", "id1", nonce, 0, now + 14s));
+    tracker.observe("1", "id1", "b", now + 15s);
+    pending.noteEcho("first", "1", "b", "id1");
+    EXPECT_FALSE(resolved);
+    EXPECT_FALSE(pending.noteResponse("first", "id2", &nonce));
+    EXPECT_EQ(nonce, "a");
+    tracker.confirm("1", "id2", nonce, 0, now + 15s);
+    tracker.observe("1", "id2", "a", now + 16s);
+    EXPECT_TRUE(resolved);
+    EXPECT_FALSE(pending.noteResponse("first", "id2", &nonce));
+    EXPECT_TRUE(nonce.isEmpty());
+}
+
+TEST(IrcHelpers, NoticeCannotRestoreOneOfTwoPendingDrafts)
+{
+    const auto now = ChatSendTracker::Clock::now();
+    IrcWriteRecovery pending;
+    pending.noteWrite("First", now, "old");
+    pending.noteWrite("first", now, "new");
+    bool unique = true;
+    QString nonce;
+    EXPECT_TRUE(pending.noteResponse("first", {}, &nonce, &unique));
+    EXPECT_FALSE(unique);
+    EXPECT_EQ(nonce, "old");
+    EXPECT_TRUE(pending.noteResponse("first", {}, &nonce, &unique));
+    EXPECT_TRUE(unique);
+    EXPECT_EQ(nonce, "new");
+}
+
+TEST(IrcHelpers, DelayedEchoMovesOnlyTheIdWarning)
+{
+    using namespace std::chrono_literals;
+    const auto now = ChatSendTracker::Clock::now();
+    ChatSendTracker tracker;
+    int resolved = 0;
+    tracker.begin("1", ChatSendTransport::Irc, "a", now);
+    tracker.begin("1", ChatSendTransport::Irc, "b", now);
+    ASSERT_TRUE(tracker.confirm("1", "later", "a", 0, now + 5ms));
+    tracker.warned("1", "later", [&] { ++resolved; });
+    tracker.observe("1", "later", "b", now + 13s);
+    EXPECT_EQ(resolved, 1);
+    EXPECT_TRUE(tracker.confirm("1", "earlier", "a", 0, now + 14s));
+    tracker.observe("1", "earlier", "a", now + 15s);
+    EXPECT_EQ(resolved, 1);
 }

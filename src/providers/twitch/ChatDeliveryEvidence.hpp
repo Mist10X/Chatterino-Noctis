@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <optional>
 
 namespace chatterino {
 
@@ -15,6 +16,15 @@ class ChatDeliveryEvidence
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr auto RETENTION = std::chrono::seconds(60);
+
+    struct Echo {
+        QString sender;
+        QString id;
+        Clock::time_point at;
+        std::optional<Clock::time_point> processed;
+        std::optional<Clock::time_point> painted;
+        bool filtered = false;
+    };
 
     void watch(const QString &sender, Clock::time_point now)
     {
@@ -42,11 +52,28 @@ public:
         {
             return;
         }
-        this->echoes_.push_back({sender, id, now});
+        if (this->lookup(sender, id))
+        {
+            return;
+        }
+        this->echoes_.push_back({sender, id, now, {}, {}, false});
         if (this->echoes_.size() > 256)
         {
             this->echoes_.pop_front();
         }
+    }
+
+    Echo *lookup(const QString &sender, const QString &id)
+    {
+        if (!id.isEmpty())
+        {
+            for (auto &echo : this->echoes_)
+            {
+                if (echo.id == id && echo.sender == sender)
+                    return &echo;
+            }
+        }
+        return nullptr;
     }
 
     bool seen(const QString &sender, const QString &id, Clock::time_point now)
@@ -61,11 +88,6 @@ public:
 private:
     struct Watch {
         QString sender;
-        Clock::time_point at;
-    };
-    struct Echo {
-        QString sender;
-        QString id;
         Clock::time_point at;
     };
     std::deque<Watch> watched_;

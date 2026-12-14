@@ -45,6 +45,8 @@ class TestEventSubMessagesP;
 namespace chatterino {
 
 class TwitchChannelTestAccess;
+class ChatSendTracker;
+enum class ChatSendTransport;
 struct MoltorinoAuthToken;
 
 enum class HighlightState;
@@ -306,11 +308,16 @@ public:
     bool canSendMessage() const override;
     bool isAnonymous() const;
     void sendMessage(const QString &message) override;
+    // False means no transport accepted this submission. Never replays it.
+    bool trySendMessage(const QString &message);
+    bool sendFromInput(const QString &text, const QString &replyId,
+                       ChatDeliveryEvidence::Clock::time_point inputAt,
+                       std::function<void()> restore);
     bool sendMessageViaIrc(const QString &message, int duplicateNonce = 0);
     bool sendSpamMessageViaHelix(
         const QString &message, int duplicateNonce,
         std::function<void(bool sent, QString error)> callback);
-    void sendReply(const QString &message, const QString &replyId);
+    bool sendReply(const QString &message, const QString &replyId);
     bool isMod() const override;
     bool isLeadMod() const;
     bool isVip() const;
@@ -664,7 +671,10 @@ public:
     int sendWaitSeconds() const;
     /// Slow mode: a chat message sent before the wait is over is kept and goes
     /// by itself when it ends. False when there is nothing to wait for.
-    bool queueWhileSlow(const QString &message, const QString &replyId = {});
+    bool queueWhileSlow(const QString &message, const QString &replyId = {},
+                        ChatDeliveryEvidence::Clock::time_point inputAt =
+                            ChatDeliveryEvidence::Clock::now(),
+                        std::function<void()> restore = {});
     size_t slowQueueSize() const;
     /// Cancels the newest queued message and returns its text (empty: none).
     QString takeLastQueued();
@@ -675,9 +685,15 @@ public:
     /// start the slow mode wait from now. A message that never shows up
     /// starts no wait, so it can be sent again at once.
     void noteOwnMessageSent();
-    void watchChatDelivery(const QString &sender);
-    void observeChatDelivery(const QString &sender, const QString &id);
-    void confirmChatDelivery(const QString &sender, const QString &id);
+    quint64 watchChatDelivery(const QString &sender, ChatSendTransport transport,
+                              const QString &nonce = {});
+    void observeChatDelivery(const QString &sender, const QString &id,
+                             const QString &nonce);
+    void confirmChatDelivery(const QString &sender, const QString &id,
+                             const QString &nonce = {}, quint64 ticket = 0);
+    void failChatDelivery(quint64 ticket, bool rejected);
+    void rejectChatDelivery(const QString &nonce, bool unique);
+    void reportUnconfirmed(const QStringList &nonces);
 
     bool isLoadingRecentMessages() const;
 
@@ -940,7 +956,9 @@ private:
 
     // --
     QString lastSentMessage_;
-    ChatDeliveryEvidence chatDeliveryEvidence_;
+    std::unique_ptr<ChatSendTracker> sendTracker_;
+    void expireSendTracker();
+    bool sendTrackerExpiryPending_ = false;
     QObject lifetimeGuard_;
     QTimer chattersListTimer_;
     QTimer threadClearTimer_;
@@ -1042,6 +1060,8 @@ private:
     struct QueuedMessage {
         QString text;
         QString replyId;
+        ChatDeliveryEvidence::Clock::time_point inputAt;
+        std::function<void()> restore;
     };
     std::vector<QueuedMessage> slowQueue_;
     QTimer slowQueueTimer_;

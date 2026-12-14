@@ -4,6 +4,7 @@
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/QLogging.hpp"
+#include "providers/potat/PotatCacheWriter.hpp"
 #include "singletons/Paths.hpp"
 #include "singletons/Settings.hpp"
 #include "util/QStringHash.hpp"  // IWYU pragma: keep
@@ -13,7 +14,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
-#include <QSaveFile>
 #include <QTimer>
 #include <QUrl>
 
@@ -721,10 +721,8 @@ void PotatCommands::requestCatalog(bool useEtag)
             this->commands_ = std::move(commands);
             this->etag_ = QString::fromUtf8(result.etag());
             this->fetchedThisSession_ = true;
-            if (this->saveCache(result.getData()))
-            {
-                this->saveMetadata();
-            }
+            potat::CacheWriter::instance().save(
+                cachePath(), metadataPath(), result.getData(), this->etag_);
         })
         .onError([this](const NetworkResult &result) {
             const auto delays = std::array{30, 120, 600};
@@ -748,17 +746,6 @@ void PotatCommands::requestCatalog(bool useEtag)
             }
         })
         .execute();
-}
-
-bool PotatCommands::saveCache(const QByteArray &payload) const
-{
-    QSaveFile file(cachePath());
-    if (!file.open(QIODevice::WriteOnly) ||
-        file.write(payload) != payload.size())
-    {
-        return false;
-    }
-    return file.commit();
 }
 
 QString PotatCommands::normalizeLogin(const QString &channelLogin)
@@ -999,10 +986,11 @@ void PotatCommands::requestChannel(const QString &login, bool useEtag)
             state->etag = QString::fromUtf8(result.etag());
             state->ready = true;
             state->fetchedThisSession = true;
-            if (this->saveChannelCache(login, result.getData()))
-            {
-                this->saveChannelMetadata(login);
-            }
+            const auto &paths = getApp()->getPaths();
+            potat::CacheWriter::instance().save(
+                paths.cacheFilePath(QStringLiteral("potat-channel-%1.json").arg(login)),
+                paths.cacheFilePath(QStringLiteral("potat-channel-%1.meta.json").arg(login)),
+                result.getData(), state->etag, login);
         })
         .onError([this, login](const NetworkResult &result) {
             auto *state = this->channelState(login);
@@ -1042,50 +1030,6 @@ void PotatCommands::requestChannel(const QString &login, bool useEtag)
             }
         })
         .execute();
-}
-
-bool PotatCommands::saveChannelCache(const QString &login,
-                                     const QByteArray &payload) const
-{
-    QSaveFile file(getApp()->getPaths().cacheFilePath(
-        QStringLiteral("potat-channel-%1.json").arg(login)));
-    if (!file.open(QIODevice::WriteOnly) ||
-        file.write(payload) != payload.size())
-    {
-        return false;
-    }
-    return file.commit();
-}
-
-void PotatCommands::saveChannelMetadata(const QString &login) const
-{
-    const auto *state = this->channelState(login);
-    if (state == nullptr)
-    {
-        return;
-    }
-    QSaveFile file(getApp()->getPaths().cacheFilePath(
-        QStringLiteral("potat-channel-%1.meta.json").arg(login)));
-    if (!file.open(QIODevice::WriteOnly))
-    {
-        return;
-    }
-    file.write(QJsonDocument(QJsonObject{{QStringLiteral("etag"), state->etag},
-                                         {QStringLiteral("login"), login}})
-                   .toJson(QJsonDocument::Compact));
-    file.commit();
-}
-
-void PotatCommands::saveMetadata() const
-{
-    QSaveFile file(metadataPath());
-    if (!file.open(QIODevice::WriteOnly))
-    {
-        return;
-    }
-    file.write(QJsonDocument(QJsonObject{{QStringLiteral("etag"), this->etag_}})
-                   .toJson(QJsonDocument::Compact));
-    file.commit();
 }
 
 }  // namespace chatterino

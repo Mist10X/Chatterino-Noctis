@@ -1020,10 +1020,9 @@ int main(int argc, char **argv)
             Q_EMIT button->leftClicked();
         ModeratorAutoRepliesTestAccess::reload(module);
         QTimer::singleShot(0, [&] {
-            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-            if (!dialog)
-                for (auto *widget : QApplication::topLevelWidgets())
-                    if (auto *candidate = qobject_cast<QDialog *>(widget); candidate && candidate->isVisible()) dialog = candidate;
+            auto *dialog = automationdialog::current();
+            check(dialog && dialog->objectName() == "NoctisAutoReplyEditor",
+                  "reloading reopens the auto-reply editor");
             if (!dialog) return;
             auto *primary = dialog->findChild<QTabBar *>("ModeratorReplyTabs");
             auto *tabs = dialog->findChild<QTabBar *>("ModeratorChannelTabs");
@@ -1092,7 +1091,9 @@ int main(int argc, char **argv)
                     moderation->reject();
                 }
             });
-            dialog->findChild<QPushButton *>("AutoModerationButton")->click();
+            auto *openModeration = dialog->findChild<QPushButton *>("AutoModerationButton");
+            check(openModeration != nullptr, "moderation action exists in the auto-reply editor");
+            if (openModeration) openModeration->click();
             dialog->reject();
         });
         if (button) Q_EMIT button->leftClicked();
@@ -1113,7 +1114,9 @@ int main(int argc, char **argv)
                     moderation->reject();
                 }
             });
-            dialog->findChild<QPushButton *>("AutoModerationButton")->click();
+            auto *openModeration = dialog->findChild<QPushButton *>("AutoModerationButton");
+            check(openModeration != nullptr, "moderation action exists in the auto-reply editor");
+            if (openModeration) openModeration->click();
             dialog->reject();
         });
         if (button) Q_EMIT button->leftClicked();

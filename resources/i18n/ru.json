@@ -1,4 +1,7 @@
 {
+  "Pause fun commands while live": "Пауза развлечений в эфире",
+  "Delayed delivery to chat was confirmed.": "Доставка в чат подтверждена с задержкой.",
+  "Your message arrived in chat after a delay.": "Ваше сообщение пришло в чат с задержкой.",
   "Show older bans": "Показать более ранние баны",
   "For an emote, enter its code and choose Whole word and Delete message.": "Укажите код смайлика и выберите «Отдельное слово» и «Удалить сообщение».",
   "Filter word rules by group": "Отфильтровать правила по группе",
@@ -3877,5 +3880,18 @@
   "Anyone in chat can use these commands. Regular rules take priority. All aliases of a command share its cooldowns.": "Команды доступны всем участникам чата. Сначала проверяются обычные правила. Все варианты одной команды используют общие настройки пауз.",
   "With a 5-second global cooldown and 10 seconds per user, someone else can use the command after 5 seconds and the same person after 10. Set either to 0 to disable it. Twitch limits still apply.": "При общей паузе 5 секунд и личной 10 другой участник сможет вызвать команду через 5 секунд, а тот же человек — через 10. Ноль отключает выбранную паузу. Лимиты Twitch сохраняются.",
   "Choose a channel and start now, a number of minutes ago or at a specific time. The timer survives a restart. Stop it when done.": "Выберите канал и запустите таймер сейчас, несколько минут назад или с указанной даты и времени. Таймер сохраняется после перезапуска. В конце остановите его.",
-  "In Auto moderation → Commands, set up !tg with your text. Send !tg 5 from your moderator account to post it five times. Each batch allows 1–%1 messages.": "В «Автомодерации» откройте «Команды» и задайте текст для !tg. Отправьте !tg 5 со своего аккаунта модератора, чтобы повторить его пять раз. В серии от 1 до %1 сообщений."
+  "In Auto moderation → Commands, set up !tg with your text. Send !tg 5 from your moderator account to post it five times. Each batch allows 1–%1 messages.": "В «Автомодерации» откройте «Команды» и задайте текст для !tg. Отправьте !tg 5 со своего аккаунта модератора, чтобы повторить его пять раз. В серии от 1 до %1 сообщений.",
+  "Check the range or list in the reply. See Help → Variables.": "Проверьте диапазон или список. См. «Справка → Переменные».",
+  "{user} · {target} · {random_user}\n{slots} · {pick:A|B} · {random:1:100} · {dice}": "{user} · {target} · {random_user}\n{slots} · {pick:A|B} · {random:1:100} · {dice}",
+  "Random results • Fun commands": "Случайные значения · Развлечения",
+  "Draw three symbols independently. Repeats are possible.": "Три независимых выпадения. Символы могут повторяться.",
+  "Use your own symbols or emote codes. Separate options with |.": "Укажите свои символы или коды смайликов. Между вариантами ставьте |.",
+  "Choose one option. Each option can be a phrase.": "Один случайный вариант из списка. Можно использовать целые фразы.",
+  "Draw an integer including both limits. Replace 1 and 100 with your limits.": "Случайное целое число от 1 до 100 включительно. Обе границы можно менять.",
+  "Roll a die from 1 to 6. Each occurrence rolls again.": "Бросок кубика от 1 до 6. Каждый повтор переменной даёт новый бросок.",
+  "Slots • Fun commands": "Три символа · Развлечения",
+  "Use the first line as the command and the second as the reply. A moderator can also run it once by typing the command in chat.": "Первую строку введите в варианты команды, вторую — в ответы. Модератор тоже может написать свою команду в чат и получить один ответ.",
+  "!spin\n{user}, your result is {slots}": "!spin\n{user}, твой результат {slots}",
+  "You can also choose the symbols yourself or draw a phrase.": "Можно задать свои символы или выбрать случайную фразу.",
+  "{user} → {slots:Kappa|PogChamp|HeyGuys}\n{user} → {pick:heads|tails}": "{user} → {slots:Kappa|PogChamp|HeyGuys}\n{user} → {pick:орёл|решка}"
 }

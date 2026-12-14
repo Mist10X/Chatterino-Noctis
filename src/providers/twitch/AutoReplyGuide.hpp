@@ -109,6 +109,12 @@ inline void openGuide(QDialog &parent, const QFont &font)
     token(QStringLiteral("{random_user}"), uiText("A random participant, even if the command includes a tag."));
     paragraph(uiText("Use these in reply text. In a command pattern, <user> allows an optional @name. See Examples for both cases."));
     paragraph(uiText("Random picks include silent chatters and exclude the author and the sending account. If no one is eligible, that reply variant is skipped."));
+    section(uiText("Random results • Fun commands"));
+    token(QStringLiteral("{slots}"), uiText("Draw three symbols independently. Repeats are possible."));
+    token(QStringLiteral("{slots:A|B|C}"), uiText("Use your own symbols or emote codes. Separate options with |."));
+    token(QStringLiteral("{pick:A|B}"), uiText("Choose one option. Each option can be a phrase."));
+    token(QStringLiteral("{random:1:100}"), uiText("Draw an integer including both limits. Replace 1 and 100 with your limits."));
+    token(QStringLiteral("{dice}"), uiText("Roll a die from 1 to 6. Each occurrence rolls again."));
     section(uiText("Stream and timer"));
     token(QStringLiteral("{game}"), uiText("Current Twitch category name."));
     token(QStringLiteral("{game_time}"), uiText("Time since the latest switch to this category."));
@@ -124,6 +130,11 @@ inline void openGuide(QDialog &parent, const QFont &font)
     paragraph(uiText("Each event has its own variables. For raids use {raider} and {viewers}. The event editor lists the available variables and shows a preview."));
 
     page(uiText("Examples"));
+    section(uiText("Slots • Fun commands"));
+    paragraph(uiText("Use the first line as the command and the second as the reply. A moderator can also run it once by typing the command in chat."));
+    sample(uiText("!spin\n{user}, your result is {slots}"));
+    paragraph(uiText("You can also choose the symbols yourself or draw a phrase."));
+    sample(uiText("{user} → {slots:Kappa|PogChamp|HeyGuys}\n{user} → {pick:heads|tails}"));
     section(uiText("Snowball • Fun commands"));
     paragraph(uiText("Add a command. Enter the first line as the command and the second as the reply."));
     sample(uiText("!snowball <user>\n{user} threw a snowball at {target}"));

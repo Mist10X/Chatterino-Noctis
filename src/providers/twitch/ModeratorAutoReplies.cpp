@@ -10,6 +10,7 @@
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
 #include "providers/twitch/AutoReplyDelay.hpp"
 #include "providers/twitch/AutoReplyMessage.hpp"
+#include "providers/twitch/FunReplyVariables.hpp"
 #include "providers/twitch/AutoReplyWords.hpp"
 #include "providers/twitch/AutoReplyRuleIndex.hpp"
 #include "providers/twitch/RepeatCommand.hpp"
@@ -250,6 +251,13 @@ struct ModeratorAutoReplies::Impl {
     QHash<QString, qint64> manualTimers;
     QHash<QString, moderator::CategoryState> categoryStates;
     QHash<QString, QElapsedTimer> lastReplies;
+    QSet<QString> pauseFunRooms;
+
+    bool funPaused(const TwitchChannel &channel) const
+    {
+        return pauseFunRooms.contains(channel.roomId()) && channel.isLive();
+    }
+
     QHash<QString, QElapsedTimer> lastAccountReply;
     QHash<QString, QElapsedTimer> lastChannelSend;
     QSet<QString> seenEvents;
@@ -357,6 +365,7 @@ struct ModeratorAutoReplies::Impl {
         senderRoles = moderator::DEFAULT_SENDER_ROLES;
         mentionAuthor = false;
         manualTimers.clear();
+        pauseFunRooms.clear();
         categoryStates.clear();
         QFile file(fileName());
         if (fileName().isEmpty() || !file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024)
@@ -366,6 +375,9 @@ struct ModeratorAutoReplies::Impl {
         cooldown = std::clamp(data.value("cooldown").toInt(10), 0, 300);
         senderRoles = moderator::decodeRoles(data.value("senderRoles"));
         mentionAuthor = data.value("mentionAuthor").toBool(false);
+        for (const auto &item : data.value("pauseFunRooms").toArray())
+            if (moderator::validUserId(item.toString()))
+                pauseFunRooms.insert(item.toString());
         manualTimers = moderator::decodeTimers(data.value("manualTimers").toObject(), QDateTime::currentSecsSinceEpoch());
         for (const auto &entry : data.value("rules").toArray())
         {
@@ -385,7 +397,8 @@ struct ModeratorAutoReplies::Impl {
     }
     bool save(bool newEnabled, int newCooldown, const QList<Rule> &newRules,
               unsigned newSenderRoles, const QHash<QString, qint64> &newTimers,
-              std::optional<bool> newMentionAuthor = std::nullopt)
+              std::optional<bool> newMentionAuthor = std::nullopt,
+              const QSet<QString> *newPauseRooms = nullptr)
     {
         if (!granted() || !rolesValid() || newCooldown < 0 || newCooldown > 300 ||
             newRules.size() > MAX_LOCAL_RULES || newSenderRoles > 15 || newTimers.size() > 1000)
@@ -409,12 +422,21 @@ struct ModeratorAutoReplies::Impl {
                                      {"enabled", r.enabled}, {"title", r.title}});
         }
         const bool mention = newMentionAuthor.value_or(mentionAuthor);
+        auto rooms = (newPauseRooms ? *newPauseRooms : pauseFunRooms).values();
+        std::sort(rooms.begin(), rooms.end());
         QSaveFile file(fileName());
         const auto raw = QJsonDocument(QJsonObject{{"enabled", newEnabled},
             {"cooldown", newCooldown}, {"rules", array}, {"senderRoles", moderator::encodeRoles(newSenderRoles)},
+            {"pauseFunRooms", QJsonArray::fromStringList(rooms)},
             {"manualTimers", moderator::encodeTimers(newTimers)}, {"mentionAuthor", mention}}).toJson();
         if (raw.size() > 1024 * 1024 || !file.open(QIODevice::WriteOnly) || file.write(raw) != raw.size() || !file.commit())
             return false;
+        if (newPauseRooms)
+        {
+            // Toggling the live pause must not cancel unrelated queued replies.
+            pauseFunRooms = *newPauseRooms;
+            return true;
+        }
         replyDelay.cancel();
         eventDelay.cancel();
         repeatBatch.cancel();
@@ -920,15 +942,17 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         return;
     // Reserve even a message received during a cooldown. A repeated event
     // after the cooldown must not turn into a new intent to send.
-    if (sender == s.account && !repeatcommand::parse(text)) return;
+    const bool own = sender == s.account;
+    if (own && (!text.startsWith(u'!') || roomId.isEmpty() || roomId != channel.roomId() ||
+                tags.has("historical") || !repeatcommand::ownsCommand(sender, currentId(), s.account,
+                    channel.isMod() || channel.isBroadcaster())))
+        return;
     if (!s.reserve(id))
         return;
-    if (sender == s.account)
+    // Only the explicit numeric form can start a repeat batch.
+    if (const auto invocation = own ? repeatcommand::parse(text) : std::nullopt)
     {
-        const auto invocation = repeatcommand::parse(text);
-        if (!invocation || s.repeatBatch.active() || roomId != channel.roomId() || !s.policy ||
-            tags.has("historical") || !repeatcommand::ownsCommand(sender, currentId(), s.account,
-                channel.isMod() || channel.isBroadcaster()))
+        if (s.repeatBatch.active() || !s.policy)
             return;
         auto findRepeat = [](const Impl &state, const QString &name, const repeatcommand::Invocation &command) -> const Rule * {
             int eligible = 0;
@@ -979,7 +1003,7 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         });
         return;
     }
-    const bool allowRegular = moderator::acceptsRole(s.senderRoles, moderator::senderRole(tags));
+    const bool allowRegular = !own && moderator::acceptsRole(s.senderRoles, moderator::senderRole(tags));
     if (!allowRegular && !text.startsWith(u'!'))
         return;
     const auto roomKey = s.account + '/' + channel.getName();
@@ -1010,7 +1034,8 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     }
     QString targetLogin;
     const auto *indices = &group->indices;
-    if (!matched && text.startsWith(u'!') && !group->funInputs.empty())
+    if (!matched && text.startsWith(u'!') && !group->funInputs.empty() &&
+        !s.funPaused(channel))
     {
         indices = &group->funIndices;
         matched = autoreply::matchFun(text, targetLogin,
@@ -1035,13 +1060,14 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
                               TwitchChannel &channel, const Rule &rule,
                               const QStringList &participants) {
         auto &s = *impl_;
+        if (rule.funCooldown >= 0 && s.funPaused(channel)) return;
         auto &last = s.lastReplies[key];
         auto &channelSend = s.lastChannelSend[roomKey];
         auto &global = s.lastAccountReply[s.account];
         bool standalone = false;
         auto reply = replyvariants::choose(rule.reply, rule.replyVariants,
             [&](const QString &text) {
-                auto output = text.trimmed();
+                auto output = rule.funCooldown >= 0 ? funreply::expand(text).trimmed() : text.trimmed();
                 standalone = rule.funCooldown >= 0 || output.startsWith("{user}");
                 if (output.contains(u'{'))
                     output = autoreply::expandParticipants(
@@ -1049,6 +1075,9 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
                         getApp()->getAccounts()->twitch.getCurrent()->getUserName(), targetLogin, participants);
                 if (output.contains(u'{'))
                     output = s.expand(channel, output).value_or(QString{});
+                // A bot response must never echo back as a command.
+                if (rule.funCooldown >= 0 && !repeatcommand::validOutput(output))
+                    return QString{};
                 return moderator::validReply(output) ? output : QString{};
             });
         if (reply.isEmpty() || !s.permittedChannel(channel))
@@ -1080,13 +1109,14 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
 
         s.replyDelay.schedule(rule.delaySeconds,
             [this, weak = channel.weakFromThis(), uid = s.account,
-             room = channel.roomId(), send, key, pause, roomKey, userKey, personal] {
+             room = channel.roomId(), send, key, pause, roomKey, userKey, personal, fun = rule.funCooldown >= 0] {
                 if (isAppAboutToQuit())
                     return;
                 auto &state = *impl_;
                 const auto live = weak.lock();
                 if (!state.enabled || state.account != uid || !live ||
-                    live->roomId() != room || !state.permittedChannel(*live))
+                    live->roomId() != room || !state.permittedChannel(*live) ||
+                    (fun && state.funPaused(*live)))
                     return;
                 const auto &restriction = live->ownRestrictionOf(uid);
                 using Kind = TwitchChannel::OwnRestriction::Kind;
@@ -1216,7 +1246,21 @@ void ModeratorAutoReplies::open(QWidget *parent)
                     const auto index = allowed.indexOf(channel->getName());
                     if (index >= 0) tabs->setCurrentIndex(static_cast<int>(index));
                 }
-    ruleLayout->addWidget(tabs);
+    auto *channelRow = new QHBoxLayout;
+    channelRow->addWidget(tabs, 1);
+    auto *pauseLive = new QCheckBox(uiText("Pause fun commands while live"), rulesPage);
+    pauseLive->setObjectName("PauseFunLive");
+    pauseLive->hide();
+    channelRow->addWidget(pauseLive);
+    ruleLayout->addLayout(channelRow);
+    const auto selectedRoom = [&] { return s.roles.value(tabs->tabText(tabs->currentIndex())); };
+    const auto updatePause = [&] {
+        const auto room = selectedRoom();
+        pauseLive->setEnabled(moderator::validUserId(room));
+        pauseLive->setChecked(s.pauseFunRooms.contains(room));
+    };
+    QObject::connect(tabs, &QTabBar::currentChanged, &dialog, updatePause);
+
     auto *hint = new QLabel(uiText("No verified moderator channels are currently available."), rulesPage);
     hint->setObjectName("SecondaryText");
     hint->setWordWrap(true);
@@ -1644,6 +1688,13 @@ void ModeratorAutoReplies::open(QWidget *parent)
             const auto &r = draft.at(row);
             if (r.funCooldown >= 0 && allowed.contains(r.channel))
             {
+                if (!funreply::validVariables(r))
+                {
+                    selectLocation(row, 0);
+                    status->setText(uiText("Check the range or list in the reply. See Help → Variables."));
+                    reply->setFocus();
+                    return;
+                }
                 for (qsizetype i = 0; i < r.triggers.size(); ++i)
                     if (!r.triggers[i].trimmed().isEmpty() && !autoreply::validFunTrigger(r.triggers[i]))
                     {
@@ -1778,7 +1829,23 @@ void ModeratorAutoReplies::open(QWidget *parent)
     QTimer timerTick;
     timerTick.setInterval(1000);
     QObject::connect(&timerTick, &QTimer::timeout, &dialog, refreshTimer);
+    QObject::connect(pauseLive, &QCheckBox::clicked, &dialog, [&](bool checked) {
+        const auto room = selectedRoom();
+        auto next = s.pauseFunRooms;
+        if (checked)
+            next.insert(room);
+        else
+            next.remove(room);
+        if (!accessStillValid() || !s.rolesValid() || !moderator::validUserId(room) ||
+            !s.save(s.enabled, s.cooldown, s.rules, s.senderRoles, s.manualTimers, std::nullopt, &next))
+        {
+            updatePause();
+            status->setText(uiText("Unable to save rules."));
+        }
+    });
     QObject::connect(primary, &QTabBar::currentChanged, &dialog, [&](int index) {
+        pauseLive->setVisible(primary->tabData(index).toInt() == 3);
+        if (!pauseLive->isHidden()) updatePause();
         const int page=primary->tabData(index).toInt();
         pages->setCurrentIndex(page == 3 ? 0 : page);
         if ((page == 0 || page == 3) && funPage != (page == 3))
@@ -1788,7 +1855,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
             form->setRowVisible(pauses, funPage);
             add->setText(funPage ? uiText("Add command") : uiText("Add rule or group"));
             table->horizontalHeaderItem(0)->setText(funPage ? uiText("Command") : uiText("Rule or group"));
-            variables->setText(funPage ? uiText("{user} · author     {target} · tagged or random chatter\n{random_user} · always random")
+            variables->setText(funPage ? uiText("{user} · {target} · {random_user}\n{slots} · {pick:A|B} · {random:1:100} · {dice}")
                                        : uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"));
             variables->setToolTip(funPage ? uiText("Add <user> after the command to accept an optional @mention. All lines in a rule share one cooldown.")
                                           : uiText("Use {user} for the author and {random_user} for a random chatter."));

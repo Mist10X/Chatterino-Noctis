@@ -4,6 +4,8 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/ChatSendTracker.hpp"
+#include <QScopedValueRollback>
 #include "providers/twitch/PredictionStake.hpp"
 #include "util/ProviderEmoteCache.hpp"
 #include "providers/twitch/CategoryTracker.hpp"
@@ -638,31 +640,105 @@ constexpr QSize BASE_BADGE_SIZE(18, 18);
 
 }  // namespace
 
-void TwitchChannel::watchChatDelivery(const QString &sender)
+bool TwitchChannel::sendFromInput(const QString &text, const QString &replyId,
+                                  ChatDeliveryEvidence::Clock::time_point inputAt,
+                                  std::function<void()> restore)
 {
-    this->chatDeliveryEvidence_.watch(sender, ChatDeliveryEvidence::Clock::now());
-}
-
-void TwitchChannel::observeChatDelivery(const QString &sender, const QString &id)
-{
-    this->chatDeliveryEvidence_.observe(sender, id, ChatDeliveryEvidence::Clock::now());
-}
-
-void TwitchChannel::confirmChatDelivery(const QString &sender, const QString &id)
-{
-    if (id.isEmpty() || this->chatDeliveryEvidence_.seen(
-                            sender, id, ChatDeliveryEvidence::Clock::now()))
+    if (!this->sendTracker_)
+        this->sendTracker_ = std::make_unique<ChatSendTracker>();
+    ChatSendTracker::Input input{inputAt, std::move(restore)};
+    QScopedValueRollback scope(this->sendTracker_->input, &input);
+    const bool submitted = replyId.isEmpty() ? this->trySendMessage(text)
+                                             : this->sendReply(text, replyId);
+    if (!submitted && !input.attempted)
     {
-        return;
+        this->sendTracker_->localFailure(inputAt, ChatDeliveryEvidence::Clock::now());
+        this->expireSendTracker();
+        return false;
     }
-    QTimer::singleShot(12000, &this->lifetimeGuard_, [this, sender, id] {
-        if (!this->chatDeliveryEvidence_.seen(
-                sender, id, ChatDeliveryEvidence::Clock::now()))
-        {
-            this->addSystemMessage(uiText(
-                "Twitch accepted your message, but it was not observed in the live chat. No automatic resend."));
-        }
+    // A failed socket write may still have reached Twitch. In that case the
+    // normal input history is available, but don't encourage a duplicate.
+    return true;
+}
+
+quint64 TwitchChannel::watchChatDelivery(const QString &sender,
+                                         ChatSendTransport transport,
+                                         const QString &nonce)
+{
+    if (!this->sendTracker_)
+        this->sendTracker_ = std::make_unique<ChatSendTracker>();
+    const auto ticket = this->sendTracker_->begin(
+        sender, transport, nonce, ChatDeliveryEvidence::Clock::now());
+    this->expireSendTracker();
+    return ticket;
+}
+
+void TwitchChannel::expireSendTracker()
+{
+    if (this->sendTrackerExpiryPending_)
+        return;
+    this->sendTrackerExpiryPending_ = true;
+    QTimer::singleShot(15000, &this->lifetimeGuard_, [this] {
+        this->sendTrackerExpiryPending_ = false;
+        if (!this->sendTracker_->input &&
+            this->sendTracker_->prune(ChatDeliveryEvidence::Clock::now()))
+            this->sendTracker_.reset();
+        else
+            this->expireSendTracker();
     });
+}
+
+void TwitchChannel::observeChatDelivery(const QString &sender, const QString &id,
+                                        const QString &nonce)
+{
+    if (this->sendTracker_)
+        this->sendTracker_->observe(sender, id, nonce, ChatDeliveryEvidence::Clock::now());
+}
+
+void TwitchChannel::confirmChatDelivery(const QString &sender, const QString &id,
+                                        const QString &nonce, quint64 ticket)
+{
+    if (!this->sendTracker_ ||
+        !this->sendTracker_->confirm(sender, id, nonce, ticket, ChatDeliveryEvidence::Clock::now()))
+        return;
+    QTimer::singleShot(12000, &this->lifetimeGuard_, [this, sender, id] {
+        if (!this->sendTracker_ ||
+            !this->sendTracker_->awaiting(sender, id, ChatDeliveryEvidence::Clock::now()))
+            return;
+        auto warning = makeSystemMessage(uiText(
+            "Twitch accepted your message, but it was not observed in the live chat. No automatic resend."));
+        this->sendTracker_->warned(sender, id, [this, weak = std::weak_ptr<const Message>(warning)] {
+            if (auto old = weak.lock())
+                this->replaceMessage(old, makeSystemMessage(uiText("Your message arrived in chat after a delay.")));
+        });
+        this->addMessage(warning, MessageContext::Original);
+    });
+}
+
+void TwitchChannel::failChatDelivery(quint64 ticket, bool rejected)
+{
+    if (this->sendTracker_)
+        this->sendTracker_->fail(ticket, rejected);
+}
+
+void TwitchChannel::rejectChatDelivery(const QString &nonce, bool unique)
+{
+    if (this->sendTracker_)
+        this->sendTracker_->reject(nonce, unique);
+}
+
+void TwitchChannel::reportUnconfirmed(const QStringList &nonces)
+{
+    auto warning = makeSystemMessage(uiText(
+        "Message delivery to Twitch could not be confirmed. No automatic resend."));
+    if (this->sendTracker_)
+    {
+        this->sendTracker_->unknown(nonces, [this, weak = std::weak_ptr<const Message>(warning)] {
+            if (auto old = weak.lock())
+                this->replaceMessage(old, makeSystemMessage(uiText("Delayed delivery to chat was confirmed.")));
+        });
+    }
+    this->addMessage(warning, MessageContext::Original);
 }
 
 TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
@@ -2009,6 +2085,11 @@ bool TwitchChannel::sendSpamMessageViaHelix(
 
 void TwitchChannel::sendMessage(const QString &message)
 {
+    this->trySendMessage(message);
+}
+
+bool TwitchChannel::trySendMessage(const QString &message)
+{
     if (this->isAnonymous())
     {
         if (!message.isEmpty())
@@ -2016,7 +2097,7 @@ void TwitchChannel::sendMessage(const QString &message)
             this->showAnonymousReadOnlyMessage();
         }
 
-        return;
+        return false;
     }
 
     auto *app = getApp();
@@ -2027,7 +2108,7 @@ void TwitchChannel::sendMessage(const QString &message)
             this->showLoginMessage();
         }
 
-        return;
+        return false;
     }
 
     qCDebug(chatterinoTwitch)
@@ -2037,14 +2118,14 @@ void TwitchChannel::sendMessage(const QString &message)
     QString parsedMessage = this->prepareMessage(message);
     if (parsedMessage.isEmpty())
     {
-        return;
+        return false;
     }
 
     if (getSettings()->shouldSendHelixChat() && isUnknownCommand(parsedMessage))
     {
         this->addSystemMessage(QString("%1 is not a known command.")
                                    .arg(parsedMessage.split(' ').first()));
-        return;
+        return false;
     }
 
     bool messageSent = false;
@@ -2056,9 +2137,10 @@ void TwitchChannel::sendMessage(const QString &message)
         qCDebug(chatterinoTwitch) << "sent";
         this->lastSentMessage_ = parsedMessage;
     }
+    return messageSent;
 }
 
-void TwitchChannel::sendReply(const QString &message, const QString &replyId)
+bool TwitchChannel::sendReply(const QString &message, const QString &replyId)
 {
     if (this->isAnonymous())
     {
@@ -2067,7 +2149,7 @@ void TwitchChannel::sendReply(const QString &message, const QString &replyId)
             this->showAnonymousReadOnlyMessage();
         }
 
-        return;
+        return false;
     }
 
     auto *app = getApp();
@@ -2078,7 +2160,7 @@ void TwitchChannel::sendReply(const QString &message, const QString &replyId)
             this->showLoginMessage();
         }
 
-        return;
+        return false;
     }
 
     qCDebug(chatterinoTwitch) << "[TwitchChannel" << this->getName()
@@ -2088,14 +2170,14 @@ void TwitchChannel::sendReply(const QString &message, const QString &replyId)
     QString parsedMessage = this->prepareMessage(message);
     if (parsedMessage.isEmpty())
     {
-        return;
+        return false;
     }
 
     if (getSettings()->shouldSendHelixChat() && isUnknownCommand(parsedMessage))
     {
         this->addSystemMessage(QString("%1 is not a known command.")
                                    .arg(parsedMessage.split(' ').first()));
-        return;
+        return false;
     }
 
     bool messageSent = false;
@@ -2105,6 +2187,7 @@ void TwitchChannel::sendReply(const QString &message, const QString &replyId)
         qCDebug(chatterinoTwitch) << "sent";
         this->lastSentMessage_ = parsedMessage;
     }
+    return messageSent;
 }
 
 bool TwitchChannel::isMod() const
@@ -5146,7 +5229,9 @@ int TwitchChannel::sendWaitSeconds() const
 }
 
 bool TwitchChannel::queueWhileSlow(const QString &message,
-                                   const QString &replyId)
+                                   const QString &replyId,
+                                   ChatDeliveryEvidence::Clock::time_point inputAt,
+                                   std::function<void()> restore)
 {
     using Kind = OwnRestriction::Kind;
     const auto kind = this->ownRestriction().kind;
@@ -5157,7 +5242,7 @@ bool TwitchChannel::queueWhileSlow(const QString &message,
     {
         return false;
     }
-    this->slowQueue_.push_back({message, replyId});
+    this->slowQueue_.push_back({message, replyId, inputAt, std::move(restore)});
     this->scheduleSlowQueue();
     this->syncSendWaitTimer();
     return true;
@@ -5229,13 +5314,10 @@ void TwitchChannel::flushSlowQueue()
     {
         this->slowQueueSenderForTesting(next.text, next.replyId);
     }
-    else if (next.replyId.isEmpty())
+    else if (!this->sendFromInput(next.text, next.replyId, next.inputAt, next.restore) &&
+             next.restore)
     {
-        this->sendMessage(next.text);
-    }
-    else
-    {
-        this->sendReply(next.text, next.replyId);
+        next.restore();
     }
     // The next distinct user-queued message waits for the live echo to
     // start the slow mode countdown. The removed entry is never replayed,

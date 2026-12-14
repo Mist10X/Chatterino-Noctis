@@ -8,6 +8,10 @@ namespace chatterino {
 class TwitchChannelTestAccess
 {
 public:
+    static void setLiveFlag(TwitchChannel &channel, bool value)
+    {
+        channel.setLive(value);
+    }
     static void setRoomId(TwitchChannel &channel, const QString &roomId)
     {
         channel.setRoomId(roomId);

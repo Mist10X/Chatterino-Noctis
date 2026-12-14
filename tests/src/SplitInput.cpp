@@ -13,6 +13,11 @@
 #include "controllers/plugins/PluginController.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "mocks/Channel.hpp"
+#include "mocks/Helix.hpp"
+#include "mocks/Logging.hpp"
+#include "providers/twitch/ChatSendTracker.hpp"
+#include "providers/twitch/TwitchAccount.hpp"
+#include "providers/twitch/TwitchChannel.hpp"
 #include "mocks/EmoteController.hpp"
 #include "mocks/TwitchIrcServer.hpp"
 #include "providers/bttv/BttvEmotes.hpp"
@@ -46,6 +51,7 @@ class TestableSplitInput : public SplitInput
 public:
     using SplitInput::SplitInput;
     using SplitInput::ui_;
+    using SplitInput::handleSendMessage;
     using SplitInput::updateActionRowCompactness;
 };
 
@@ -90,6 +96,11 @@ public:
     }
 
     mock::MockTwitchIrcServer twitch;
+    mock::EmptyLogging logging;
+    ILogging *getChatLogger() override
+    {
+        return &this->logging;
+    }
 
     BttvEmotes *getBttvEmotes() override
     {
@@ -528,4 +539,77 @@ TEST(SplitInputTest, StatusLabelsReserveTextWidth)
 
     EXPECT_EQ(input.ui_.textEditLength->minimumWidth(), 0);
     EXPECT_EQ(input.ui_.sendWaitStatus->minimumWidth(), 0);
+}
+
+TEST(SplitInput, RejectedSubmissionKeepsDraftAndReplyWithoutReplay)
+{
+    MockApplication app;
+    testing::NiceMock<mock::Helix> helix;
+    initializeHelix(&helix);
+    auto &accounts = app.getAccounts()->twitch;
+    auto active = std::make_shared<TwitchAccount>("fixture_sender", "", "", "730011");
+    accounts.accounts.append(active);
+    accounts.load();
+    accounts.currentUsername = active->getUserName();
+    ASSERT_EQ(accounts.getCurrent(), active);
+    auto channel = std::make_shared<TwitchChannel>("fixture_room");
+    Split split(nullptr);
+    split.setChannel(IndirectChannel(std::static_pointer_cast<Channel>(channel)));
+    TestableSplitInput input(&split);
+    int dispatched = 0;
+    bool accept = false;
+    QString nonce;
+    auto submit = [&](bool &sent) {
+        ++dispatched;
+        sent = accept;
+        if (accept)
+        {
+            nonce = QString::number(dispatched);
+            channel->watchChatDelivery("730011", ChatSendTransport::Irc, nonce);
+        }
+    };
+    std::ignore = channel->sendMessageSignal.connect(
+        [&](const QString &, bool &sent) { submit(sent); });
+    std::ignore = channel->sendReplySignal.connect(
+        [&](const QString &, const QString &parent, bool &sent) {
+            EXPECT_EQ(parent, "reply-parent");
+            submit(sent);
+        });
+    input.setInputText("unsent");
+    input.handleSendMessage({});
+    EXPECT_EQ(dispatched, 1);
+    EXPECT_EQ(input.getInputText(), "unsent");
+    auto parent = std::make_shared<Message>();
+    parent->id = "reply-parent";
+    parent->displayName = "OtherUser";
+    input.setInputText("");
+    input.setReply(parent, channel);
+    input.insertText("original draft");
+    const auto draft = input.getInputText();
+    EXPECT_TRUE(draft.contains("original draft"));
+    input.handleSendMessage({});
+    EXPECT_EQ(dispatched, 2);
+    EXPECT_EQ(input.getInputText(), draft);
+    accept = true;
+    input.handleSendMessage({});
+    EXPECT_TRUE(input.getInputText().isEmpty());
+    channel->rejectChatDelivery(nonce, true);
+    EXPECT_EQ(input.getInputText(), draft);
+    EXPECT_EQ(dispatched, 3);
+    input.handleSendMessage({});
+    input.setInputText("new input");
+    channel->rejectChatDelivery(nonce, true);
+    EXPECT_EQ(input.getInputText(), "new input");
+    EXPECT_EQ(dispatched, 4);
+    input.handleSendMessage({});
+    input.setInputText("changed");
+    input.setInputText("");
+    channel->rejectChatDelivery(nonce, true);
+    EXPECT_TRUE(input.getInputText().isEmpty());
+    EXPECT_EQ(dispatched, 5);
+    input.setInputText("keep");
+    input.handleSendMessage({"keepInput"});
+    EXPECT_EQ(input.getInputText(), "keep");
+    EXPECT_EQ(dispatched, 6);
+    split.setChannel(IndirectChannel(Channel::getEmpty()));
 }

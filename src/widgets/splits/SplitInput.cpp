@@ -1768,8 +1768,39 @@ void SplitInput::openEmotePopup()
     this->emotePopup_->activateWindow();
 }
 
+std::function<void()> SplitInput::rejectedDraft(const ChannelPtr &channel)
+{
+    const auto sender = getApp()->getAccounts()->twitch.getCurrent()->getUserId();
+    // Never hold the window/channel open or replace a new draft. The normal
+    // Up history remains available after changing account, channel or reply.
+    return [self = QPointer(this), target = std::weak_ptr<Channel>(channel),
+            revision = this->inputRevision_, sender, text = this->getInputText(),
+            reply = std::weak_ptr<const Message>(this->replyTarget_),
+            wasReply = bool(this->replyTarget_)] {
+        if (!self || !self->split_ || self->inputRevision_ != revision ||
+            !self->getInputText().isEmpty() || self->replyTarget_ ||
+            sender != getApp()->getAccounts()->twitch.getCurrent()->getUserId())
+            return;
+#if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
+        if (self->channelPointRewardPromptSubmit_)
+            return;
+#endif
+        const auto current = target.lock();
+        const auto original = reply.lock();
+        if (!current || current != self->split_->getSelectedChannel() ||
+            (wasReply && !original))
+            return;
+        if (original)
+            self->setReply(original, current);
+        self->setInputText(text);
+        self->ui_.textEdit->moveCursor(QTextCursor::End);
+    };
+}
+
 QString SplitInput::handleSendMessage(const std::vector<QString> &arguments)
 {
+    const auto inputAt = std::chrono::steady_clock::now();
+    ++this->inputRevision_;
 #if MOLTORINO_ENABLE_CHANNEL_POINT_REWARDS
     // Reward activation has its own one-shot submit action. Never let its
     // input fall through to the ordinary chat/reply/slow-mode send paths.
@@ -1833,7 +1864,7 @@ QString SplitInput::handleSendMessage(const std::vector<QString> &arguments)
         return "";
     }
 
-    if (this->maybeSendTranslatedMessage(message, arguments, c))
+    if (this->maybeSendTranslatedMessage(message, arguments, c, inputAt))
     {
         return "";
     }
@@ -1850,7 +1881,8 @@ QString SplitInput::handleSendMessage(const std::vector<QString> &arguments)
                            !trimmed.startsWith('/') && !trimmed.startsWith('.');
     if (plainChat &&
         slowChannel->queueWhileSlow(
-            message, this->replyTarget_ ? this->replyTarget_->id : QString()))
+            message, this->replyTarget_ ? this->replyTarget_->id : QString(),
+            inputAt, this->rejectedDraft(c)))
     {
         this->postMessageSend(message, arguments);
         return "";
@@ -1860,7 +1892,11 @@ QString SplitInput::handleSendMessage(const std::vector<QString> &arguments)
     {
         QString sendMessage =
             getApp()->getCommands()->execCommand(message, c, false);
-        c->sendMessage(sendMessage);
+        if (!slowChannel)
+            c->sendMessage(sendMessage);
+        else if (!sendMessage.isEmpty() &&
+                 !slowChannel->sendFromInput(sendMessage, {}, inputAt, this->rejectedDraft(c)))
+            return "";
 
         this->postMessageSend(message, arguments);
         return "";
@@ -1881,7 +1917,10 @@ QString SplitInput::handleSendMessage(const std::vector<QString> &arguments)
     // Reply within TwitchChannel
     if (tc)
     {
-        tc->sendReply(sendMessage, this->replyTarget_->id);
+        if (!sendMessage.isEmpty() &&
+            !tc->sendFromInput(sendMessage, this->replyTarget_->id, inputAt,
+                               this->rejectedDraft(c)))
+            return "";
     }
     else if (kc)
     {
@@ -1932,7 +1971,7 @@ void SplitInput::postTranslatedMessageSend(
 
 bool SplitInput::maybeSendTranslatedMessage(
     const QString &message, const std::vector<QString> &arguments,
-    const ChannelPtr &channel)
+    const ChannelPtr &channel, std::chrono::steady_clock::time_point inputAt)
 {
     const auto mode =
         normalizedOutgoingTranslationMode(this->outgoingTranslationMode());
@@ -1983,7 +2022,8 @@ bool SplitInput::maybeSendTranslatedMessage(
     };
     const auto originalSender = senderId();
     auto sendTranslated = [this, channel, sourceMessage, replyMessageID,
-                           arguments, senderId, originalSender](QString translatedText) {
+                           arguments, senderId, originalSender, inputAt,
+                           restore = this->rejectedDraft(channel)](QString translatedText) {
         if (senderId() != originalSender)
         {
             channel->addSystemMessage(uiText("The account changed before the translation was ready. Send the message again."));
@@ -2011,13 +2051,14 @@ bool SplitInput::maybeSendTranslatedMessage(
             return;
         }
 
-        if (!replyMessageID.isEmpty())
+        if (auto *tc = dynamic_cast<TwitchChannel *>(channel.get()))
         {
-            if (auto *tc = dynamic_cast<TwitchChannel *>(channel.get()))
-            {
-                tc->sendReply(translatedText, replyMessageID);
-            }
-            else if (auto *kc = dynamic_cast<KickChannel *>(channel.get()))
+            if (!tc->sendFromInput(translatedText, replyMessageID, inputAt, restore))
+                return;
+        }
+        else if (!replyMessageID.isEmpty())
+        {
+            if (auto *kc = dynamic_cast<KickChannel *>(channel.get()))
             {
                 kc->sendReply(translatedText, replyMessageID);
             }
@@ -4327,6 +4368,8 @@ void SplitInput::setInputText(const QString &newInputText)
 
 void SplitInput::editTextChanged()
 {
+    if (!this->ui_.textEdit->document()->isEmpty())
+        ++this->inputRevision_;
     auto *app = getApp();
 
     // set textLengthLabel value

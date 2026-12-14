@@ -4,11 +4,14 @@
 
 #include "controllers/completion/sources/CommandSource.hpp"
 #include "controllers/completion/strategies/CommandStrategy.hpp"
+#include "providers/potat/PotatCacheWriter.hpp"
 #include "providers/potat/PotatCommands.hpp"
 #include "providers/supibot/SupibotCommands.hpp"
 #include "Test.hpp"
 
+#include <QFile>
 #include <QJsonArray>
+#include <QTemporaryDir>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringList>
@@ -201,4 +204,31 @@ TEST(CommandStrategySuggestions, potatPrefixDoesNotCross)
               QStringList{QStringLiteral("!uwu")});
     EXPECT_EQ(invocations(apply(items, QStringLiteral("!"), true)),
               (QStringList{QStringLiteral("!"), QStringLiteral("!uwu")}));
+}
+
+TEST(BotCommandSuggestions, PotatCacheKeepsPayloadAndValidatorTogether)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const auto path = tmp.filePath("room.json");
+    const auto meta = tmp.filePath("room.meta.json");
+    const auto catalog = tmp.filePath("catalog.meta.json");
+    const auto denied = tmp.filePath("denied.meta.json");
+    {
+        potat::CacheWriter writer;
+        writer.save(path, meta, "first", "a", "room");
+        writer.save(path, meta, "second", "b", "room");
+        writer.save(tmp.filePath("catalog.json"), catalog, "global", "c");
+        writer.save(tmp.path(), denied, "broken", "d", "other");
+    }
+    QFile file(path), info(meta), global(catalog);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(info.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(global.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), "second");
+    const auto record = QJsonDocument::fromJson(info.readAll()).object();
+    EXPECT_EQ(record.value("etag").toString(), "b");
+    EXPECT_EQ(record.value("login").toString(), "room");
+    EXPECT_EQ(global.readAll(), R"({"etag":"c"})");
+    EXPECT_FALSE(QFile::exists(denied));
 }

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -97,8 +98,15 @@ public:
         }
     }
 
-    bool noteResponse(const QString &channel, const QString &id = {})
+    // The boolean retains the original "first report only" semantics. A
+    // matched nonce also identifies a late response to an expired send.
+    bool noteResponse(const QString &channel, const QString &id = {},
+                      QString *matchedNonce = nullptr, bool *unique = nullptr)
     {
+        if (matchedNonce)
+            matchedNonce->clear();
+        if (unique)
+            *unique = false;
         const auto inChannel = [&channel](const auto &item) {
             return item.channel.compare(channel, Qt::CaseInsensitive) == 0;
         };
@@ -115,6 +123,8 @@ public:
             {
                 if (inChannel(pending) && pending.echoId == id)
                 {
+                    if (matchedNonce)
+                        *matchedNonce = pending.nonce;
                     pending.ackId = id;
                     return !pending.timeoutReported;
                 }
@@ -128,6 +138,17 @@ public:
             });
         if (item != this->pending_.end())
         {
+            if (matchedNonce)
+                *matchedNonce = item->nonce;
+            if (unique)
+            {
+                *unique = std::count_if(
+                    this->pending_.begin(), this->pending_.end(),
+                    [&](const auto &other) {
+                        return inChannel(other) && other.echoId.isEmpty() &&
+                               other.ackId.isEmpty();
+                    }) == 1;
+            }
             const bool firstReport = !item->timeoutReported;
             if (id.isEmpty())
             {
@@ -172,7 +193,9 @@ public:
 
     // Delivery uncertainty is not a transport failure. Report each expired
     // dispatch once, without discarding younger pending sends or replaying.
-    QStringList takeExpiredUnconfirmedChannels(Clock::time_point now)
+    using Nonces = QMap<QString, QStringList>;
+    QStringList takeExpiredUnconfirmedChannels(Clock::time_point now,
+                                               Nonces *nonces = nullptr)
     {
         QStringList channels;
         for (auto &pending : this->pending_)
@@ -184,6 +207,8 @@ public:
                 continue;
             }
             pending.timeoutReported = true;
+            if (nonces)
+                (*nonces)[pending.channel.toLower()].append(pending.nonce);
             if (!channels.contains(pending.channel, Qt::CaseInsensitive))
             {
                 channels.push_back(pending.channel);
@@ -192,15 +217,17 @@ public:
         return channels;
     }
 
-    QStringList takeUnconfirmedChannels()
+    QStringList takeUnconfirmedChannels(Nonces *nonces = nullptr)
     {
         QStringList channels;
         for (const auto &pending : this->pending_)
         {
-            if (!pending.timeoutReported && pending.echoId.isEmpty() && pending.ackId.isEmpty() &&
-                !channels.contains(pending.channel, Qt::CaseInsensitive))
+            if (!pending.timeoutReported && pending.echoId.isEmpty() && pending.ackId.isEmpty())
             {
-                channels.push_back(pending.channel);
+                if (nonces)
+                    (*nonces)[pending.channel.toLower()].append(pending.nonce);
+                if (!channels.contains(pending.channel, Qt::CaseInsensitive))
+                    channels.push_back(pending.channel);
             }
         }
         this->pending_.clear();

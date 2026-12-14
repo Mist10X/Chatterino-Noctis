@@ -39,6 +39,7 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/ChatSendTracker.hpp"
 #include "providers/twitch/TwitchCommon.hpp"
 #include "providers/twitch/TwitchHelpers.hpp"
 #include "singletons/Settings.hpp"
@@ -205,15 +206,16 @@ QString makePrivmsg(const QString &channelName, const QString &message,
            QStringLiteral(" :") + message;
 }
 
-void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
-                      const QString &message, const QString &replyParentId = {})
+bool sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
+                      const QString &message, const QString &replyParentId = {},
+                      ChatSendTransport transport = ChatSendTransport::Helix)
 {
     auto broadcasterID = channel->roomId();
     if (broadcasterID.isEmpty())
     {
         channel->addSystemMessage(
             "Sending messages in this channel isn't possible.");
-        return;
+        return false;
     }
 
     const auto account = getApp()->getAccounts()->twitch.getCurrent();
@@ -221,10 +223,10 @@ void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
         account->getOAuthToken().isEmpty())
     {
         channel->addSystemMessage(uiText("Your message was not sent."));
-        return;
+        return false;
     }
     const auto sender = account->getUserId();
-    channel->watchChatDelivery(sender);
+    const auto ticket = channel->watchChatDelivery(sender, transport);
     getHelix()->sendChatMessage(
         {
             .broadcasterID = broadcasterID,
@@ -234,7 +236,7 @@ void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
             .clientId = account->getOAuthClient(),
             .oauthToken = account->getOAuthToken(),
         },
-        [weak = std::weak_ptr(channel), sender](const auto &res) {
+        [weak = std::weak_ptr(channel), sender, ticket](const auto &res) {
             auto chan = weak.lock();
             if (!chan)
             {
@@ -243,10 +245,11 @@ void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
 
             if (res.isSent)
             {
-                chan->confirmChatDelivery(sender, res.id);
+                chan->confirmChatDelivery(sender, res.id, {}, ticket);
                 return;
             }
 
+            chan->failChatDelivery(ticket, true);
             if (res.dropReason)
             {
                 if (isWarningAcknowledgeNotice(res.dropReason->message))
@@ -264,7 +267,7 @@ void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
                 chan->addSystemMessage(uiText("Your message was not sent."));
             }
         },
-        [weak = std::weak_ptr(channel)](auto error, auto message) {
+        [weak = std::weak_ptr(channel), ticket](auto error, auto message) {
             auto chan = weak.lock();
             if (!chan)
             {
@@ -277,6 +280,8 @@ void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
             }
 
             using Error = decltype(error);
+            chan->failChatDelivery(ticket, error != Error::DeliveryUnknown &&
+                                              error != Error::Unknown);
 
             auto errorMessage = [&]() -> QString {
                 switch (error)
@@ -310,6 +315,7 @@ void sendHelixMessage(const std::shared_ptr<TwitchChannel> &channel,
 
             chan->addSystemMessage(errorMessage);
         });
+    return true;
 }
 
 }  // namespace
@@ -365,13 +371,14 @@ TwitchIrcServer::TwitchIrcServer()
             return;
         }
         const auto now = IrcWriteRecovery::Clock::now();
-        const auto expired = this->writeRecovery_.takeExpiredUnconfirmedChannels(now);
+        IrcWriteRecovery::Nonces nonces;
+        const auto expired = this->writeRecovery_.takeExpiredUnconfirmedChannels(now, &nonces);
         if (!expired.isEmpty())
         {
             // Missing an ACK/nonce is not proof that the socket is dead. The
             // independent IRC heartbeat and socket failure still reconnect it.
             this->writeConnection_->logEvent(QStringLiteral("delivery confirmation timed out; keeping current connection"));
-            this->notifyUnconfirmedChannels(expired);
+            this->notifyUnconfirmedChannels(expired, nonces);
         }
         this->writeRecovery_.pruneConfirmed(now);
         if (!this->writeRecovery_.hasPending())
@@ -879,7 +886,7 @@ void TwitchIrcServer::observeLiveChatDelivery(Communi::IrcPrivateMessage *messag
     auto channel = this->getChannelOrEmpty(name);
     if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
     {
-        twitch->observeChatDelivery(sender, id);
+        twitch->observeChatDelivery(sender, id, nonce);
     }
 }
 
@@ -1481,7 +1488,7 @@ void TwitchIrcServer::onMessageSendRequested(
         sent = this->prepareToSend(channel);
         if (sent)
         {
-            sendHelixMessage(channel, message);
+            sent = sendHelixMessage(channel, message);
         }
     }
     else
@@ -1499,7 +1506,7 @@ void TwitchIrcServer::onReplySendRequested(
         sent = this->prepareToSend(channel);
         if (sent)
         {
-            sendHelixMessage(channel, message, replyId);
+            sent = sendHelixMessage(channel, message, replyId);
         }
     }
     else
@@ -2007,20 +2014,29 @@ void TwitchIrcServer::createWriteConnection()
             const auto name = target.mid(1);
             const auto id = message->tag("id").toString();
             const auto notice = message->tag("msg-id").toString();
-            if (command == "USERSTATE" && !id.isEmpty() &&
-                this->writeRecovery_.noteResponse(name, id))
+            QString nonce;
+            if (command == "USERSTATE" && !id.isEmpty())
             {
-                auto channel = this->getChannelOrEmpty(name);
-                if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+                this->writeRecovery_.noteResponse(name, id, &nonce);
+                if (!nonce.isEmpty())
                 {
-                    twitch->confirmChatDelivery(account->getUserId(), id);
+                    auto channel = this->getChannelOrEmpty(name);
+                    if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+                        twitch->confirmChatDelivery(account->getUserId(), id, nonce);
                 }
             }
             else if (command == "NOTICE" &&
                      (notice.startsWith("msg_") ||
                       notice == "automod_rejected"))
             {
-                this->writeRecovery_.noteResponse(name);
+                bool unique = false;
+                this->writeRecovery_.noteResponse(name, {}, &nonce, &unique);
+                if (!nonce.isEmpty())
+                {
+                    auto channel = this->getChannelOrEmpty(name);
+                    if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+                        twitch->rejectChatDelivery(nonce, unique);
+                }
             }
             if (!this->writeRecovery_.hasPending())
             {
@@ -2176,8 +2192,8 @@ bool TwitchIrcServer::trySendChatMessage(
             {
                 if (!this->prepareToSend(channel))
                     return false;
-                sendHelixMessage(channel, message, replyId);
-                return true;
+                return sendHelixMessage(channel, message, replyId,
+                                        ChatSendTransport::Backup);
             }
         }
         // Without a verified backup, a slow PONG alone must not disable
@@ -2200,12 +2216,11 @@ bool TwitchIrcServer::trySendChatMessage(
     }
     tags = makeIrcTags(tags);
     const auto nonce = tags.front().mid(QStringLiteral("client-nonce=").size());
-    channel->watchChatDelivery(
-        getApp()->getAccounts()->twitch.getCurrent()->getUserId());
+    const auto ticket = channel->watchChatDelivery(uid, ChatSendTransport::Irc, nonce);
     if (!this->trySendRawMessage(makePrivmsg(channel->getName(), message, tags)))
     {
-        channel->addSystemMessage(uiText(
-            "Message delivery to Twitch could not be confirmed. No automatic resend."));
+        channel->failChatDelivery(ticket, false);
+        channel->reportUnconfirmed({nonce});
         return false;
     }
     this->writeRecovery_.noteWrite(channel->getName(),
@@ -2220,20 +2235,19 @@ bool TwitchIrcServer::trySendChatMessage(
 void TwitchIrcServer::reportUnconfirmedWrites()
 {
     this->writeConfirmationWatchdog_.stop();
-    this->notifyUnconfirmedChannels(this->writeRecovery_.takeUnconfirmedChannels());
+    IrcWriteRecovery::Nonces nonces;
+    const auto channels = this->writeRecovery_.takeUnconfirmedChannels(&nonces);
+    this->notifyUnconfirmedChannels(channels, nonces);
 }
 
-void TwitchIrcServer::notifyUnconfirmedChannels(const QStringList &channels)
+void TwitchIrcServer::notifyUnconfirmedChannels(
+    const QStringList &channels, const IrcWriteRecovery::Nonces &nonces)
 {
     for (const auto &name : channels)
     {
         auto channel = this->getChannelOrEmpty(name);
-        if (channel && !channel->isEmpty())
-        {
-            channel->addSystemMessage(uiText(
-                "Message delivery to Twitch could not be confirmed. "
-                "No automatic resend."));
-        }
+        if (auto *twitch = dynamic_cast<TwitchChannel *>(channel.get()))
+            twitch->reportUnconfirmed(nonces.value(name.toLower()));
     }
 }
 

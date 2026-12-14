@@ -97,13 +97,8 @@ private:
 
     void loadCache();
     void requestCatalog(bool useEtag = true);
-    bool saveCache(const QByteArray &payload) const;
-    void saveMetadata() const;
     void loadChannelCache(const QString &login);
     void requestChannel(const QString &login, bool useEtag);
-    bool saveChannelCache(const QString &login,
-                          const QByteArray &payload) const;
-    void saveChannelMetadata(const QString &login) const;
     ChannelState *channelState(const QString &channelLogin);
     const ChannelState *channelState(const QString &channelLogin) const;
     static QString normalizeLogin(const QString &channelLogin);

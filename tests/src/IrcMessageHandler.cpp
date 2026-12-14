@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/IrcMessageHandler.hpp"
+#include "providers/twitch/FunReplyVariables.hpp"
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/eventsub/Connection.hpp"
 #include "twitch-eventsub-ws/messages/metadata.hpp"
@@ -1515,6 +1516,22 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
                                 "Thanks returningviewer", "Thanks giftmod for 7 gifts"}));
 }
 
+TEST(IrcMessageHandler, FunRollsAreIndependentAndOnlyExpandTheirOwnTokens)
+{
+    int draws = 0;
+    const auto pick = [&](int limit) { return draws++ % limit; };
+    EXPECT_EQ(funreply::render("{user} {slots:🍒|🍋} {pick:one|two words} {game}", pick),
+              "{user} [ 🍒 | 🍋 | 🍒 ] two words {game}");
+    EXPECT_EQ(draws, 4);
+    EXPECT_EQ(funreply::render("{dice} {dice} {random:-5:5}", pick), "5 6 1");
+    EXPECT_EQ(funreply::render("{random:-4:4}", [](int n){ return n - 1; }), "4");
+    EXPECT_EQ(funreply::render("{slots}", [](int){ return 0; }), "[ 🍒 | 🍒 | 🍒 ]");
+    EXPECT_EQ(funreply::expand("{random:9:9} {random_user} {target}"), "9 {random_user} {target}");
+    for (const auto *invalid : {"{pick:one}", "{slots:a||b}", "{dice:4}", "{random:2:1}",
+                                "{random:a:3}", "{random:0:99999999999}", "{slots:{user}|A}", "{pick:a|b"})
+        EXPECT_TRUE(funreply::expand(invalid).isEmpty()) << invalid;
+}
+
 TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
@@ -1539,6 +1556,9 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     policy.allowed = {"1000"};
     policy.minimumCooldown = 0;
     policy.source = "return function(text,rules) for i=1,#rules do if text==rules[i].triggers[1] then return i end end end";
+    auto confirmedRoom = std::make_shared<TwitchChannel>("example");
+    TwitchChannelTestAccess::setRoomId(*confirmedRoom, "11148817");
+    app.twitch.mockChannels["example"] = confirmedRoom;
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "1000",
         {"example", "another"}, "example", 1, "fixture answer", true, 0);
     QFile variedRules(QDir(app.getPaths().settingsDirectory)
@@ -1553,6 +1573,10 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
          "userCooldown":10,"reply":"{user} -> {target}"},
         {"channel":"example","triggers":["!test"],"funCooldown":0,
          "userCooldown":0,"reply":"fun {user}"},
+        {"channel":"example","triggers":["!spin"],"exact":true,"funCooldown":0,
+         "userCooldown":0,"reply":"{user} {slots:🍒|🍒} {random:7:7}"},
+        {"channel":"example","triggers":["!loop"],"exact":true,"funCooldown":0,
+         "userCooldown":0,"reply":"!spin"},
         {"channel":"example","triggers":["!ordinary"],"exact":true,"reply":"regular"},
         {"channel":"example","triggers":["@fixturemod hi"],
          "reply":"delayed answer","delaySeconds":1}]})"), 0);
@@ -1605,6 +1629,20 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
                 EXPECT_EQ(reply->toPlainText(), "{user} test {target}");
                 EXPECT_EQ(pause->value(), 12);
                 EXPECT_EQ(personal->value(), 34);
+                tabs->setCurrentIndex(1);
+                auto *livePause = dialog->findChild<QCheckBox *>("PauseFunLive");
+                ASSERT_TRUE(livePause && livePause->isVisible() && livePause->isEnabled());
+                EXPECT_FALSE(livePause->isChecked());
+                livePause->click();
+                EXPECT_TRUE(livePause->isChecked());
+                tabs->setCurrentIndex(0);
+                EXPECT_FALSE(livePause->isChecked());
+                tabs->setCurrentIndex(1);
+                EXPECT_TRUE(livePause->isChecked());
+                livePause->click();
+                EXPECT_FALSE(livePause->isChecked());
+                livePause->click();
+                EXPECT_TRUE(livePause->isChecked());
             }
             else
                 ADD_FAILURE() << "Missing custom command controls";
@@ -1613,6 +1651,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     });
     module->open(nullptr);
     EXPECT_TRUE(correctTabs);
+    ModeratorAutoRepliesTestAccess::reloadRules(*module);
 
     auto channel = std::make_shared<TwitchChannel>("example");
     TwitchChannelTestAccess::setMod(*channel, true);
@@ -1627,12 +1666,13 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
         }));
     auto incoming = [&](const QByteArray &id, bool live, const QByteArray &badges = "",
                         const QByteArray &text = "question for the fixture",
-                        const QByteArray &extraTags = "") {
+                        const QByteArray &extraTags = "", bool own = false) {
+        const QByteArray login = own ? "fixturemod" : "viewer";
+        const QByteArray identity = own ? "1000;display-name=FixtureMod" : "2000;display-name=VieWer";
         const auto data = "@id=" + id + ";tmi-sent-ts=1790452460376;room-id=11148817;"
-            "user-id=2000;display-name=VieWer;badges=" + badges +
+            "user-id=" + identity + ";badges=" + badges +
             ";badge-info=;flags=;user-type=;emotes=" + extraTags +
-             " :viewer!viewer@viewer.tmi.twitch.tv "
-            "PRIVMSG #example :" + text;
+            " :" + login + "!" + login + "@" + login + ".tmi.twitch.tv PRIVMSG #example :" + text;
         std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
         auto *priv = dynamic_cast<Communi::IrcPrivateMessage *>(message.get());
         ASSERT_NE(priv, nullptr);
@@ -1731,11 +1771,35 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
         EXPECT_EQ(sends, 3);
         QThread::msleep(1100);  // Public account-wide rate limit
     }
+    incoming("own-history", false, "moderator/1", "!spin", "", true);
+    incoming("own-normal", true, "moderator/1", "!ordinary", "", true);
+    incoming("own-loop", true, "moderator/1", "!loop", "", true);
+    incoming("own-count", true, "moderator/1", "!spin 5", "", true);
+    EXPECT_EQ(plain.size(), 5);
+    incoming("own-spin", true, "moderator/1", "!spin", "", true);
+    ASSERT_EQ(plain.size(), 6);
+    EXPECT_EQ(plain.back(), "FixtureMod [ 🍒 | 🍒 | 🍒 ] 7");
+    QThread::msleep(1100);
+    incoming("own-spin", true, "moderator/1", "!spin", "", true);
+    EXPECT_EQ(plain.size(), 6);
+    TwitchChannelTestAccess::setLiveFlag(*channel, true);
+    ASSERT_TRUE(channel->isLive());
+    incoming("paused-fun", true, "moderator/1", "!spin", "", true);
+    EXPECT_EQ(plain.size(), 6);
+    TwitchChannelTestAccess::setLiveFlag(*channel, false);
+    ASSERT_FALSE(channel->isLive());
+    incoming("resumed-fun", true, "moderator/1", "!spin", "", true);
+    ASSERT_EQ(plain.size(), 7);
+    EXPECT_EQ(plain.back(), "FixtureMod [ 🍒 | 🍒 | 🍒 ] 7");
+    plain.removeLast();
+    QThread::msleep(1100);
     incoming("lose-role-while-pending", true, "", "hi", parentTags);
     TwitchChannelTestAccess::setMod(*channel, false);
     incoming("role-lost", true);
     incoming("fun-role-lost", true, "moderator/1", "!test");
-    EXPECT_EQ(plain.size(), 5);
+    incoming("own-role-lost", true, "", "!spin", "", true);
+    EXPECT_FALSE(channel->isMod());
+    EXPECT_EQ(plain.size(), 6);
     QTimer::singleShot(1200, &delayed, &QEventLoop::quit);
     delayed.exec();
     EXPECT_EQ(sends, 3);
