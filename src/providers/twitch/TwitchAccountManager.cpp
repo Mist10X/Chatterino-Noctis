@@ -4,6 +4,8 @@
 
 #include "providers/twitch/TwitchAccountManager.hpp"
 
+#include "providers/twitch/AutoReplyFollowage.hpp"
+
 #include "Application.hpp"
 #include "common/Args.hpp"
 #include "common/Common.hpp"
@@ -83,6 +85,10 @@ void checkMissingScopes(const std::shared_ptr<TwitchAccount> &account)
                 canSendChat |= scope.toString() == QStringLiteral("user:write:chat");
             }
             account->setHelixChatWriteScope(canSendChat);
+            if (app->getAccounts()->twitch.getCurrent() == account)
+            {
+                autoreply::rememberFollowageScopes(account, scopes);
+            }
 
             const auto login = json["login"_L1].toString();
             if (!login.isEmpty() &&

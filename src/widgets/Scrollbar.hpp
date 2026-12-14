@@ -13,6 +13,8 @@
 #include <QPropertyAnimation>
 #include <QWidget>
 
+class QPainter;
+
 namespace chatterino {
 
 class ChannelView;
@@ -70,6 +72,8 @@ public:
     void setHideHighlights(bool hideHighlights);
 
     bool shouldShowHighlights() const;
+    void paintHighlights(QPainter &painter, const QRect &area,
+                         bool compact = false) const;
 
     bool shouldHandleMouseEvents() const;
 

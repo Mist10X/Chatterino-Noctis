@@ -4,6 +4,8 @@
 
 #include "providers/twitch/TwitchAccount.hpp"
 
+#include "providers/twitch/AutoReplyFollowage.hpp"
+
 #include "Application.hpp"
 #include "common/Channel.hpp"
 #include "common/network/NetworkResult.hpp"
@@ -119,6 +121,7 @@ bool TwitchAccount::setOAuthClient(const QString &newClientID)
         return false;
     }
 
+    autoreply::forgetFollowageScopes(this);
     this->oauthClient_ = newClientID;
     this->helixChatWriteScope_ = false;
 
@@ -132,6 +135,7 @@ bool TwitchAccount::setOAuthToken(const QString &newOAuthToken)
         return false;
     }
 
+    autoreply::forgetFollowageScopes(this);
     this->oauthToken_ = newOAuthToken;
     this->helixChatWriteScope_ = false;
 

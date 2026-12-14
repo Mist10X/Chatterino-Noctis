@@ -558,11 +558,18 @@ void NetworkTask::finished()
         const auto credential = noctis::publicServerCredential();
         if (status != 0)
             publicDirectRoutes.reached(this->publicDirectKey_, this->publicDirectGeneration_);
-        if (status == 0 && (this->publicDirectProbeTimeout_ ||
-            noctis::directTransportUnavailable(status, this->reply_->error())))
+        const bool lostTransport = status == 0 && (this->publicDirectProbeTimeout_ ||
+            noctis::directTransportUnavailable(status, this->reply_->error()));
+        const bool mediaGatewayError = this->data_->requestType == NetworkRequestType::Get &&
+            noctis::seventvMediaGatewayUnavailable(this->data_->request.url(), status,
+                                                  this->reply_->hasRawHeader("Retry-After"));
+        if (lostTransport || mediaGatewayError)
         {
-            publicDirectRoutes.failed(this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
-                                      this->publicDirectGeneration_);
+            if (lostTransport)
+            {
+                publicDirectRoutes.failed(this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
+                                          this->publicDirectGeneration_);
+            }
             if (!credential && !this->publicDirectGeneration_ &&
                 noctis::publicServerLeasePending() &&
                 (!this->data_->deadline || this->data_->deadline->remainingTime() > 3500))

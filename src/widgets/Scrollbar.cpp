@@ -67,6 +67,10 @@ Scrollbar::Scrollbar(size_t messagesLimit, ChannelView *parent)
     getSettings()->hideScrollbarHighlights.connect(
         [this](bool newValue) {
             this->settingHideHighlights = newValue;
+            if (auto *parent = this->parentWidget(); parent && this->isHidden())
+            {
+                parent->update(this->geometry());
+            }
             this->update();
         },
         this->signalHolder);
@@ -367,10 +371,6 @@ void Scrollbar::paintEvent(QPaintEvent *)
     QPainter painter(this);
     painter.fillRect(this->rect(), this->theme->scrollbars.background);
 
-    bool enableRedeemedHighlights = getSettings()->enableRedeemedHighlight;
-    bool enableFirstMessageHighlights =
-        getSettings()->enableFirstMessageHighlight;
-
     if (this->shouldShowThumb())
     {
         this->thumbRect_.setX(xOffset);
@@ -387,54 +387,56 @@ void Scrollbar::paintEvent(QPaintEvent *)
         }
     }
 
-    if (this->shouldShowHighlights() && !this->highlights_.empty())
+    this->paintHighlights(painter, this->rect());
+}
+
+void Scrollbar::paintHighlights(QPainter &painter, const QRect &area,
+                                bool compact) const
+{
+    if (!this->shouldShowHighlights() || this->highlights_.empty())
     {
-        size_t nHighlights = this->highlights_.size();
-        int w = this->width();
-        float dY = static_cast<float>(this->height()) /
-                   static_cast<float>(nHighlights);
-        int highlightHeight =
-            static_cast<int>(std::ceil(std::max(this->scale() * 2.0F, dY)));
+        return;
+    }
 
-        for (size_t i = 0; i < nHighlights; i++)
+    const bool enableRedeemedHighlights = getSettings()->enableRedeemedHighlight;
+    const bool enableFirstMessageHighlights = getSettings()->enableFirstMessageHighlight;
+    const auto count = this->highlights_.size();
+    const float step = float(area.height()) / float(count);
+    const int markerHeight = compact
+        ? std::max(1, qRound(std::min(step, 8.0F * this->scale())))
+        : static_cast<int>(std::ceil(std::max(this->scale() * 2.0F, step)));
+    const int markerWidth = std::max(1, area.width() / 4);
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto &highlight = this->highlights_[i];
+        if (highlight.isNull() ||
+            (highlight.isRedeemedHighlight() && !enableRedeemedHighlights) ||
+            (highlight.isFirstMessageHighlight() && !enableFirstMessageHighlights))
         {
-            const auto &highlight = this->highlights_[i];
+            continue;
+        }
 
-            if (highlight.isNull())
-            {
-                continue;
-            }
+        auto color = highlight.getColor();
+        color.setAlpha(255);
+        const int offset = compact
+            ? qRound(step * (float(i) + 0.5F) - float(markerHeight) / 2.0F)
+            : static_cast<int>(step * float(i));
+        const int y = area.top() + offset;
 
-            if (highlight.isRedeemedHighlight() && !enableRedeemedHighlights)
-            {
-                continue;
-            }
-
-            if (highlight.isFirstMessageHighlight() &&
-                !enableFirstMessageHighlights)
-            {
-                continue;
-            }
-
-            QColor color = highlight.getColor();
-            color.setAlpha(255);
-
-            int y = static_cast<int>(dY * static_cast<float>(i));
-            switch (highlight.getStyle())
-            {
-                case ScrollbarHighlight::Default: {
-                    painter.fillRect(w / 8 * 3, y, w / 4, highlightHeight,
-                                     color);
-                }
+        switch (highlight.getStyle())
+        {
+            case ScrollbarHighlight::Default: {
+                const int x = compact ? area.right() - markerWidth + 1
+                                      : area.left() + area.width() / 8 * 3;
+                painter.fillRect(x, y, markerWidth, markerHeight, color);
                 break;
-
-                case ScrollbarHighlight::Line: {
-                    painter.fillRect(0, y, w, 1, color);
-                }
-                break;
-
-                case ScrollbarHighlight::None:;
             }
+            case ScrollbarHighlight::Line:
+                painter.fillRect(area.left(), y, area.width(), 1, color);
+                break;
+            case ScrollbarHighlight::None:
+                break;
         }
     }
 }

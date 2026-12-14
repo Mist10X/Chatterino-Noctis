@@ -1,4 +1,6 @@
 #include "providers/twitch/ModeratorAutoReplies.hpp"
+
+#include "providers/twitch/AutoReplyFollowage.hpp"
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
@@ -982,25 +984,31 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         const auto name = channel.getName();
         const auto revision = s.policy->revision;
         const auto weak = std::weak_ptr<Channel>(channel.sharedFromThis());
-        s.repeatBatch.start(invocation->count, [this, weak, uid, room, name, invocation, original, output, revision, findRepeat] {
-            if (isAppAboutToQuit()) return false;
-            auto &state = *impl_;
-            const auto live = std::dynamic_pointer_cast<TwitchChannel>(weak.lock());
-            if (!live || !state.enabled || state.account != uid || currentId() != uid ||
-                live->roomId() != room || !state.permittedChannel(*live) || !state.policy ||
-                state.policy->revision != revision) return false;
-            const auto *configured = findRepeat(state, name, *invocation);
-            if (!configured || configured->reply != original) return false;
-            if (original.contains(u'{') && !state.expand(*live, original))
-                return false;
-            const auto &restriction = live->ownRestrictionOf(uid);
-            using Restriction = TwitchChannel::OwnRestriction::Kind;
-            if (restriction.kind == Restriction::Banned || (restriction.kind == Restriction::TimedOut &&
-                restriction.until > QDateTime::currentDateTimeUtc())) return false;
-            bool sent = false;
-            live->sendMessageSignal.invoke(output, sent);
-            return sent;
-        });
+        autoreply::resolveFollowage(channel, sender, std::move(output),
+            [this, weak, guard = s.replyDelay.guard(), uid, room, name, invocation, original, revision, findRepeat](QString output) {
+                if (guard.expired() || isAppAboutToQuit() || !moderator::validReply(output) ||
+                    !repeatcommand::validOutput(output) || impl_->repeatBatch.active())
+                    return;
+                impl_->repeatBatch.start(invocation->count, [this, weak, uid, room, name, invocation, original, output, revision, findRepeat] {
+                    if (isAppAboutToQuit()) return false;
+                    auto &state = *impl_;
+                    const auto live = std::dynamic_pointer_cast<TwitchChannel>(weak.lock());
+                    if (!live || !state.enabled || state.account != uid || currentId() != uid ||
+                        live->roomId() != room || !state.permittedChannel(*live) || !state.policy ||
+                        state.policy->revision != revision) return false;
+                    const auto *configured = findRepeat(state, name, *invocation);
+                    if (!configured || configured->reply != original) return false;
+                    if (original.contains(u'{') && !state.expand(*live, original))
+                        return false;
+                    const auto &restriction = live->ownRestrictionOf(uid);
+                    using Restriction = TwitchChannel::OwnRestriction::Kind;
+                    if (restriction.kind == Restriction::Banned || (restriction.kind == Restriction::TimedOut &&
+                        restriction.until > QDateTime::currentDateTimeUtc())) return false;
+                    bool sent = false;
+                    live->sendMessageSignal.invoke(output, sent);
+                    return sent;
+                });
+            });
         return;
     }
     const bool allowRegular = !own && moderator::acceptsRole(s.senderRoles, moderator::senderRole(tags));
@@ -1056,14 +1064,11 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     if (fresh(last, 1000 * pause) || s.userCooldowns.active(userKey))
         return;
     const auto author = twitchmention::casedLogin(login, tags.getOrEmpty("display-name"));
-    const auto dispatch = [this, id, author, targetLogin, key, pause, roomKey, userKey, personal](
+    const auto dispatch = [this, id, sender, author, targetLogin, key, pause, roomKey, userKey, personal](
                               TwitchChannel &channel, const Rule &rule,
                               const QStringList &participants) {
         auto &s = *impl_;
         if (rule.funCooldown >= 0 && s.funPaused(channel)) return;
-        auto &last = s.lastReplies[key];
-        auto &channelSend = s.lastChannelSend[roomKey];
-        auto &global = s.lastAccountReply[s.account];
         bool standalone = false;
         auto reply = replyvariants::choose(rule.reply, rule.replyVariants,
             [&](const QString &text) {
@@ -1090,52 +1095,75 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
         }
         if (!moderatorextension::claimReplyEvent(channel.roomId(),id))
             return;
-        const auto send = [reply = std::move(reply), id,
-                           plain = standalone || s.mentionAuthor](TwitchChannel &target) {
-            if (plain)
-                target.sendMessage(reply);
-            else
-                target.sendReply(reply, id);
-        };
-        if (rule.delaySeconds == 0)
-        {
-            last.start();
-            channelSend.start();
-            s.userCooldowns.start(userKey, personal);
-            global.start();
-            send(channel);
-            return;
-        }
-
-        s.replyDelay.schedule(rule.delaySeconds,
-            [this, weak = channel.weakFromThis(), uid = s.account,
-             room = channel.roomId(), send, key, pause, roomKey, userKey, personal, fun = rule.funCooldown >= 0] {
-                if (isAppAboutToQuit())
+        autoreply::resolveFollowage(channel, sender, std::move(reply),
+            [this, id, weak = channel.weakFromThis(), guard = s.replyDelay.guard(),
+             uid = s.account, room = channel.roomId(), delay = rule.delaySeconds,
+             fun = rule.funCooldown >= 0, plain = standalone || s.mentionAuthor,
+             key, pause, roomKey, userKey, personal](QString reply) {
+                if (guard.expired() || isAppAboutToQuit() || !moderator::validReply(reply) ||
+                    (fun && !repeatcommand::validOutput(reply)))
                     return;
-                auto &state = *impl_;
+                auto &s = *impl_;
                 const auto live = weak.lock();
-                if (!state.enabled || state.account != uid || !live ||
-                    live->roomId() != room || !state.permittedChannel(*live) ||
-                    (fun && state.funPaused(*live)))
+                if (!s.enabled || s.account != uid || !live || live->roomId() != room ||
+                    !s.permittedChannel(*live) || (fun && s.funPaused(*live)))
                     return;
-                const auto &restriction = live->ownRestrictionOf(uid);
+                auto &last = s.lastReplies[key];
+                auto &global = s.lastAccountReply[uid];
+                auto &channelSend = s.lastChannelSend[roomKey];
+                if (fresh(last, 1000 * pause) || s.userCooldowns.active(userKey) ||
+                    fresh(channelSend, 1000 * s.policy->minimumCooldown) || fresh(global, 1000))
+                    return;
+                const auto &limit = live->ownRestrictionOf(uid);
                 using Kind = TwitchChannel::OwnRestriction::Kind;
-                if (restriction.kind == Kind::Banned ||
-                    (restriction.kind == Kind::TimedOut &&
-                     restriction.until > QDateTime::currentDateTimeUtc()))
+                if (limit.kind == Kind::Banned ||
+                    (limit.kind == Kind::TimedOut && limit.until > QDateTime::currentDateTimeUtc()))
                     return;
-                auto &last = state.lastReplies[key];
-                auto &global = state.lastAccountReply[uid];
-                auto &channelSend = state.lastChannelSend[roomKey];
-                if (fresh(last, 1000 * pause) || state.userCooldowns.active(userKey) ||
-                    fresh(channelSend, 1000 * state.policy->minimumCooldown) ||
-                    fresh(global, 1000))
+                const auto send = [reply = std::move(reply), id, plain](TwitchChannel &target) {
+                    if (plain)
+                        target.sendMessage(reply);
+                    else
+                        target.sendReply(reply, id);
+                };
+                if (delay == 0)
+                {
+                    last.start();
+                    channelSend.start();
+                    s.userCooldowns.start(userKey, personal);
+                    global.start();
+                    send(*live);
                     return;
-                last.start();
-                channelSend.start();
-                state.userCooldowns.start(userKey, personal);
-                global.start();
-                send(*live);
+                }
+
+                s.replyDelay.schedule(delay,
+                    [this, weak, uid, room, send, key, pause, roomKey, userKey, personal, fun] {
+                        if (isAppAboutToQuit())
+                            return;
+                        auto &state = *impl_;
+                        const auto live = weak.lock();
+                        if (!state.enabled || state.account != uid || !live ||
+                            live->roomId() != room || !state.permittedChannel(*live) ||
+                            (fun && state.funPaused(*live)))
+                            return;
+                        const auto &restriction = live->ownRestrictionOf(uid);
+                        using Kind = TwitchChannel::OwnRestriction::Kind;
+                        if (restriction.kind == Kind::Banned ||
+                            (restriction.kind == Kind::TimedOut &&
+                             restriction.until > QDateTime::currentDateTimeUtc()))
+                            return;
+                        auto &last = state.lastReplies[key];
+                        auto &global = state.lastAccountReply[uid];
+                        auto &channelSend = state.lastChannelSend[roomKey];
+                        if (fresh(last, 1000 * pause) || state.userCooldowns.active(userKey) ||
+                            fresh(channelSend, 1000 * state.policy->minimumCooldown) ||
+                            fresh(global, 1000))
+                            return;
+                        last.start();
+                        channelSend.start();
+                        state.userCooldowns.start(userKey, personal);
+                        global.start();
+                        send(*live);
+                    });
             });
     };
     if (!autoreply::needsParticipants(rule, targetLogin))
@@ -1380,7 +1408,7 @@ void ModeratorAutoReplies::open(QWidget *parent)
         triggerLabel->setText(uiText(matchMode->currentIndex() == 3 ? "Repeat commands" : "Question variants"));
     });
     fields->addWidget(textFields, 1);
-    auto *variables = new QLabel(uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"), editor);
+    auto *variables = new QLabel(uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}, {followage}"), editor);
     variables->setObjectName("SecondaryText");
     variables->setToolTip(uiText("Use {user} for the author and {random_user} for a random chatter."));
     variables->setTextFormat(Qt::PlainText);
@@ -1855,8 +1883,8 @@ void ModeratorAutoReplies::open(QWidget *parent)
             form->setRowVisible(pauses, funPage);
             add->setText(funPage ? uiText("Add command") : uiText("Add rule or group"));
             table->horizontalHeaderItem(0)->setText(funPage ? uiText("Command") : uiText("Rule or group"));
-            variables->setText(funPage ? uiText("{user} · {target} · {random_user}\n{slots} · {pick:A|B} · {random:1:100} · {dice}")
-                                       : uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}"));
+            variables->setText(funPage ? uiText("{user} · {target} · {random_user} · {followage}\n{slots} · {pick:A|B} · {random:1:100} · {dice}")
+                                       : uiText("Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}, {followage}"));
             variables->setToolTip(funPage ? uiText("Add <user> after the command to accept an optional @mention. All lines in a rule share one cooldown.")
                                           : uiText("Use {user} for the author and {random_user} for a random chatter."));
             loadChannel(tabs->currentIndex());

@@ -177,7 +177,10 @@ CreateEmoteResult createEmote(const QJsonObject &activeEmote,
         .tags = tags,
     });
 
-    return {emote, emoteId, emoteName, !emote.images.getImage1()->isEmpty()};
+    // A cached image can become empty after a download or decoding failure.
+    // Membership in the emote set only depends on the image metadata.
+    return {emote, emoteId, emoteName,
+            !emote.images.getImage1()->url().string.isEmpty()};
 }
 
 bool checkEmoteVisibility(const QJsonObject &emoteData,
@@ -284,8 +287,7 @@ void appendEmote(EmoteMap &emotes, const QJsonValue &activeEmoteJson,
     auto result = createEmote(activeEmote, emoteData, kind);
     if (!result.hasImages)
     {
-        // this shouldn't happen but if it does, it will crash,
-        // so we don't add the emote
+        // This entry has no image files supported by the client.
         qCDebug(chatterinoSeventv)
             << "Emote without images:" << activeEmote;
         return;

@@ -7,8 +7,10 @@
 #include "providers/seventv/SeventvPaintLookupQueue.hpp"
 #include "providers/seventv/SeventvPersonalEmotes.hpp"
 
+#include "common/network/SeventvRelayMedia.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "messages/Emote.hpp"
+#include "messages/Image.hpp"
 #include "providers/liveupdates/Diag.hpp"
 #include "providers/seventv/eventapi/Client.hpp"
 #include "providers/seventv/SeventvCacheWriter.hpp"
@@ -103,6 +105,48 @@ TEST(SeventvEventAPI, SnapshotDetectsOnlyActualMapChanges)
     const auto none = seventv::detail::diffEmotes(current,current);
     EXPECT_TRUE(none.added.empty());
     EXPECT_TRUE(none.removed.empty());
+}
+
+TEST(SeventvEventAPI, FailedImageDoesNotRemoveEmoteFromSnapshot)
+{
+    mock::BaseApplication app;
+    const QJsonObject file{{"name", "1x.webp"}, {"format", "WEBP"},
+                           {"width", 32}, {"height", 24}};
+    const QJsonObject host{{"url", "//cdn.7tv.app/emote/fixture-id"},
+                           {"files", QJsonArray{file}}};
+    const QJsonObject data{{"name", "scared"}, {"listed", true}, {"host", host}};
+    const QJsonArray rows{QJsonObject{{"name", "scared"}, {"id", "fixture-id"}, {"data", data}}};
+    constexpr auto kind = SeventvEmoteSetKind::Channel;
+    const auto previous = seventv::detail::parseEmotes(rows, kind);
+    ASSERT_EQ(previous.size(), 1u);
+    const auto image = previous.begin()->second->images.getImage1();
+    // Simulate an empty decode result on the shared image without fetching a CDN file.
+    chatterino::detail::assignFrames(image, {});
+    ASSERT_TRUE(QTest::qWaitFor([&] { return image->isEmpty(); }, 5000));
+
+    const auto refreshed = seventv::detail::parseEmotes(rows, kind);
+    ASSERT_EQ(refreshed.size(), 1u);
+    const auto changes = seventv::detail::diffEmotes(previous, refreshed);
+    EXPECT_TRUE(changes.added.empty());
+    EXPECT_TRUE(changes.removed.empty());
+    const auto removed = seventv::detail::diffEmotes(previous, {});
+    ASSERT_EQ(removed.removed.size(), 1u);
+}
+
+TEST(SeventvEventAPI, OnlyUnthrottledCdnGatewayErrorsCanUseMediaRelay)
+{
+    using noctis::seventvMediaGatewayUnavailable;
+    const QUrl cdn("https://cdn.7tv.app/emote/0123456789abcdef01234567/1x.webp");
+    for (const int status : {408, 502, 503, 504})
+    {
+        EXPECT_TRUE(seventvMediaGatewayUnavailable(cdn, status, false));
+        EXPECT_FALSE(seventvMediaGatewayUnavailable(cdn, status, true));
+    }
+    for (const int status : {200, 400, 401, 403, 404, 429})
+    {
+        EXPECT_FALSE(seventvMediaGatewayUnavailable(cdn, status, false));
+    }
+    EXPECT_FALSE(seventvMediaGatewayUnavailable(QUrl("https://7tv.io/v3/emote-sets/global"), 503, false));
 }
 
 TEST(SeventvPersonalSnapshot, ReloadsExistingSetAndRemovesOldEmotes)

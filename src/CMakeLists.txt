@@ -671,6 +671,8 @@ set(SOURCE_FILES
         providers/twitch/ReplyQuestionConflicts.hpp
         providers/twitch/TwitchAccount.cpp
         providers/twitch/TwitchAccount.hpp
+        providers/twitch/AutoReplyFollowage.cpp
+        providers/twitch/AutoReplyFollowage.hpp
         providers/twitch/TwitchAccountManager.cpp
         providers/twitch/TwitchAccountManager.hpp
         providers/twitch/TwitchBadge.cpp

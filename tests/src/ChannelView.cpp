@@ -24,6 +24,7 @@
 #include "widgets/buttons/Button.hpp"
 #include "widgets/Scrollbar.hpp"
 
+#include <QImage>
 #include <QJsonArray>
 #include <QTemporaryDir>
 
@@ -133,6 +134,39 @@ TEST(ChannelViewTest, HistoryFillPreservesOrderAndDeduplicatesAcrossCapacity)
     mixed.fillInMissingMessages({b, c});
     EXPECT_EQ(mixed.getMessageSnapshot(),
               (std::vector<MessagePtr>{a, c, nextDay, b}));
+}
+
+TEST(ChannelViewTest, FreshProfileShowsHighlightWhenChatFits)
+{
+    MockApplication app;
+    EXPECT_TRUE(app.settings.enableSelfHighlight);
+    EXPECT_FALSE(app.settings.hideScrollbarHighlights);
+    ChannelView view(nullptr);
+    view.resize(320, 180);
+    view.show();
+
+    auto channel = std::make_shared<Channel>(QStringLiteral("fixture"),
+                                             Channel::Type::None);
+    view.setChannel(channel);
+    MessageBuilder builder;
+    builder->flags.set(MessageFlag::Highlighted);
+    const QColor markerColor(208, 52, 92);
+    builder->highlightColor = std::make_shared<QColor>(markerColor);
+    channel->addMessage(builder.release(), MessageContext::Repost);
+
+    ASSERT_TRUE(view.scrollbar()->isHidden());
+    const auto marker = [&] {
+        QImage image(view.size(), QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        view.render(&image);
+        const QRect area = view.scrollbar()->geometry();
+        return image.pixelColor(area.right(), area.top() + area.height() / 2);
+    };
+    EXPECT_EQ(marker(), markerColor);
+    app.settings.hideScrollbarHighlights = true;
+    EXPECT_NE(marker(), markerColor);
+    app.settings.hideScrollbarHighlights = false;
+    EXPECT_EQ(marker(), markerColor);
 }
 
 TEST(ChannelViewTest, TabAlertsOnlyForLiveMessages)

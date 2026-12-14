@@ -109,6 +109,8 @@ inline void openGuide(QDialog &parent, const QFont &font)
     token(QStringLiteral("{random_user}"), uiText("A random participant, even if the command includes a tag."));
     paragraph(uiText("Use these in reply text. In a command pattern, <user> allows an optional @name. See Examples for both cases."));
     paragraph(uiText("Random picks include silent chatters and exclude the author and the sending account. If no one is eligible, that reply variant is skipped."));
+    token(QStringLiteral("{followage}"), uiText("The date the author followed this Twitch channel, in local time (DD.MM.YYYY). Requires permission to read that follow. If Twitch cannot provide it, the reply says the date is unavailable."));
+    sample(uiText("!followage\n@{user} · {followage}"));
     section(uiText("Random results • Fun commands"));
     token(QStringLiteral("{slots}"), uiText("Draw three symbols independently. Repeats are possible."));
     token(QStringLiteral("{slots:A|B|C}"), uiText("Use your own symbols or emote codes. Separate options with |."));

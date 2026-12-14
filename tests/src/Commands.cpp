@@ -19,6 +19,7 @@
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
 #include "messages/Message.hpp"
+#include "providers/twitch/AutoReplyFollowage.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
@@ -120,6 +121,72 @@ public:
 }  // namespace
 
 namespace chatterino {
+
+TEST(Commands, FollowageOnlyUsesAuthorizedLookupForTheAuthor)
+{
+    using namespace autoreply;
+
+    MockApplication app;
+    testing::NiceMock<mock::Helix> helix;
+    initializeHelix(&helix);
+    const auto language = activeUiLanguage();
+    const auto restore = qScopeGuard([language] { initializeUiLanguage(language); });
+    initializeUiLanguage("en");
+    auto &accounts = app.accounts.twitch;
+    const auto login = QStringLiteral("followage_sender");
+    const auto uid = QStringLiteral("731100");
+    const auto author = QStringLiteral("731101");
+    const auto otherRoom = QStringLiteral("731102");
+    auto account = std::make_shared<TwitchAccount>(login, "", "", uid);
+    accounts.accounts.append(account);
+    accounts.load();
+    accounts.currentUsername = login;
+    const auto live = accounts.getCurrent();
+    ASSERT_TRUE(live && !live->isAnon());
+    ASSERT_EQ(live->getUserId(), uid);
+
+    auto channel = std::make_shared<TwitchChannel>("followage_test_room");
+    TwitchChannelTestAccess::setRoomId(*channel, otherRoom);
+    auto render = [&](const QString &who, const QString &reply = "{followage}") {
+        QString result;
+        resolveFollowage(*channel, who, reply,
+                         [&](const QString &value) { result = value; });
+        return result;
+    };
+    EXPECT_CALL(helix, getChannelFollowers).Times(0);
+    EXPECT_CALL(helix, getFollowedChannel).Times(0);
+    EXPECT_EQ(render(author, "regular reply"), "regular reply");
+    EXPECT_EQ(render(author), unavailableFollowage());
+
+    rememberFollowageScopes(live, QJsonArray{"user:read:follows", "moderator:read:followers"});
+    EXPECT_EQ(render(author), unavailableFollowage());
+    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&helix));
+
+    EXPECT_CALL(helix, getFollowedChannel(uid, otherRoom, _, _, _))
+        .WillOnce([](const auto &, const auto &room, auto, auto done, auto) {
+            done(HelixFollowedChannel(QJsonObject{
+                {"broadcaster_id", room},
+                {"followed_at", QDateTime(QDate(2025, 3, 5), QTime(0, 15)).toUTC()
+                                    .toString(Qt::ISODate)}}));
+        });
+    EXPECT_EQ(render(uid, "@sender · {followage}"), QStringLiteral("@sender · 05.03.2025"));
+
+    TwitchChannelTestAccess::setRoomId(*channel, uid); // selected account owns this room
+    EXPECT_CALL(helix, getChannelFollowers(uid, author, _, _))
+        .WillOnce([](auto, auto, auto done, auto) {
+            done(HelixGetChannelFollowersResponse(QJsonObject{{"total", 0}, {"data", QJsonArray{}}}, true));
+        })
+        .WillOnce([](auto, auto, auto, auto fail) { fail("Forbidden"); });
+    EXPECT_EQ(render(author), "does not follow this channel");
+    EXPECT_EQ(render(author), unavailableFollowage());
+
+    forgetFollowageScopes(live.get());
+    EXPECT_EQ(render(author), unavailableFollowage());
+
+    const auto now = QDateTime::currentDateTimeUtc();
+    EXPECT_EQ(formatFollowage(now, now), now.toLocalTime().toString("dd.MM.yyyy"));
+    EXPECT_EQ(formatFollowage(now.addSecs(1), now), unavailableFollowage());
+}
 
 TEST(Commands, PhoneVerificationWhisperErrorIsLocalizedWithSettingsLink)
 {

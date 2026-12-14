@@ -122,6 +122,9 @@ QWidget *makePage(QWidget *parent, const QList<Rule> &rules,
     reply->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
     form->addWidget(new QLabel(uiText("Reply text"), editor));
     form->addWidget(reply);
+    auto *followageHint = new QLabel(uiText("Use {followage} for the date the command author followed the channel."), editor);
+    followageHint->setWordWrap(true);
+    form->addWidget(followageHint);
     form->addStretch(1);
     splitter->setChildrenCollapsible(false);
     splitter->setSizes({260, 540});

@@ -3148,6 +3148,13 @@ void ChannelView::paintEvent(QPaintEvent *event)
     // draw messages
     this->drawMessages(painter, event->region());
 
+    // In a short chat the scrollbar is hidden, but its marks are still useful.
+    if (this->context_ == Context::None && this->scrollBar_->isHidden() &&
+        event->region().intersects(this->scrollBar_->geometry()))
+    {
+        this->scrollBar_->paintHighlights(painter, this->scrollBar_->geometry(), true);
+    }
+
     // draw paused sign
     if (this->paused())
     {

@@ -19,4 +19,14 @@ inline QString seventvMediaRelayPath(const QUrl &url)
     return media.match(path).hasMatch() ? QStringLiteral("/media") + path : QString{};
 }
 
+// A gateway error can come from the direct network path. Try the approved
+// 7TV relay for these public files while honoring explicit Retry-After.
+inline bool seventvMediaGatewayUnavailable(const QUrl &url, int status,
+                                           bool retryAfter)
+{
+    return !retryAfter &&
+           (status == 408 || status == 502 || status == 503 || status == 504) &&
+           !seventvMediaRelayPath(url).isEmpty();
+}
+
 }  // namespace chatterino::noctis

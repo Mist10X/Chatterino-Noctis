@@ -1,4 +1,11 @@
 {
+  "follow date unavailable": "дата фоллова недоступна",
+  "does not follow this channel": "не фолловит этот канал",
+  "The date the author followed this Twitch channel, in local time (DD.MM.YYYY). Requires permission to read that follow. If Twitch cannot provide it, the reply says the date is unavailable.": "Дата начала фоллова автора на этом канале. Указывается по местному времени в формате ДД.ММ.ГГГГ. Для проверки нужны права Twitch. Если данных нет, в ответе появится «дата фоллова недоступна».",
+  "!followage\n@{user} · {followage}": "!followage\n@{user} · {followage}",
+  "Use {followage} for the date the command author followed the channel.": "{followage} подставляет дату, с которой автор команды фолловит канал.",
+  "Variables: {game}, {game_time}, {game_since}, {game_total}, {timer}, {followage}": "Переменные: {game}, {game_time}, {game_since}, {game_total}, {timer}, {followage}",
+  "{user} · {target} · {random_user} · {followage}\n{slots} · {pick:A|B} · {random:1:100} · {dice}": "{user} · {target} · {random_user} · {followage}\n{slots} · {pick:A|B} · {random:1:100} · {dice}",
   "Pause fun commands while live": "Пауза развлечений в эфире",
   "Delayed delivery to chat was confirmed.": "Доставка в чат подтверждена с задержкой.",
   "Your message arrived in chat after a delay.": "Ваше сообщение пришло в чат с задержкой.",

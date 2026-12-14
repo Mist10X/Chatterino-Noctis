@@ -3281,7 +3281,7 @@ void Helix::getFollowedChannel(
                       {u"broadcaster_id"_s, broadcasterID},
                   })
         .caller(caller)
-        .onSuccess([successCallback](auto result) {
+        .onSuccess([successCallback, failureCallback](auto result) {
             if (result.status() != 200)
             {
                 qCWarning(chatterinoTwitch)
@@ -3290,7 +3290,19 @@ void Helix::getFollowedChannel(
             }
 
             const auto response = result.parseJson();
-            const auto channel = response["data"_L1].toArray().at(0);
+            const auto data = response["data"_L1];
+            if (result.status() != 200 || !data.isArray())
+            {
+                failureCallback("Bad Twitch response");
+                return;
+            }
+            const auto channels = data.toArray();
+            if (channels.size() > 1 || (!channels.isEmpty() && !channels.at(0).isObject()))
+            {
+                failureCallback("Bad Twitch response");
+                return;
+            }
+            const auto channel = channels.at(0);
             if (channel.isObject())
             {
                 successCallback(HelixFollowedChannel(channel.toObject()));
