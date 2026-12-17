@@ -22,6 +22,7 @@
 #include "mocks/TwitchIrcServer.hpp"
 #include "providers/colors/ColorProvider.hpp"
 #include "providers/seventv/paints/LinearGradientPaint.hpp"
+#include "providers/seventv/paints/UrlPaint.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "singletons/Fonts.hpp"
@@ -240,6 +241,121 @@ TEST(PaintedNames, GrayscaleMaskAddsEdgeContrastWithoutNewBackgroundPixels)
         EXPECT_GT(boosted, 0);
         EXPECT_EQ(newPixels, 0);
     }
+}
+
+TEST(PaintedNames, DarkThemeLiftsValueWithoutWhiteningOrClipping)
+{
+    MockApplication app;
+    ASSERT_FALSE(app.theme.isLightTheme());
+    ASSERT_GE(QFontDatabase::addApplicationFont(":/fonts/NoctisMontserrat-Regular.ttf"), 0);
+    QFont font(QStringLiteral("Noctis Montserrat"), 16, QFont::DemiBold);
+    const auto sample = [&](QColor color, float dpr, bool card) {
+        LinearGradientPaint paint("fixture", "id", {}, {{0, color}, {1, color}}, false, 0, {});
+        return paint.getPixmap("Mist1X_X", font, Qt::white, {148, 34}, 1, dpr, card).toImage();
+    };
+    for (float dpr : {1.F, 1.25F, 1.5F})
+    {
+        for (bool card : {false, true})
+        {
+            const auto dark = sample(QColor(48, 0, 96), dpr, card);
+            const auto gold = sample(QColor(255, 215, 20), dpr, card);
+            int solid = 0, clear = 0;
+            for (int y = 0; y < dark.height(); ++y)
+            {
+                for (int x = 0; x < dark.width(); ++x)
+                {
+                    const auto a = dark.pixel(x, y), b = gold.pixel(x, y);
+                    ASSERT_EQ(qAlpha(a), qAlpha(b));
+                    if (!qAlpha(a))
+                    {
+                        ++clear;
+                        ASSERT_EQ(a, 0u);
+                    }
+                    if (qAlpha(a) != 255) continue;
+                    ++solid;
+                    ASSERT_EQ(b, qRgb(255, 215, 20));
+                    ASSERT_GT(qBlue(a), 96);
+                    ASSERT_LT(qBlue(a), 135);
+                    ASSERT_EQ(qGreen(a), 0);
+                    ASSERT_NEAR(qRed(a) * 2, qBlue(a), 1);
+                }
+            }
+            EXPECT_GT(solid, 12);
+            EXPECT_GT(clear, solid);
+        }
+    }
+}
+
+TEST(PaintedNames, OffsetShadowDoesNotRequireBlur)
+{
+    const QColor purple(35, 0, 74);
+    EXPECT_TRUE(PaintDropShadow(1, 1, 0, purple).isValid());
+    EXPECT_TRUE(PaintDropShadow(0, 0, 3, purple).isValid());
+    EXPECT_FALSE(PaintDropShadow(0, 0, 0, purple).isValid());
+    EXPECT_FALSE(PaintDropShadow(1, 1, -1, purple).isValid());
+}
+
+TEST(PaintedNames, OffsetShadowStaysBehindTheOriginalGlyphs)
+{
+    MockApplication app;
+    app.settings.displaySevenTVPaintShadows = true;
+    const QFont font(QStringLiteral("Noctis Montserrat"), 16, QFont::DemiBold);
+    const auto sample = [&](QColor shadow) {
+        LinearGradientPaint paint("fixture", "id", {}, {{0, Qt::red}, {1, Qt::red}},
+                                  false, 0, {{4, 0, 0, shadow}});
+        qreal margin = 0;
+        return paint.getPixmap("Mist1X_X", font, Qt::white, {148, 34}, 1, 1, true,
+                               &margin).toImage();
+    };
+    const auto plain = sample(Qt::transparent);
+    const auto shaded = sample(Qt::blue);
+    int peakShadow = 0;
+    for (int y = 0; y < plain.height(); ++y)
+    {
+        for (int x = 0; x < plain.width(); ++x)
+        {
+            const auto fg = plain.pixel(x, y);
+            const auto pixel = shaded.pixel(x, y);
+            if (qAlpha(fg) == 255)
+            {
+                ASSERT_EQ(pixel, fg);
+            }
+            if (!qAlpha(fg))
+            {
+                peakShadow = std::max(peakShadow, qAlpha(pixel));
+            }
+        }
+    }
+    EXPECT_GT(peakShadow, 0);
+    EXPECT_LT(peakShadow, 100);
+}
+
+TEST(PaintedNames, ImagePaintCoversAndCentersWithoutStretching)
+{
+    MockApplication app;
+    QPixmap frame(200, 40);
+    frame.fill(Qt::white);
+    {
+        QPainter painter(&frame);
+        painter.fillRect(50, 0, 100, 40, QColor(151, 0, 225));
+    }
+    UrlPaint paint("fixture", "id", Image::fromPixmap(frame), {});
+    for (const auto rect : {QRectF(0, 0, 60, 30), QRectF(0, 0, 190, 20)})
+    {
+        const auto brush = paint.asBrush(Qt::red, rect);
+        const auto mapped = brush.transform().mapRect(QRectF(frame.rect()));
+        EXPECT_EQ(mapped.center(), rect.center());
+        EXPECT_EQ(mapped.width(), 5 * mapped.height());
+        EXPECT_TRUE(mapped.contains(rect));
+        EXPECT_TRUE(mapped.width() == rect.width() || mapped.height() == rect.height());
+    }
+    QImage out(60, 30, QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter painter(&out);
+    painter.fillRect(out.rect(), paint.asBrush(Qt::red, out.rect()));
+    painter.end();
+    EXPECT_EQ(out.pixel(1, 15), qRgb(151, 0, 225));
+    EXPECT_EQ(out.pixel(58, 15), qRgb(151, 0, 225));
 }
 
 TEST(TextElement, ReplyPreviewFitsAvailableWidthAtEveryScale)

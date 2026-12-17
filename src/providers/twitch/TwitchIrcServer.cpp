@@ -486,8 +486,34 @@ void TwitchIrcServer::initialize()
                      this, &TwitchIrcServer::pollChannelPointsInBackground);
     this->channelPointsBackgroundTimer_.start();
     this->sevenTVSnapshotTimer_.setInterval(2000);
-    QObject::connect(&this->sevenTVSnapshotTimer_, &QTimer::timeout,
-                     this, &TwitchIrcServer::pollSevenTVSnapshots);
+    // Give visible splits first choice on alternate ticks. Keep the
+    // normal round-robin cursor independent so background tabs still advance.
+    QObject::connect(&this->sevenTVSnapshotTimer_, &QTimer::timeout, this,
+                     [this, preferVisible = false, lastVisible = QString{}]() mutable {
+        preferVisible = !preferVisible;
+        if (preferVisible && !isAppAboutToQuit() && !getApp()->isTest() &&
+            getSettings()->enableSevenTVChannelEmotes)
+        {
+            std::vector<std::shared_ptr<TwitchChannel>> due;
+            for (const auto &name : getApp()->getWindows()->getVisibleChannelNames())
+            {
+                auto chan = std::dynamic_pointer_cast<TwitchChannel>(this->getChannelOrEmpty(name));
+                if (chan && chan->isSevenTVSnapshotDue())
+                    due.push_back(std::move(chan));
+            }
+            if (!due.empty())
+            {
+                channelpoints::pollNextChannel(due, lastVisible,
+                    [](const auto &channel) { return channel->getName(); },
+                    [](const auto &channel) {
+                        channel->refreshSevenTVChannelEmotes(false, true);
+                        return true;
+                    });
+                return;
+            }
+        }
+        this->pollSevenTVSnapshots();
+    });
     this->sevenTVSnapshotTimer_.start();
     restoreWhispersWithBadges(this->whispersChannel);
     this->signalHolder.managedConnect(

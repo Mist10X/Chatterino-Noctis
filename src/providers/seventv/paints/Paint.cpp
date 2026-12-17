@@ -85,6 +85,34 @@ void featherClippedShadows(QPixmap &composite, const QPixmap &foreground,
     composite.setDevicePixelRatio(ratio);
 }
 
+// Give dark and midtone pixels more value without adding white. All channels
+// use the same gain, fading to unity when the strongest channel reaches alpha.
+void brightenPaint(QImage &glyphs)
+{
+    for (int y = 0; y < glyphs.height(); ++y)
+    {
+        auto *row = reinterpret_cast<QRgb *>(glyphs.scanLine(y));
+        for (int x = 0; x < glyphs.width(); ++x)
+        {
+            const QRgb pixel = row[x];
+            const int a = qAlpha(pixel);
+            const int peak = std::max({qRed(pixel), qGreen(pixel), qBlue(pixel)});
+            if (peak == 0 || peak >= a)
+            {
+                continue;
+            }
+
+            // Premultiplied RGB, fixed-point gain. At most +32/255 at mid-grey.
+            const int gain = 256 + (128 * (a - peak) + a / 2) / a;
+            const auto lift = [gain](int c) {
+                return (c * gain + 128) >> 8;
+            };
+            row[x] = qRgba(lift(qRed(pixel)), lift(qGreen(pixel)),
+                           lift(qBlue(pixel)), a);
+        }
+    }
+}
+
 // Only shape and coverage are shared across animation frames. The brush,
 // shadows and theme-colored colon are composed from their current inputs.
 struct GlyphMaskKey {
@@ -177,7 +205,7 @@ GlyphMask rasterizeGlyphMask(const GlyphMaskKey &key)
         for (int x = 0; x < glyphImage.width(); ++x)
         {
             const int a = qAlpha(row[x]);
-            const int coverage = a + (a * (255 - a) + 383) / 765;
+            const int coverage = a + (a * (255 - a) + 255) / 510;
             row[x] = qRgba(coverage, coverage, coverage, coverage);
         }
     }
@@ -260,11 +288,17 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
     auto glyphImage = std::move(mask.image);
     QPainter pixmapPainter;
     pixmapPainter.begin(&glyphImage);
+    // Sample the original texture at the display resolution, including fractional DPI.
+    pixmapPainter.setRenderHint(QPainter::SmoothPixmapTransform);
     pixmapPainter.translate(pad, pad);
     pixmapPainter.setCompositionMode(QPainter::CompositionMode_SourceIn);
     pixmapPainter.fillRect(QRectF(-pad, -pad, canvasSize.width(),
                                  canvasSize.height()), brush);
     pixmapPainter.end();
+    if (!getApp()->getThemes()->isLightTheme())
+    {
+        brightenPaint(glyphImage);
+    }
     QPixmap pixmap = QPixmap::fromImage(std::move(glyphImage));
     pixmap.setDevicePixelRatio(dpr);
 

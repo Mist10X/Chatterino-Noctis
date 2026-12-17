@@ -202,6 +202,8 @@ private:
     void hideUsercardSubGiftRow();
     void resetUsercardInfoRows();
     void applyIvrUserProfile(const IvrUserProfile &profile);
+    bool canPreviewPublicBans() const;
+    void placePublicBanHistory(bool preview);
     void clearPublicBanSummary();
     void refreshPublicBanSummary();
     void clearPublicBanCount();
@@ -467,6 +469,7 @@ private:
         QTabWidget *contentTabs = nullptr;
         QWidget *messagesPage = nullptr;
         UsercardRolesPage *rolesPage = nullptr;
+        QWidget *banTab = nullptr;
         PublicBanHistoryWidget *banSummaryPage = nullptr;
         LabelButton *bansToggle = nullptr;
         QLabel *messagesHeading = nullptr;

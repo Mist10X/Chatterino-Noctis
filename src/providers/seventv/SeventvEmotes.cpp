@@ -674,7 +674,7 @@ void SeventvEmotes::loadChannelEmotes(
                             }
                         }
                     });
-            });
+            }, false, backgroundRefresh);
     };
 
     (*loadAttempt)(1);

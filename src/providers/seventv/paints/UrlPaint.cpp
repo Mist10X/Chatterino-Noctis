@@ -1,7 +1,8 @@
 #include "providers/seventv/paints/UrlPaint.hpp"
 
-#include <QPainter>
+#include <QPixmap>
 
+#include <algorithm>
 #include <utility>
 
 namespace chatterino {
@@ -21,20 +22,24 @@ bool UrlPaint::animated() const
 
 QBrush UrlPaint::asBrush(const QColor userColor, const QRectF drawingRect) const
 {
-    if (auto paintPixmap = this->image_->pixmapOrLoad())
+    const auto frame = this->image_->pixmapOrLoad();
+    if (!frame || frame->isNull() || drawingRect.isEmpty())
     {
-        QPixmap target(drawingRect.size().toSize());
-        target.fill(userColor);
-        {
-            QPainter painter(&target);
-            painter.drawPixmap(target.rect(), *paintPixmap,
-                               paintPixmap->rect());
-        }
-
-        return {target};
+        return {userColor};
     }
 
-    return {userColor};
+    // Equivalent to a centered CSS background with background-size: cover.
+    const auto size = frame->deviceIndependentSize();
+    const auto scale = std::max(drawingRect.width() / size.width(),
+                                drawingRect.height() / size.height());
+    const auto origin = drawingRect.center() -
+                        QPointF(size.width(), size.height()) * (scale / 2);
+    QTransform transform;
+    transform.translate(origin.x(), origin.y());
+    transform.scale(scale, scale);
+    QBrush brush(*frame);
+    brush.setTransform(transform);
+    return brush;
 }
 
 const std::vector<PaintDropShadow> &UrlPaint::getDropShadows() const

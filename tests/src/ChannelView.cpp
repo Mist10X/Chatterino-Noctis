@@ -169,6 +169,51 @@ TEST(ChannelViewTest, FreshProfileShowsHighlightWhenChatFits)
     EXPECT_EQ(marker(), markerColor);
 }
 
+TEST(ChannelViewTest, ReadTwitchAlertsStayReadAcrossReplays)
+{
+    MockApplication app;
+    ChannelView view(nullptr);
+    auto channel = std::make_shared<Channel>(QStringLiteral("fixture"),
+                                             Channel::Type::Twitch);
+    const auto base = QDateTime::fromMSecsSinceEpoch(1780000000000LL);
+    const auto send = [&](QString id, int offset) {
+        MessageBuilder b;
+        b->flags.set(MessageFlag::Highlighted, MessageFlag::ShowInMentions);
+        b->channelName = channel->getName();
+        b->id = std::move(id);
+        b->serverReceivedTime = base.addMSecs(offset);
+        channel->addMessage(b.release(), MessageContext::Repost);
+    };
+    send("loaded", 0);
+    view.setChannel(channel);
+    int alerts = 0;
+    pajlada::Signals::ScopedConnection connection =
+        view.tabHighlightRequested.connect([&](const TabHighlight &event) {
+            if (event.state == HighlightState::Highlighted) ++alerts;
+        });
+    send("loaded", 0);
+    EXPECT_EQ(alerts, 0);
+    send("first", 1);
+    send("second", 2);
+    send("third", 3);
+    EXPECT_EQ(alerts, 3);
+    view.updateLastReadMessage();
+    alerts = 0;
+    send("first", 1);
+    send("second", 2);
+    send("third", 3);
+    send("missing-old", 1);
+    send("first", 4);
+    EXPECT_EQ(alerts, 0);
+    send("same-time", 3);
+    send("new", 5);
+    EXPECT_EQ(alerts, 2);
+    channel = std::make_shared<Channel>(QStringLiteral("other"), Channel::Type::Twitch);
+    view.setChannel(channel);
+    send("first", 1);
+    EXPECT_EQ(alerts, 3);
+}
+
 TEST(ChannelViewTest, TabAlertsOnlyForLiveMessages)
 {
     MockApplication app;
@@ -191,8 +236,15 @@ TEST(ChannelViewTest, TabAlertsOnlyForLiveMessages)
 
     append(highlight | MessageFlag::RecentMessage, highlight);
     append(highlight, highlight | MessageFlag::DoNotTriggerNotification);
+    app.settings.shownSimilarTriggerHighlights = false;
+    append(highlight | MessageFlag::Similar, highlight);
+    append(highlight, highlight | MessageFlag::Similar);
     EXPECT_TRUE(alerts.empty());
 
+    app.settings.shownSimilarTriggerHighlights = true;
+    append(highlight | MessageFlag::Similar);
+    EXPECT_EQ(alerts, (std::vector{HighlightState::Highlighted}));
+    alerts.clear();
     append(highlight);
     EXPECT_EQ(alerts, (std::vector{HighlightState::Highlighted}));
 }

@@ -16,7 +16,9 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPainter>
+#include <QScrollBar>
 #include <QScrollArea>
 #include <QResizeEvent>
 #include <QToolButton>
@@ -26,6 +28,29 @@
 
 namespace chatterino {
 namespace {
+
+QCursor banPreviewResizeCursor(qreal dpr)
+{
+    constexpr int size = 24;
+    QPixmap pixmap(qRound(size * dpr), qRound(size * dpr));
+    pixmap.setDevicePixelRatio(dpr);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    const QPolygonF up{{8, 7.5}, {12, 3.5}, {16, 7.5}};
+    const QPolygonF down{{8, 16.5}, {12, 20.5}, {16, 16.5}};
+    const auto draw = [&](const QColor &color, qreal weight) {
+        painter.setPen(QPen(color, weight, Qt::SolidLine, Qt::RoundCap,
+                            Qt::RoundJoin));
+        painter.drawPolyline(up);
+        painter.drawPolyline(down);
+        painter.drawLine(QPointF(6.5, 12), QPointF(17.5, 12));
+    };
+    draw(QColor("#171320"), 4.5);
+    draw(QColor("#d9c5ff"), 2);
+    painter.end();
+    return QCursor(pixmap);
+}
 
 using BanStatus = noctis::PublicBanHistoryStatus;
 
@@ -164,14 +189,29 @@ PublicBanHistoryWidget::PublicBanHistoryWidget(QWidget *parent)
     auto *page = new QVBoxLayout(this);
     page->setContentsMargins(0, 0, 0, 0);
     page->setSpacing(0);
+    this->total_ = new QToolButton(this);
+    this->total_->setObjectName("UsercardBanTotal");
+    this->total_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    this->total_->setCursor(Qt::PointingHandCursor);
+    this->total_->setIconSize({12, 12});
+    this->total_->setText(uiText("Bans"));
+    this->total_->hide();
+    page->addWidget(this->total_, 0, Qt::AlignHCenter);
+    connect(this->total_, &QToolButton::clicked, this, [this] {
+        this->setCollapsed(!this->collapsed_);
+    });
+
     auto *scroll = new QScrollArea(this);
+    this->scroll_ = scroll;
+    scroll->setMinimumSize(0, 0);
+    scroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
     scroll->setObjectName("UsercardBanScroll");
     scroll->viewport()->setObjectName("UsercardBanViewport");
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
-    page->addWidget(scroll);
+    page->addWidget(scroll, 1);
     auto *content = new QWidget;
     content->setObjectName("UsercardBanContent");
     auto *contentLayout = new QVBoxLayout(content);
@@ -187,7 +227,8 @@ PublicBanHistoryWidget::PublicBanHistoryWidget(QWidget *parent)
     contentLayout->addWidget(this->pageStatus_);
     contentLayout->addStretch();
     scroll->setWidget(content);
-    auto *footer = new QHBoxLayout;
+    this->footer_ = new QWidget(this);
+    auto *footer = new QHBoxLayout(this->footer_);
     footer->setContentsMargins(10, 5, 10, 8);
     this->progress_ = wrappedLabel(this, "UsercardBanChannelProgress");
     footer->addWidget(this->progress_, 1);
@@ -196,7 +237,13 @@ PublicBanHistoryWidget::PublicBanHistoryWidget(QWidget *parent)
     this->moreButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
     this->moreButton_->setCursor(Qt::PointingHandCursor);
     footer->addWidget(this->moreButton_);
-    page->addLayout(footer);
+    page->addWidget(this->footer_);
+    this->divider_ = new QWidget(this);
+    this->divider_->setObjectName("UsercardBanDivider");
+    this->divider_->setFixedHeight(8);
+    this->divider_->installEventFilter(this);
+    this->divider_->hide();
+    page->addWidget(this->divider_);
     this->clear();
 }
 
@@ -218,6 +265,11 @@ void PublicBanHistoryWidget::updateTheme(bool light, float scale)
         "QWidget#UsercardBanHistory, QScrollArea#UsercardBanScroll, "
         "QWidget#UsercardBanViewport, QWidget#UsercardBanContent { background: %1; }"
         "QLabel { color: %3; background: transparent; }"
+        "QWidget#UsercardBanDivider { background: transparent; border-bottom: 2px solid %7; }"
+        "QWidget#UsercardBanDivider:enabled:hover { border-bottom-color: %8; }"
+        "QToolButton#UsercardBanTotal { background: %6; color: %2; border: 1px solid %7;"
+        " border-radius: 6px; padding: 2px 9px; margin-top: 4px; }"
+        "QToolButton#UsercardBanTotal:hover { border-color: %8; }"
         "QLabel#UsercardBanChannel { color: %10; }"
         "QLabel#UsercardBanContext[hasContext=true] { color: %2; }"
         "QFrame#UsercardBanHistoryCard { border: 1px solid rgba(239,68,84,86); "
@@ -253,12 +305,154 @@ void PublicBanHistoryWidget::updateTheme(bool light, float scale)
         styleChannelBanTimeline(panel, light);
     for (auto *icon : this->findChildren<QLabel *>("UsercardBanIcon"))
         setBanIcon(icon, light, scale);
+    this->updateCompactHeight();
+}
+
+void PublicBanHistoryWidget::setTotalText(const QString &text)
+{
+    this->total_->setText(text);
+}
+
+void PublicBanHistoryWidget::setCompact(bool compact)
+{
+    if (this->compact_ == compact)
+        return;
+    this->compact_ = compact;
+    this->divider_->setVisible(compact);
+    this->pageStatus_->setAlignment(compact ? Qt::AlignCenter : Qt::AlignLeft);
+    this->accessStatus_->setAlignment(compact ? Qt::AlignCenter : Qt::AlignLeft);
+    this->setCollapsed(false);
+}
+
+void PublicBanHistoryWidget::setCollapsed(bool collapsed)
+{
+    this->drag_.reset();
+    this->collapsed_ = collapsed;
+    this->total_->setIcon(collapsed ? QIcon(":/buttons/settings-chevron.svg") : QIcon{});
+    this->scroll_->setVisible(!collapsed);
+    this->updateCompactHeight();
+}
+
+void PublicBanHistoryWidget::updateCompactHeight()
+{
+    const bool rows = this->rows_->count() != 0;
+    this->footer_->setVisible(!this->collapsed_ &&
+        (!this->moreButton_->isHidden() || (!this->compact_ && rows)));
+    this->progress_->setVisible(!this->compact_ && rows);
+    this->total_->setVisible(this->compact_ && rows);
+    if (!this->compact_)
+    {
+        this->setMaximumHeight(QWIDGETSIZE_MAX);
+        return;
+    }
+
+    this->divider_->setEnabled(rows);
+    if (rows && this->divider_->cursor().shape() != Qt::BitmapCursor)
+        this->divider_->setCursor(banPreviewResizeCursor(this->devicePixelRatioF()));
+    if (!rows)
+        this->divider_->unsetCursor();
+
+    const int chrome = this->divider_->height() +
+        (rows ? this->total_->sizeHint().height() : 0) +
+        (this->footer_->isHidden() ? 0 : this->footer_->sizeHint().height());
+    if (this->collapsed_)
+    {
+        this->setMaximumHeight(chrome);
+        return;
+    }
+
+    const auto margins = this->scroll_->widget()->layout()->contentsMargins();
+    const int width = std::max(1, this->width() - margins.left() - margins.right() -
+        this->scroll_->verticalScrollBar()->sizeHint().width());
+    // Leave the next channel entirely below the fold.
+    const int padding = margins.top() + (rows && this->rows_->count() > 1
+        ? this->rows_->spacing() : margins.bottom());
+    int height = chrome + padding;
+    if (rows)
+    {
+        // The timeline below the summary scrolls inside this same viewport.
+        auto *card = this->rows_->itemAt(0)->widget();
+        auto *summary = card->layout()->itemAt(0)->layout();
+        const auto inset = card->contentsMargins() + card->layout()->contentsMargins();
+        const int inner = std::max(1, width - inset.left() - inset.right());
+        height += inset.top() + inset.bottom() + (summary->hasHeightForWidth()
+            ? summary->heightForWidth(inner) : summary->sizeHint().height());
+    }
+    else
+    {
+        auto *status = this->accessStatus_->isHidden() ? this->pageStatus_ : this->accessStatus_;
+        height += std::max(this->fontMetrics().height(), status->heightForWidth(width));
+    }
+    const int limit = std::max(0, this->parentWidget()->height() - 110);
+    const int minimum = std::min(height, limit);
+    this->setMaximumHeight(rows && this->preferredHeight_ > 0
+        ? std::clamp(this->preferredHeight_, minimum, limit) : minimum);
+}
+
+void PublicBanHistoryWidget::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    if (event->size().width() != event->oldSize().width())
+        this->updateCompactHeight();
+}
+
+bool PublicBanHistoryWidget::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched != this->divider_)
+        return QWidget::eventFilter(watched, event);
+    if (event->type() == QEvent::MouseButtonPress)
+    {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::LeftButton && this->divider_->isEnabled())
+        {
+            this->drag_ = Drag{qRound(mouse->globalPosition().y()), this->height(),
+                               this->preferredHeight_};
+            return true;
+        }
+    }
+    else if (event->type() == QEvent::MouseMove && this->drag_)
+    {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        if (!mouse->buttons().testFlag(Qt::LeftButton))
+            return false;
+        int y = qRound(mouse->globalPosition().y());
+        int delta = y - this->drag_->globalY;
+        if (this->collapsed_)
+        {
+            if (delta >= 32)
+                this->setCollapsed(false);
+        }
+        else if (this->rows_->count())
+        {
+            const int trigger = this->scroll_->mapToGlobal(QPoint(0, 14)).y() +
+                                this->fontMetrics().height() / 2;
+            if (delta < 0 && y <= trigger)
+            {
+                this->preferredHeight_ = this->drag_->previous;
+                this->setCollapsed(true);
+            }
+            else
+            {
+                this->preferredHeight_ = std::max(1, this->drag_->height + delta);
+                this->updateCompactHeight();
+                this->preferredHeight_ = this->maximumHeight();
+            }
+        }
+        return true;
+    }
+    else if (event->type() == QEvent::MouseButtonRelease ||
+             event->type() == QEvent::Hide || event->type() == QEvent::UngrabMouse)
+        this->drag_.reset();
+    return QWidget::eventFilter(watched, event);
 }
 
 void PublicBanHistoryWidget::clear()
 {
     this->setAccessStatus({});
     this->clearRows();
+    this->preferredHeight_ = 0;
+    this->setTotalText(uiText("Bans"));
+    this->setCollapsed(false);
 }
 
 void PublicBanHistoryWidget::clearRows()
@@ -276,11 +470,13 @@ void PublicBanHistoryWidget::clearRows()
 void PublicBanHistoryWidget::setAccessStatus(const QString &text)
 {
     setOptionalText(this->accessStatus_, text);
+    this->updateCompactHeight();
 }
 
 void PublicBanHistoryWidget::setPageStatus(const QString &text)
 {
     setOptionalText(this->pageStatus_, text);
+    this->updateCompactHeight();
 }
 
 void PublicBanHistoryWidget::setMore(const QString &text, bool enabled)
@@ -288,6 +484,7 @@ void PublicBanHistoryWidget::setMore(const QString &text, bool enabled)
     this->moreButton_->setText(text);
     this->moreButton_->setEnabled(enabled);
     this->moreButton_->setVisible(!text.isEmpty());
+    this->updateCompactHeight();
 }
 
 void PublicBanHistoryWidget::setChannelLoader(ChannelLoader loader)
@@ -305,8 +502,11 @@ void PublicBanHistoryWidget::appendRows(
         auto *card = new QFrame(this->rows_->parentWidget());
         card->setObjectName("UsercardBanHistoryCard");
         card->setProperty("resolvedBan", resolved);
-        auto *body = new QVBoxLayout(card);
-        body->setContentsMargins(10, 6, 10, 7);
+        auto *outer = new QVBoxLayout(card);
+        outer->setContentsMargins(10, 6, 10, 7);
+        outer->setSpacing(4);
+        auto *body = new QVBoxLayout;
+        outer->addLayout(body);
         body->setSpacing(4);
         auto *heading = new QHBoxLayout;
         heading->setSpacing(5);
@@ -384,7 +584,7 @@ void PublicBanHistoryWidget::appendRows(
         }
         if (count && this->channelLoader_)
         {
-            addChannelBanTimeline(count, body,
+            addChannelBanTimeline(count, outer,
                 [this, name = ban.channel](QJsonValue cursor, QObject *caller,
                                            ChannelBanTimelineReply done) {
                     this->channelLoader_(name, cursor, caller, std::move(done));
@@ -394,6 +594,7 @@ void PublicBanHistoryWidget::appendRows(
     }
     setOptionalText(this->progress_, this->rows_->count()
         ? uiText("Channels shown: %1").arg(this->rows_->count()) : QString{});
+    this->updateCompactHeight();
 }
 
 }  // namespace chatterino

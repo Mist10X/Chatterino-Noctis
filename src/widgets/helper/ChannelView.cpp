@@ -91,6 +91,7 @@
 #include <QJsonDocument>
 #include <QMessageBox>
 #include <QPainter>
+#include <QQueue>
 #include <QScreen>
 #include <QSet>
 #include <QStringBuilder>
@@ -2359,6 +2360,23 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
     // Copy over messages from the backing channel to the filtered one
     // and the ui.
+    // A replay can rebuild an already read highlight as another Message.
+    // Remember Twitch IDs across tab selections, scoped to this view binding.
+    struct SeenAlerts {
+        QSet<QString> ids;
+        QQueue<QString> order;
+        bool first(const QString &id)
+        {
+            if (id.isEmpty()) return true;
+            if (this->ids.contains(id)) return false;
+            if (this->order.size() == 512)
+                this->ids.remove(this->order.dequeue());
+            this->order.enqueue(id);
+            this->ids.insert(id);
+            return true;
+        }
+    };
+    auto seen = std::make_shared<SeenAlerts>();
     auto snapshot = underlyingChannel->getMessageSnapshot();
 
     for (const auto &msg : snapshot)
@@ -2384,6 +2402,8 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
         this->appendMessageLayout(std::move(messageLayout));
 
+        if (msg->flags.hasAll(MessageFlag::Highlighted, MessageFlag::ShowInMentions))
+            seen->first(msg->id);
         this->channel_->addMessage(msg, MessageContext::Repost);
 
         if (this->showScrollbarHighlights())
@@ -2402,8 +2422,28 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
     // on new message
     this->channelConnections_.managedConnect(
         this->channel_->messageAppended,
-        [this](MessagePtr &message,
-               std::optional<MessageFlags> overridingFlags) {
+        [this, seen](MessagePtr &message,
+                     std::optional<MessageFlags> overridingFlags) {
+            auto flags = overridingFlags.value_or(message->flags);
+            if (this->channel_->getType() == Channel::Type::Twitch &&
+                flags.hasAll(MessageFlag::Highlighted, MessageFlag::ShowInMentions))
+            {
+                const auto &last = this->lastReadMessage_;
+                const auto read = last ? last->getMessagePtr() : MessagePtr{};
+                // Use Twitch time on both sides, never a local wall-clock cutoff.
+                // Two distinct new messages may have the same millisecond.
+                const bool beforeRead = read && !read->id.isEmpty() &&
+                    read->channelName == message->channelName &&
+                    !read->flags.has(MessageFlag::System) &&
+                    read->serverReceivedTime.isValid() && message->serverReceivedTime.isValid() &&
+                    (message->id == read->id ||
+                     message->serverReceivedTime < read->serverReceivedTime);
+                if (!seen->first(message->id) || beforeRead)
+                {
+                    flags.set(MessageFlag::DoNotTriggerNotification);
+                    overridingFlags = flags;
+                }
+            }
             this->messageAppended(message, overridingFlags);
         });
 
@@ -2616,7 +2656,9 @@ void ChannelView::messageAppended(MessagePtr &message,
         }
     }
 
-    if (!messageFlags->hasAny(MessageFlag::DoNotTriggerNotification,
+    const bool silentRepeat = !getSettings()->shownSimilarTriggerHighlights &&
+        (messageFlags->has(MessageFlag::Similar) || message->flags.has(MessageFlag::Similar));
+    if (!silentRepeat && !messageFlags->hasAny(MessageFlag::DoNotTriggerNotification,
                               MessageFlag::RecentMessage) &&
         !message->flags.hasAny(MessageFlag::DoNotTriggerNotification,
                                MessageFlag::RecentMessage))

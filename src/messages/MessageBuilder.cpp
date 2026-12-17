@@ -2511,6 +2511,7 @@ std::pair<MessagePtrMut, HighlightAlert> MessageBuilder::makeIrcMessage(
     HighlightAlert highlight = builder.parseHighlights(tags, content, args);
     if (tags.has("historical"))
     {
+        builder.message().flags.set(MessageFlag::DoNotTriggerNotification);
         highlight.playSound = false;
         highlight.windowAlert = false;
     }
@@ -3379,6 +3380,18 @@ HighlightAlert MessageBuilder::parseHighlights(Communi::TagsRef tags,
 
     if (highlightResult.showInMentions)
     {
+        // Keep thread colouring and the mentions log. In direct-only mode,
+        // notify for a side conversation only if another rule also matches.
+        auto flags = this->message().flags;
+        if (directReplySound && !directReply && flags.has(MessageFlag::SubscribedThread))
+        {
+            flags.unset(MessageFlag::SubscribedThread);
+            const auto other = getApp()->getHighlights()->check(
+                args, badges, this->message().loginName, originalMessage,
+                flags, this->message().platform);
+            if (!other.second.showInMentions)
+                this->message().flags.set(MessageFlag::DoNotTriggerNotification);
+        }
         this->message().flags.set(MessageFlag::ShowInMentions);
     }
 

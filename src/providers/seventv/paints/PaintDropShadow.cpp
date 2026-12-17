@@ -20,7 +20,9 @@ PaintDropShadow::PaintDropShadow(float xOffset, float yOffset, float radius,
 
 bool PaintDropShadow::isValid() const
 {
-    return radius_ > 0;
+    // A zero blur radius still draws a hard shadow when it has an offset.
+    return this->radius_ > 0 ||
+           (this->radius_ == 0 && (this->xOffset_ != 0 || this->yOffset_ != 0));
 }
 
 float PaintDropShadow::extentBelow() const
@@ -60,7 +62,11 @@ void PaintDropShadow::apply(QPixmapDropShadowFilter &effect) const
         radius *= 3;
     }
     effect.setBlurRadius(radius);
-    effect.setColor(this->color_);
+    // Hard offsets can read as a second copy of the name at chat sizes.
+    // Keep the original hue and preserve the relative softness of each layer.
+    auto color = this->color_;
+    color.setAlphaF(color.alphaF() * (radius == 0 ? 0.30F : 0.75F));
+    effect.setColor(color);
 }
 
 }  // namespace chatterino

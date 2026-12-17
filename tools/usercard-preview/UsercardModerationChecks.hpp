@@ -40,6 +40,20 @@ public:
     }
 
 #ifdef NOCTIS_PUBLIC_RELAY
+    static bool canPreview(UserInfoPopup &card, bool moderator)
+    {
+        auto channel = std::make_shared<TwitchChannel>(QStringLiteral("fixture_ban_room"));
+        if (moderator)
+            TwitchChannelTestAccess::setFixtureModRole(*channel);
+        card.underlyingChannel_ = channel;
+        return card.canPreviewPublicBans();
+    }
+
+    static void placeHistory(UserInfoPopup &card, bool compact)
+    {
+        card.placePublicBanHistory(compact);
+    }
+
     static void setBanCount(UserInfoPopup &card, std::optional<qint64> count)
     {
         card.setPublicBanCount(count);

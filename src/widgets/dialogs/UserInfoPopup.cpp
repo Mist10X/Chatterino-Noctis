@@ -2767,7 +2767,12 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     this->ui_.rolesPage->setNetworkEnabled(!this->offlinePreview_);
     this->ui_.contentTabs->addTab(this->ui_.rolesPage, uiText("Roles"));
 #ifdef NOCTIS_PUBLIC_RELAY
-    auto *banPage = new PublicBanHistoryWidget(this->ui_.contentTabs);
+    this->ui_.banTab = new QWidget(this->ui_.contentTabs);
+    this->ui_.banTab->setObjectName("UsercardBanTab");
+    auto *banLayout = new QVBoxLayout(this->ui_.banTab);
+    banLayout->setContentsMargins(0, 0, 0, 0);
+    auto *banPage = new PublicBanHistoryWidget(this->ui_.banTab);
+    banLayout->addWidget(banPage);
     this->ui_.banSummaryPage = banPage;
     if (!this->offlinePreview_)
     {
@@ -2808,7 +2813,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     }
     QObject::connect(banPage->moreButton(), &QToolButton::clicked, this,
                      &UserInfoPopup::requestMorePublicBanHistory);
-    const auto banTab = this->ui_.contentTabs->addTab(banPage, uiText("Bans"));
+    const auto banTab = this->ui_.contentTabs->addTab(this->ui_.banTab, uiText("Bans"));
     this->ui_.contentTabs->setTabEnabled(banTab, false);
     this->banSummaryTimer_ = new QTimer(this);
     this->banSummaryTimer_->setInterval(1000);
@@ -2816,12 +2821,17 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->refreshPublicBanCount();
         this->refreshPublicBanSummary();
     });
-    banPage->installEventFilter(this);
+
 #endif
     // Pages are switched from the header line, not by a tab bar.
     this->ui_.contentTabs->tabBar()->hide();
     QObject::connect(this->ui_.contentTabs, &QTabWidget::currentChanged, this,
                      [this] {
+#ifdef NOCTIS_PUBLIC_RELAY
+                         this->refreshPublicBanSummary();
+                         if (this->ui_.columns->orientation() == Qt::Vertical)
+                             this->updateResponsiveLayout();
+#endif
                          // Tabs are interactive even during badge animation;
                          // a deliberate page switch immediately resumes normal layout.
                          if (this->ui_.rightMotionViewport)
@@ -3709,7 +3719,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->ui_.bansToggle->hide();
         actionsLayout->addWidget(this->ui_.bansToggle);
         QObject::connect(this->ui_.bansToggle, &Button::leftClicked, this, [this] {
-            this->ui_.contentTabs->setCurrentWidget(this->ui_.banSummaryPage);
+            this->ui_.contentTabs->setCurrentWidget(this->ui_.banTab);
         });
 #endif
         this->ui_.rolesToggle =
@@ -3784,8 +3794,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->updatePublicHistoryButton();
 #ifdef NOCTIS_PUBLIC_RELAY
         this->refreshPublicBanCount();
-        if (this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage)
-            this->refreshPublicBanSummary();
+        this->refreshPublicBanSummary();
 #endif
     });
     this->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Policy::Ignored);
@@ -4212,6 +4221,7 @@ void UserInfoPopup::showEvent(QShowEvent *event)
 #ifdef NOCTIS_PUBLIC_RELAY
     if (!this->offlinePreview_ && !this->isKick_ && !this->isYouTube_)
     {
+        this->refreshPublicBanSummary();
         this->refreshPublicBanCount();
         this->banSummaryTimer_->start();
     }
@@ -4463,6 +4473,20 @@ void UserInfoPopup::fitVerticalProfile()
     const int desired = std::max(profileLayout->minimumSize().height(),
         profileLayout->totalHeightForWidth(scroll->viewport()->width())) + 2;
     const int total = columns->height() - columns->handleWidth();
+    const auto scale = std::max(0.75F, this->scale());
+    int minimum = int(145 * scale);
+#ifdef NOCTIS_PUBLIC_RELAY
+    // A stacked profile can otherwise leave only the heading and a few
+    // pixels for the first ban. Keep both panes usable within the same window.
+    if (this->ui_.banSummaryPage &&
+        (this->ui_.contentTabs->currentWidget() == this->ui_.banTab ||
+         this->ui_.banSummaryPage->parentWidget() == this->ui_.messagesPage))
+    {
+        const int room = total - scroll->minimumHeight();
+        minimum = std::max(minimum, std::min(room, qRound(200 * scale) + 110));
+    }
+#endif
+    this->ui_.rightColumn->setMinimumHeight(minimum);
     const int right = this->ui_.rightColumn->minimumHeight();
     const int fit = std::min(desired, std::max(0, total - right));
     if (scroll->height() < fit)
@@ -4667,21 +4691,9 @@ void UserInfoPopup::openWhisperConversation()
 bool UserInfoPopup::eventFilter(QObject *watched, QEvent *event)
 {
 #ifdef NOCTIS_PUBLIC_RELAY
-    if (watched == this->ui_.banSummaryPage)
-    {
-        if (event->type() == QEvent::Hide)
-        {
-            this->clearPublicBanSummary();
-        }
-        else if (event->type() == QEvent::Show)
-        {
-            QTimer::singleShot(0, this, [this] {
-                if (!this->ui_.banSummaryPage->isVisible())
-                    return;
-                this->refreshPublicBanSummary();
-            });
-        }
-    }
+    if (watched == this->ui_.messagesPage && event->type() == QEvent::Resize &&
+        this->ui_.banSummaryPage)
+        this->ui_.banSummaryPage->updateCompactHeight();
 #endif
     if ((watched == this->ui_.messagesPage || watched == this->ui_.latestMessages) &&
         (event->type() == QEvent::Resize || event->type() == QEvent::Show))
@@ -4772,7 +4784,8 @@ void UserInfoPopup::updateResponsiveLayout()
     this->ui_.profileScroll->setMaximumHeight(QWIDGETSIZE_MAX);
     this->ui_.rightColumn->setMinimumWidth(narrow ? 0 : int(195 * scale));
     // Chat stays scrollable when the stacked profile needs more room.
-    this->ui_.rightColumn->setMinimumHeight(narrow ? int(145 * scale) : 0);
+    if (!narrow)
+        this->ui_.rightColumn->setMinimumHeight(0);
     // Keep the columns equal until the user drags the handle.
     if (orientationChanged || (!narrow && !this->columnsBalanced_))
     {
@@ -4803,7 +4816,7 @@ void UserInfoPopup::updateMessagesHeader()
         this->ui_.contentTabs->currentWidget() == this->ui_.rolesPage;
 #ifdef NOCTIS_PUBLIC_RELAY
     const bool onBans =
-        this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage;
+        this->ui_.contentTabs->currentWidget() == this->ui_.banTab;
 #else
     constexpr bool onBans = false;
 #endif
@@ -4833,7 +4846,7 @@ void UserInfoPopup::updateMessagesHeader()
 #ifdef NOCTIS_PUBLIC_RELAY
     if (this->ui_.bansToggle)
     {
-        const auto banPage = this->ui_.contentTabs->indexOf(this->ui_.banSummaryPage);
+        const auto banPage = this->ui_.contentTabs->indexOf(this->ui_.banTab);
         this->ui_.bansToggle->setVisible(twitchRolesAvailable && !onBans &&
                                         this->ui_.contentTabs->isTabEnabled(banPage));
     }
@@ -4871,7 +4884,7 @@ void UserInfoPopup::updateMessagesHeadingLayout()
     const auto headingMetrics = QFontMetrics(heading->font());
     const bool roles = this->ui_.contentTabs->currentWidget() == this->ui_.rolesPage;
 #ifdef NOCTIS_PUBLIC_RELAY
-    const bool bans = this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage;
+    const bool bans = this->ui_.contentTabs->currentWidget() == this->ui_.banTab;
 #else
     constexpr bool bans = false;
 #endif
@@ -6130,7 +6143,7 @@ void UserInfoPopup::setData(const QString &name,
         this->banSummaryTimer_->start();
     }
     this->ui_.contentTabs->setTabEnabled(
-        this->ui_.contentTabs->indexOf(this->ui_.banSummaryPage), twitchCard);
+        this->ui_.contentTabs->indexOf(this->ui_.banTab), twitchCard);
 #endif
     if (this->seventvAvatar_)
     {
@@ -6264,19 +6277,21 @@ void UserInfoPopup::setPublicBanCount(std::optional<qint64> count)
     if (count == this->publicBanCount_)
         return;
     this->publicBanCount_ = count;
-    if (this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage)
+    this->ui_.banSummaryPage->setTotalText(count
+        ? uiText("Total bans: %1").arg(localizeNumbers(*count)) : uiText("Bans"));
+    if (this->ui_.contentTabs->currentWidget() == this->ui_.banTab)
         this->updateMessagesHeadingLayout();
 }
 
 void UserInfoPopup::clearPublicBanCount()
 {
-    this->publicBanHistoryCount_.reset();
+    this->clearPublicBanSummary();
     this->setPublicBanCount({});
 }
 
 void UserInfoPopup::showPublicBanHistory()
 {
-    this->ui_.contentTabs->setCurrentWidget(this->ui_.banSummaryPage);
+    this->ui_.contentTabs->setCurrentWidget(this->ui_.banTab);
 }
 
 void UserInfoPopup::refreshPublicBanCount()
@@ -6308,14 +6323,54 @@ void UserInfoPopup::clearPublicBanSummary()
     this->ui_.banSummaryPage->clear();
 }
 
+bool UserInfoPopup::canPreviewPublicBans() const
+{
+    const auto *channel = dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
+    return this->split_ && this->split_->getModerationMode() && channel &&
+           channel->hasModRights() && !this->isKick_ && !this->isYouTube_ &&
+           !this->userId_.isEmpty() && !this->userName_.isEmpty();
+}
+
+void UserInfoPopup::placePublicBanHistory(bool preview)
+{
+    // One scroll area, one cursor and one outstanding request for both views.
+    auto *history = this->ui_.banSummaryPage;
+    auto *host = preview ? this->ui_.messagesPage : this->ui_.banTab;
+    if (history->parentWidget() == host)
+        return;
+
+    history->hide();
+    history->setParent(host);
+    history->setCompact(preview);
+    static_cast<QVBoxLayout *>(host->layout())->insertWidget(0, history, 1);
+    history->show();
+    if (this->ui_.columns->orientation() == Qt::Vertical)
+        this->updateResponsiveLayout();
+}
+
 void UserInfoPopup::refreshPublicBanSummary()
 {
-    if (!this->ui_.banSummaryPage->isVisible())
+    if (!this->isVisible() || !this->ui_.latestMessages)
         return;
+    auto *current = this->ui_.contentTabs->currentWidget();
+    const bool full = current == this->ui_.banTab;
+    const bool preview = current == this->ui_.messagesPage &&
+                         this->canPreviewPublicBans();
+    if (!full && !preview)
+    {
+        if (this->ui_.banSummaryPage->parentWidget() != this->ui_.banTab ||
+            this->banSummaryLease_ || this->offlinePreview_)
+        {
+            this->placePublicBanHistory(false);
+            this->clearPublicBanSummary();
+        }
+        return;
+    }
     const auto account = getApp()->getAccounts()->twitch.getCurrent();
     const auto unavailable = [this](const QString &text) {
-        if (this->banSummaryLease_)
-            this->clearPublicBanSummary();
+        this->placePublicBanHistory(false);
+        if (this->banSummaryLease_ || this->publicBanCount_)
+            this->clearPublicBanCount();
         this->ui_.banSummaryPage->setAccessStatus(text);
     };
     if (!account || account->isAnon())
@@ -6339,13 +6394,14 @@ void UserInfoPopup::refreshPublicBanSummary()
         unavailable(uiText("Waiting for the Twitch profile…"));
         return;
     }
+    this->placePublicBanHistory(preview);
     if (this->banSummaryLease_ == lease->generation &&
         this->banSummaryUserId_ == this->userId_)
     {
         return;
     }
 
-    this->clearPublicBanSummary();
+    this->clearPublicBanCount();
     this->banSummaryLease_ = lease->generation;
     this->banSummaryUserId_ = this->userId_;
     this->requestMorePublicBanHistory();
@@ -6361,7 +6417,9 @@ bool UserInfoPopup::isCurrentPublicBanHistory(size_t generation, const QString &
            lease->generation == this->banSummaryLease_ &&
            lease->twitchId == accountId.toLatin1() &&
            this->ui_.banSummaryPage->isVisible() &&
-           this->ui_.contentTabs->currentWidget() == this->ui_.banSummaryPage;
+           (this->ui_.contentTabs->currentWidget() == this->ui_.banTab ||
+            (this->ui_.contentTabs->currentWidget() == this->ui_.messagesPage &&
+             this->canPreviewPublicBans()));
 }
 
 void UserInfoPopup::requestMorePublicBanHistory()

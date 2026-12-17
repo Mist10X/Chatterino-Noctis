@@ -48,8 +48,11 @@ bool EmoteAddDispatch::validate() const
         return false;
     }
     auto emoteData = this->emoteJson["data"].toObject();
-    return emoteData.contains("name") && emoteData.contains("host") &&
-           emoteData.contains("owner");
+    // The creator is optional tooltip metadata, including for deleted users.
+    const auto host = emoteData.value("host").toObject();
+    return !this->emoteID.isEmpty() && !this->emoteJson.value("name").toString().isEmpty() &&
+           !emoteData.value("name").toString().isEmpty() && !host.value("url").toString().isEmpty() &&
+           !host.value("files").toArray().isEmpty();
 }
 
 EmoteRemoveDispatch::EmoteRemoveDispatch(const Dispatch &dispatch,

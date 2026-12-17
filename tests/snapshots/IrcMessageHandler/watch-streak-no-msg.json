@@ -95,7 +95,7 @@
             ],
             "externalBadges": [
             ],
-            "flags": "System|Collapsed|WatchStreak",
+            "flags": "System|DoNotTriggerNotification|Collapsed|WatchStreak",
             "frozen": false,
             "id": "12265c31-d7c1-4344-9afd-894b3c290bc9",
             "localizedName": "",

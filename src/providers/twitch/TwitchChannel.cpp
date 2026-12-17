@@ -45,6 +45,7 @@
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/seventv/SeventvAPI.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
+#include "providers/seventv/SeventvRecent.hpp"
 #include "providers/seventv/SeventvEventAPI.hpp"
 #include "providers/seventv/SeventvPaints.hpp"
 #include "providers/twitch/api/Helix.hpp"
@@ -1363,10 +1364,36 @@ void TwitchChannel::refreshBadgesProviders()
     }
 }
 
+namespace {
+void repairRecentSevenTVCode(TwitchChannel &channel, const EmotePtr &emote)
+{
+    const auto now = QDateTime::currentDateTimeUtc();
+    const auto messages = channel.getMessageSnapshot(64);
+    size_t index = channel.countMessages() - messages.size();
+    for (const auto &message : messages)
+    {
+        auto updated = seventv::detail::resolveLateEmote(*message, emote, now);
+        if (updated && channel.replaceMessage(index, message, updated))
+        {
+            if (message->replyThread)
+                message->replyThread->replaceReply(message, updated);
+            if (message->flags.hasAll(MessageFlag::Highlighted, MessageFlag::ShowInMentions))
+                getApp()->getTwitch()->getMentionsChannel()->replaceMessage(message, updated);
+        }
+        ++index;
+    }
+}
+}  // namespace
+
 bool TwitchChannel::isSevenTVSnapshotDue() const
 {
-    return !this->roomId().isEmpty() && getSettings()->enableSevenTVChannelEmotes &&
-           (!this->seventvSnapshotAttempt_.isValid() || this->seventvSnapshotAttempt_.elapsed()>=60000);
+    if (this->roomId().isEmpty() || !getSettings()->enableSevenTVChannelEmotes) return false;
+    if (!this->seventvSnapshotAttempt_.isValid()) return true;
+    const auto age = this->seventvSnapshotAttempt_.elapsed();
+    // Missed socket updates matter most in the open split. Keep the existing
+    // one-request-per-tick budget and the normal interval for background tabs.
+    return age >= 60000 || (age >= 15000 && this->seventvSnapshotLoaded_ &&
+                             !this->seventvEmoteSetID_.isEmpty() && isChannelCurrentlyVisible(*this));
 }
 
 void TwitchChannel::requestSevenTVSnapshot()
@@ -1374,7 +1401,15 @@ void TwitchChannel::requestSevenTVSnapshot()
     // A partial live event is evidence that the set is out of sync.
     // Advance the revision so in-flight snapshots cannot roll it back.
     ++this->seventvLiveRevision_;
+    if (!this->seventvSnapshotAttempt_.isValid()) return;
     this->seventvSnapshotAttempt_.invalidate();
+    // Batch the individual changes of a single dispatch. A manual reload or
+    // scheduler tick that already started a request supersedes this one.
+    QTimer::singleShot(200, &this->lifetimeGuard_, [this, room = this->roomId()] {
+        if (!isAppAboutToQuit() && !getApp()->isTest() && room == this->roomId() &&
+            !this->seventvSnapshotAttempt_.isValid() && this->isSevenTVSnapshotDue())
+            this->refreshSevenTVChannelEmotes(false, true);
+    });
 }
 
 void TwitchChannel::refreshSevenTVChannelEmotes(bool manualRefresh, bool backgroundRefresh)
@@ -1455,7 +1490,10 @@ void TwitchChannel::refreshSevenTVChannelEmotes(bool manualRefresh, bool backgro
                         for (const auto &emote : removed)
                             shared->addOrReplaceLiveUpdatesAddRemove(false,"7TV",{},LiveUpdateEmote{emote});
                         for (const auto &emote : added)
+                        {
+                            repairRecentSevenTVCode(*shared, emote);
                             shared->addOrReplaceLiveUpdatesAddRemove(true,"7TV",{},LiveUpdateEmote{emote});
+                        }
                     }
                     else
                         shared->addSystemMessage(uiText("7TV channel emotes synchronized."));
@@ -2942,9 +2980,11 @@ void TwitchChannel::addSeventvEmote(
     auto emote = SeventvEmotes::addEmote(this->seventvEmotes_, dispatch);
     if (!emote)
     {
+        this->requestSevenTVSnapshot();
         return;
     }
 
+    repairRecentSevenTVCode(*this, *emote);
     this->addOrReplaceLiveUpdatesAddRemove(true, "7TV", dispatch.actorName,
                                            LiveUpdateEmote{*emote});
 }
@@ -2962,9 +3002,11 @@ void TwitchChannel::updateSeventvEmote(
     auto updated = SeventvEmotes::updateEmote(this->seventvEmotes_, dispatch);
     if (!updated)
     {
+        this->requestSevenTVSnapshot();
         return;
     }
 
+    repairRecentSevenTVCode(*this, *updated);
     auto builder = MessageBuilder(liveUpdatesUpdateEmoteMessage, "7TV",
                                   dispatch.actorName, (*updated)->name.string,
                                   dispatch.oldEmoteName, *updated);

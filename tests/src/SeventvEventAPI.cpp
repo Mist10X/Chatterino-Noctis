@@ -4,6 +4,7 @@
 
 #include "providers/seventv/SeventvEventAPI.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
+#include "providers/seventv/SeventvRecent.hpp"
 #include "providers/seventv/SeventvPaintLookupQueue.hpp"
 #include "providers/seventv/SeventvPersonalEmotes.hpp"
 
@@ -82,6 +83,53 @@ TEST(SeventvEventAPI, IncompleteLiveUpdateRequestsSnapshot)
     client.onMessage(R"({"op":0,"d":{"type":"emote_set.update","body":{"id":"set-that-changed","pushed":[{"key":"emotes","value":{"id":"new-id","name":"hero"}}]}}})");
     EXPECT_EQ(requested, QStringLiteral("set-that-changed"));
     EXPECT_EQ(adds, 0);
+}
+
+TEST(SeventvEventAPI, MissingCreatorDoesNotDelayNewEmote)
+{
+    mock::BaseApplication app;
+    SeventvEventAPI api(QStringLiteral("wss://127.0.0.1:9050"));
+    Client client(api, 25s);
+    Atomic<std::shared_ptr<const EmoteMap>> map(std::make_shared<EmoteMap>());
+    int refreshes = 0;
+    auto refresh = api.signals_.emoteSetNeedsRefresh.connect([&](const QString &) { ++refreshes; });
+    auto add = api.signals_.emoteAdded.connect([&](const auto &dispatch) {
+        EXPECT_TRUE(SeventvEmotes::addEmote(map, dispatch).has_value());
+    });
+    client.onMessage(R"({"op":0,"d":{"type":"emote_set.update","body":{"id":"fixture","pushed":[{"key":"emotes","value":{"id":"123","name":"shy","data":{"name":"original","listed":true,"host":{"url":"//cdn.7tv.app/emote/123","files":[{"format":"WEBP","name":"1x.webp","width":32,"height":32}]}}}}]}}})");
+    EXPECT_EQ(refreshes, 0);
+    const auto current = map.get();
+    ASSERT_EQ(current->size(), 1u);
+    EXPECT_EQ(current->begin()->second->name.string, "shy");
+    chatterino::Message line;
+    line.serverReceivedTime = QDateTime::currentDateTimeUtc();
+    line.id = "kept";
+    line.userID = "7";
+    line.messageText = "shy";
+    line.elements.emplace_back(std::make_unique<TextElement>("shy", MessageElementFlag::Text));
+    const auto resolve = [&](int seconds) {
+        return seventv::detail::resolveLateEmote(line, current->begin()->second,
+                                                 line.serverReceivedTime.addSecs(seconds));
+    };
+    auto fixed = resolve(3);
+    ASSERT_TRUE(fixed);
+    EXPECT_EQ(fixed->id, line.id);
+    EXPECT_EQ(fixed->messageText, line.messageText);
+    EXPECT_EQ(fixed->elements.front()->type(), EmoteElement::TYPE);
+    EXPECT_EQ(line.elements.front()->type(), TextElement::TYPE);
+    EXPECT_FALSE(resolve(21));
+    line.messageText = "not shy";
+    EXPECT_FALSE(resolve(3));
+    line.messageText = "shy";
+    line.flags.set(MessageFlag::RecentMessage);
+    EXPECT_FALSE(resolve(3));
+    line.flags.unset(MessageFlag::RecentMessage);
+    line.elements.front()->setLink({Link::UserInfo, "shy"});
+    EXPECT_FALSE(resolve(3));
+
+    client.onMessage(R"({"op":0,"d":{"type":"emote_set.update","body":{"id":"fixture","pushed":[{"key":"emotes","value":{"id":"124","name":"missing","data":{"name":"missing","owner":{},"host":{"files":[]}}}}]}}})");
+    EXPECT_EQ(refreshes, 1);
+    EXPECT_EQ(map.get()->size(), 1u);
 }
 
 TEST(SeventvEventAPI, SnapshotDetectsOnlyActualMapChanges)

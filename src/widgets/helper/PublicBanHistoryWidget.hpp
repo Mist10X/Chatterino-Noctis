@@ -8,6 +8,7 @@
 
 class QLabel;
 class QToolButton;
+class QScrollArea;
 class QVBoxLayout;
 
 namespace chatterino {
@@ -19,6 +20,9 @@ public:
 
     QToolButton *moreButton() const;
     void updateTheme(bool light, float scale);
+    void setCompact(bool compact);
+    void setTotalText(const QString &text);
+    void updateCompactHeight();
     void clear();
     void clearRows();
     void setAccessStatus(const QString &text);
@@ -29,7 +33,25 @@ public:
     void appendRows(const QList<noctis::PublicBanHistoryRow> &rows,
                     bool loadAvatars = true);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+
 private:
+    void setCollapsed(bool collapsed);
+    struct Drag {
+        int globalY;
+        int height;
+        int previous;
+    };
+    std::optional<Drag> drag_;
+    bool compact_ = false;
+    bool collapsed_ = false;
+    int preferredHeight_ = 0;
+    QScrollArea *scroll_;
+    QToolButton *total_;
+    QWidget *divider_;
+    QWidget *footer_;
     QLabel *accessStatus_;
     QLabel *pageStatus_;
     QLabel *progress_;

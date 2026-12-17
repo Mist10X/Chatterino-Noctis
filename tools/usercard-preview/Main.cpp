@@ -1767,7 +1767,7 @@ int main(int argc, char **argv)
         auto *bans = dynamic_cast<LabelButton *>(
             card.findChild<QWidget *>("UsercardBansToggle"));
         auto *tabs = card.findChild<QTabWidget *>("UsercardContent");
-        auto *banPage = card.findChild<QWidget *>("UsercardBanHistory");
+        auto *banPage = card.findChild<QWidget *>("UsercardBanTab");
         auto *banText = card.findChild<QLabel *>("UsercardBanAccessStatus");
         auto *header = card.findChild<QWidget *>("UsercardMessagesHeader");
         auto *headerTitle = card.findChild<QLabel *>("UsercardMessagesHeading");
@@ -1937,7 +1937,8 @@ int main(int argc, char **argv)
         if (const auto screenshot = parser.value(QStringLiteral("screenshot")); !screenshot.isEmpty())
             card.grab().save(screenshot);
 #ifdef NOCTIS_PUBLIC_RELAY
-        auto *history = static_cast<PublicBanHistoryWidget *>(banPage);
+        auto *history = static_cast<PublicBanHistoryWidget *>(
+            banPage->findChild<QWidget *>("UsercardBanHistory"));
         const auto now = QDateTime::currentMSecsSinceEpoch();
         using BanStatus = noctis::PublicBanHistoryStatus;
         history->setAccessStatus({});
@@ -2365,6 +2366,98 @@ int main(int argc, char **argv)
 #ifdef NOCTIS_PUBLIC_RELAY
         check("Leaving history clears only the rows and keeps the count for the same card",
               history->findChildren<QWidget *>("UsercardBanHistoryCard").empty());
+        split.setModerationMode(false);
+        check("Moderator with mode off keeps the ordinary layout",
+              !UserInfoPopupTestAccess::canPreview(card, true) && !history->isVisible());
+        split.setModerationMode(true);
+        check("A viewer cannot get the inline preview by switching mode on",
+              !UserInfoPopupTestAccess::canPreview(card, false));
+        check("Moderator role and moderation mode enable the preview",
+              UserInfoPopupTestAccess::canPreview(card, true));
+        check("Signed out profile does not mount a history panel",
+              !history->isVisible());
+
+        // The moderator controls trigger the delayed profile fit (30 ms).
+        // Let it finish before measuring movement caused by a drag.
+        owntimeout::pump(120);
+        // Supply offline rows, keeping the real card layout, sizing and gestures.
+        UserInfoPopupTestAccess::placeHistory(card, true);
+        history->clear();
+        history->setPageStatus(uiText("No recorded bans."));
+        const auto settle = [] {
+            for (int i = 0; i < 4; ++i)
+                QApplication::processEvents();
+        };
+        settle();
+        const int emptyHeight = history->height();
+        check("Empty result has a compact centered status",
+              history->isVisible() && emptyHeight > 10 && emptyHeight < messages->height() / 2 &&
+              history->findChild<QLabel *>("UsercardBanHistoryStatus")->alignment() == Qt::AlignCenter);
+        history->setPageStatus(uiText("Couldn't load ban history."));
+        history->setMore(uiText("Retry"), true);
+        settle();
+        check("Failed query leaves retry visible", history->moreButton()->isVisible());
+        history->clear();
+        UserInfoPopupTestAccess::setBanCount(card, 6);
+        history->setChannelLoader([](const QString &, QJsonValue, QObject *,
+                                    ChannelBanTimelineReply done) {
+            done(ChannelBanTimelinePage{{{QStringLiteral("10.12.2026 10:00"),
+                uiText("Ban lifted"), QStringLiteral("Earlier message"), true, false}}, {}});
+        });
+        history->appendRows({{now, QStringLiteral("fixture_one"), BanStatus::Unresolved,
+                              {}, QStringLiteral("Hello"), false, 5}}, false);
+        settle();
+        auto *total = history->findChild<QToolButton *>("UsercardBanTotal");
+        auto *divider = history->findChild<QWidget *>("UsercardBanDivider");
+        auto *scroll = history->findChild<QScrollArea *>("UsercardBanScroll");
+        auto *first = history->findChild<QWidget *>("UsercardBanHistoryCard");
+        check("One inline card fits above messages with total and divider",
+              total && total->isVisible() && total->text() == uiText("Total bans: %1").arg(6) &&
+              divider && divider->isVisible() && first && scroll &&
+              first->height() <= scroll->viewport()->height() && history->height() > emptyHeight);
+        history->appendRows({{now-10000, QStringLiteral("fixture_two"), BanStatus::Returned,
+                              now, QStringLiteral("Earlier"), false, 1}}, false);
+        settle();
+        check("The first row still fits and additional channels scroll",
+              first->height() <= scroll->viewport()->height() &&
+              scroll->verticalScrollBar()->maximum() > 0);
+        if (auto path = parser.value(QStringLiteral("screenshot")); !path.isEmpty())
+            card.grab().save(path + ".inline.png");
+        const auto drag = [&](int delta) {
+            const QPoint position = divider->rect().center();
+            const auto start = divider->mapToGlobal(position);
+            for (auto type : {QEvent::MouseButtonPress, QEvent::MouseMove, QEvent::MouseButtonRelease})
+            {
+                const QPoint shift(0, type == QEvent::MouseButtonPress ? 0 : delta);
+                QMouseEvent mouse(type, position + shift, start + shift,
+                    type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                    type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                    Qt::NoModifier);
+                QApplication::sendEvent(divider, &mouse);
+                settle();
+            }
+        };
+        const int baseHeight = history->height();
+        const auto initialGeometry = card.geometry();
+        drag(38);
+        check("Divider resizes without moving the popup", history->height() > baseHeight &&
+              card.geometry() == initialGeometry);
+        drag(-history->height());
+        check("Drag to the top collapses to the total",
+              total->isVisible() && !scroll->isVisible() && history->height() < baseHeight);
+        drag(40);
+        check("Reverse drag reopens the panel", scroll->isVisible() && history->height() >= baseHeight);
+        total->click();
+        settle();
+        check("Clicking total can collapse", !scroll->isVisible());
+        total->click();
+        settle();
+        check("Clicking total can restore", scroll->isVisible());
+        UserInfoPopupTestAccess::placeHistory(card, false);
+        check("Switching presentation preserves the original rows",
+              history->parentWidget() == banPage && history->isAncestorOf(first) &&
+              history->findChildren<QWidget *>("UsercardBanHistoryCard").size() == 2);
+        split.setModerationMode(false);
         data.userId = QStringLiteral("4949");
         data.login = QStringLiteral("another_user");
         card.setOfflinePreviewData(data);

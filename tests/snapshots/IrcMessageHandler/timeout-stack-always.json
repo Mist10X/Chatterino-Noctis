@@ -193,7 +193,7 @@
             ],
             "externalBadges": [
             ],
-            "flags": "Collapsed",
+            "flags": "DoNotTriggerNotification|Collapsed",
             "frozen": false,
             "id": "aa1baade-c9c7-4932-b518-07c6b0226914",
             "localizedName": "",

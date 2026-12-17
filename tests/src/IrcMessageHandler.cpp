@@ -1143,14 +1143,23 @@ TEST(IrcMessageHandler, DirectReplyNotificationsUseImmediateParentNotThreadRoot)
             ";reply-thread-parent-msg-id=root-id;reply-thread-parent-user-login=fixture_account" + extra +
             " :fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :fixture text";
         std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
-        return MessageBuilder::makeIrcMessage(channel.get(), message.get(), {}, "fixture text", 0, replyThread);
+        return MessageBuilder::makeIrcMessage(channel.get(), message.get(), {},
+            extra == ";mention=1" ? "@fixture_account hello" : "fixture text", 0, replyThread);
     };
     const auto [direct, directAlert] = parse("730001", "730002", {}, thread);
     EXPECT_TRUE(directAlert.playSound);
     EXPECT_TRUE(directAlert.windowAlert);
     const auto [other, otherAlert] = parse("730002", "730003", {}, thread);
     EXPECT_TRUE(other->flags.has(MessageFlag::SubscribedThread));
+    EXPECT_TRUE(other->flags.has(MessageFlag::ShowInMentions));
+    EXPECT_TRUE(other->flags.has(MessageFlag::DoNotTriggerNotification));
+    EXPECT_FALSE(direct->flags.has(MessageFlag::DoNotTriggerNotification));
+    EXPECT_TRUE(parse("730001", "730002", ";historical=1", thread).first->flags.has(
+        MessageFlag::DoNotTriggerNotification));
     EXPECT_TRUE(other->flags.has(MessageFlag::Highlighted));
+    const auto mention = parse("730002", "730003", ";mention=1", thread).first;
+    EXPECT_TRUE(mention->flags.has(MessageFlag::ShowInMentions));
+    EXPECT_FALSE(mention->flags.has(MessageFlag::DoNotTriggerNotification));
     EXPECT_FALSE(otherAlert.playSound);
     EXPECT_FALSE(otherAlert.windowAlert);
     const auto unloadedThread = parse("730001", "730002", {}, {}).second;
@@ -1176,6 +1185,8 @@ TEST(IrcMessageHandler, DirectReplyNotificationsUseImmediateParentNotThreadRoot)
     EXPECT_FALSE(parse("730002", "730003", {}, thread).second.playSound);
     getSettings()->enableThreadHighlight = true;
     getSettings()->enableDirectReplySound = false;
+    EXPECT_FALSE(parse("730002", "730003", {}, thread).first->flags.has(
+        MessageFlag::DoNotTriggerNotification));
     EXPECT_TRUE(parse("730002", "730003", {}, thread).second.playSound);
     EXPECT_TRUE(parse("730002", "730003", {}, thread).second.windowAlert);
     const auto alertOnly = parse("730001", "730002", {}, {}).second;
