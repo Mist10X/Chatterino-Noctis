@@ -10,8 +10,11 @@
 #include <boost/circular_buffer.hpp>
 #include <pajlada/signals/signal.hpp>
 #include <pajlada/signals/signalholder.hpp>
+#include <QList>
 #include <QPropertyAnimation>
 #include <QWidget>
+
+#include <vector>
 
 class QPainter;
 
@@ -32,6 +35,12 @@ public:
         const std::vector<ScrollbarHighlight> &highlights_);
     void replaceHighlight(size_t index, ScrollbarHighlight replacement);
 
+    struct InsertedMark {
+        size_t index;
+        ScrollbarHighlight value;
+    };
+    bool mergeHighlights(size_t previousSize, size_t newSize,
+                         const std::vector<InsertedMark> &inserted);
     void clearHighlights();
     void setMessageLimit(size_t limit);
 
@@ -116,10 +125,17 @@ private:
     QPropertyAnimation currentValueAnimation_;
     bool jumpingToBottom_ = false;
 
-    boost::circular_buffer<ScrollbarHighlight> highlights_;
-
+    // Row numbers stay stable when the oldest message scrolls off. Empty
+    // rows count towards the scale but require no storage or paint work.
+    struct MarkedRow {
+        qint64 row;
+        ScrollbarHighlight value;
+    };
+    QList<MarkedRow> highlights_;
+    qint64 firstRow_ = 0;
+    size_t highlightRows_ = 0;
     size_t messageLimit_;
-    void reserveHighlights(size_t count);
+    void trimHighlights();
 
     bool atBottom_{true};
 

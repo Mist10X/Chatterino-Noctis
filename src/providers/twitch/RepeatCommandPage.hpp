@@ -46,7 +46,7 @@ QWidget *makePage(QWidget *parent, const QList<Rule> &rules,
     auto *page = new QWidget(parent);
     page->setObjectName("RepeatCommandPage");
     auto *layout = new QVBoxLayout(page);
-    auto *hint = new QLabel(uiText("Send !tg 5 from your moderator account to repeat a configured message 5 times (1–%1). One batch at a time, respecting Twitch limits.")
+    auto *hint = new QLabel(uiText("Type !tg 5 as a moderator to send the saved text five times. The command stays local. One batch of 1–%1 messages at a time, subject to Twitch limits.")
                                 .arg(repeatcommand::MaxMessages), page);
     hint->setWordWrap(true);
     hint->setObjectName("MutedText");

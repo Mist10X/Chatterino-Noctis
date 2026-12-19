@@ -15,6 +15,7 @@
 #include <QComboBox>
 #include <QLineEdit>
 #include <QSpinBox>
+#include <QLabel>
 #include <QPlainTextEdit>
 #include <QTableWidget>
 #include "providers/twitch/AutoModerationRules.hpp"
@@ -33,6 +34,7 @@
 #include "providers/twitch/ModeratorReplyFeatures.hpp"
 
 #include "common/Literals.hpp"
+#include "common/UiLanguage.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/highlights/HighlightController.hpp"
 #include "controllers/ignores/IgnorePhrase.hpp"
@@ -70,7 +72,9 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
+#include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/UsercardBadges.hpp"
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
 #include "TwitchChannelTestAccess.hpp"
@@ -1043,6 +1047,140 @@ TEST(IrcMessageHandler, RaidBadgesAreDisabledAndWhisperCardsHaveNoModerationActi
     }));
 }
 
+TEST(IrcMessageHandler, DropsProgressSuppressedOnlyInServiceText)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    auto count = [&](const QByteArray &line) {
+        std::unique_ptr<Communi::IrcMessage> msg(Communi::IrcMessage::fromData(line, nullptr));
+        VectorMessageSink sink({}, MessageFlag::RecentMessage);
+        IrcMessageHandler::parseMessageInto(msg.get(), sink, channel.get());
+        return sink.messages().size();
+    };
+    EXPECT_EQ(count(R"(@msg-id=fixture;system-msg=Twitch's\sgift\sgave\sdrops\sprogress\sto\s12\susers! :tmi.twitch.tv USERNOTICE #pajlada)"), 0);
+    EXPECT_EQ(count(R"(@historical=1;msg-id=fixture;system-msg=Gifter's\sgift\sgave\sDrops\sprogress\sto\s1\suser! :tmi.twitch.tv USERNOTICE #pajlada)"), 0);
+    EXPECT_EQ(count(":tmi.twitch.tv NOTICE #pajlada :Gifter's gift gave drops progress to 100 users!"), 0);
+    EXPECT_EQ(count(R"(@msg-id=subgift;system-msg=Gifter\sgifted\sa\ssub! :tmi.twitch.tv USERNOTICE #pajlada)"), 1);
+    EXPECT_EQ(count("@id=test;user-id=123;display-name=Test :test!test@test.tmi.twitch.tv PRIVMSG #pajlada :Twitch's gift gave drops progress to 12 users!"), 1);
+}
+
+TEST(IrcMessageHandler, SevenTVBadgeReplacementInHistory)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    using F = MessageElementFlag;
+    const auto add = [](MessageBuilder &builder, const QString &name, F flag) {
+        auto emote = std::make_shared<Emote>(Emote{.name = EmoteName{name}});
+        builder.emplace<BadgeElement>(emote, flag);
+        if (flag != F::BadgeSubscription)
+            builder->externalBadges.append(name);
+    };
+    MessageBuilder old;
+    old->userID = "730001";
+    add(old, "sub", F::BadgeSubscription);
+    add(old, "7tv:A", F::BadgeSevenTV);
+    add(old, "7tv:B", F::BadgeSevenTV);
+    add(old, "other", F::BadgeChatterino);
+    old.emplace<TextElement>("fixture", F::Username);
+    const auto original = old.release();
+    const auto refresh = [&](const MessagePtr &msg, const QString &name) {
+        MessageBuilder current;
+        if (!name.isEmpty())
+            add(current, name, F::BadgeSevenTV);
+        return MessageBuilder::refreshHistoryBadges(*msg, channel.get(), current.release());
+    };
+    const auto visible = [](const MessagePtr &msg) {
+        QStringList result;
+        for (const auto &element : msg->elements)
+            if (const auto *el = dynamic_cast<const BadgeElement *>(element.get()))
+                result.append(el->getEmote()->name.string);
+        return result;
+    };
+    const auto replaced = refresh(original, "7tv:C");
+    ASSERT_TRUE(replaced);
+    const auto names = visible(replaced);
+    EXPECT_EQ(names.size(), 3);
+    EXPECT_TRUE(names.contains("sub") && names.contains("7tv:C") && names.contains("other"));
+    EXPECT_FALSE(replaced->externalBadges.contains("7tv:A"));
+    EXPECT_FALSE(replaced->externalBadges.contains("7tv:B"));
+    EXPECT_TRUE(replaced->externalBadges.contains("7tv:C"));
+    EXPECT_FALSE(refresh(replaced, "7tv:C"));
+    EXPECT_FALSE(MessageBuilder::refreshHistoryBadges(*replaced, channel.get(), {}));
+    const auto again = refresh(replaced, "7tv:D");
+    ASSERT_TRUE(again);
+    EXPECT_EQ(visible(again).size(), 3);
+    EXPECT_TRUE(visible(again).contains("7tv:D"));
+    const auto cleared = refresh(again, {});
+    ASSERT_TRUE(cleared);
+    EXPECT_EQ(visible(cleared), (QStringList{"sub", "other"}));
+    EXPECT_EQ(cleared->externalBadges, QStringList{"other"});
+    EXPECT_FALSE(refresh(cleared, {}));
+}
+
+TEST(IrcMessageHandler, MissingBadgeUsesSameArtworkInPickerAndChat)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto channel = std::make_shared<TwitchChannel>("pajlada");
+    const auto find = [](const MessagePtr &msg) -> EmotePtr {
+        for (const auto &el : msg->elements)
+        {
+            const auto *badge = dynamic_cast<const BadgeElement *>(el.get());
+            if (badge && badge->twitchBadgeSlug() == QStringLiteral("special"))
+                return badge->getEmote();
+        }
+        return {};
+    };
+    const GqlBadge item{.setID = "special", .version = "3", .title = "Flower",
+                        .image1x = "https://example.invalid/18",
+                        .image2x = "https://example.invalid/36",
+                        .image4x = "https://example.invalid/72"};
+    const auto preview = MessageBuilder::makeSelfBadgePreviewMessage(
+        channel.get(), "730001", "fixtureuser", "FixtureUser", std::nullopt,
+        {TwitchBadge("special", "3")},
+        {{"special", "3", item.title, item.image1x, item.image2x, item.image4x},
+         {"special", "4", "Other", "https://example.invalid/wrong", {}, {}}});
+    const auto icon = find(preview);
+    ASSERT_TRUE(icon);
+    EXPECT_EQ(icon->images.getImage1()->url().string, item.image1x);
+    EXPECT_EQ(icon->images.getImage1()->width(), 18);
+    EXPECT_EQ(icon->images.getImage2()->width(), 18);
+    EXPECT_EQ(icon->images.getImage3()->width(), 18);
+    auto parse = [&](QByteArray tags) {
+        const QByteArray data = "@tmi-sent-ts=1790452460376;id=chat-art;"
+            "room-id=11148817;user-id=730001;display-name=FixtureUser;"
+            "badges=" + tags + ";badge-info=;flags=;user-type=;emotes="
+            " :fixtureuser!fixtureuser@fixtureuser.tmi.twitch.tv PRIVMSG #pajlada :fixture";
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(data, nullptr));
+        return MessageBuilder::makeIrcMessage(channel.get(), irc.get(), {}, "fixture", 0).first;
+    };
+    const auto early = parse("special/3");
+    ASSERT_FALSE(find(early));
+    ASSERT_EQ(early->twitchBadges.size(), 1);
+    supplementChatBadges(*channel, {item});
+    const auto live = find(parse("special/3"));
+    ASSERT_TRUE(live);
+    EXPECT_EQ(live->images.getImage1(), icon->images.getImage1());
+    EXPECT_FALSE(find(parse("special/4")));
+    EXPECT_FALSE(find(parse("")));
+    auto other = std::make_shared<TwitchChannel>("other");
+    EXPECT_FALSE(other->twitchBadge("special", "3"));
+    auto highOnly = item;
+    highOnly.image1x.clear();
+    highOnly.image2x.clear();
+    supplementChatBadges(*other, {highOnly});
+    auto high = other->twitchBadge("special", "3");
+    ASSERT_TRUE(high);
+    EXPECT_EQ((*high)->images.getImage1()->width(), 18);
+    EXPECT_EQ((*high)->images.getImage1()->url().string, item.image4x);
+    MessageBuilder external;
+    auto restored = MessageBuilder::refreshHistoryBadges(*early, channel.get(), external.release());
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(find(restored));
+}
+
 TEST(IrcMessageHandler, RaidNoticeFromHistoryDoesNotGiveAnyoneABadge)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
@@ -1381,7 +1519,7 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "730601",
                                               {"repeattest"}, "repeattest");
 
-    const QJsonObject command{{"channel", "repeattest"}, {"triggers", QJsonArray{"!tg"}},
+    const QJsonObject command{{"channel", "repeattest"}, {"triggers", QJsonArray{"!tg", "!тг"}},
         {"reply", "fixture answer"}, {"repeatCommand", true}};
     QFile rules(QDir(app.getPaths().settingsDirectory).filePath("moderator-auto-replies-730601.json"));
     ASSERT_TRUE(rules.open(QIODevice::WriteOnly));
@@ -1396,6 +1534,7 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     QEventLoop firstBatch;
     pajlada::Signals::ScopedConnection connection(channel->sendMessageSignal.connect(
         [&](const QString &text, bool &sent) {
+            EXPECT_EQ(repeatcommand::privilegedSpacing(channel.get()), repeatcommand::CommandSpacingMs);
             EXPECT_EQ(text, "fixture answer");
             sent = true;
             if (++sends == 20)
@@ -1420,6 +1559,7 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     EXPECT_EQ(sends, 0); // The triggering message consumes the first send slot.
     QTimer::singleShot(5000, &firstBatch, &QEventLoop::quit);
     firstBatch.exec();
+    EXPECT_EQ(repeatcommand::privilegedSpacing(channel.get()), repeatcommand::PrivilegedSendSpacingMs);
     ASSERT_EQ(sends, 20);
 
     loseRole = true;
@@ -1430,6 +1570,33 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     drain.exec();
     EXPECT_EQ(sends, 21);
     EXPECT_FALSE(module->canAutomoderate(*channel));
+
+    loseRole = false;
+    using Result = repeatcommand::InputResult;
+    bool open = true;
+    const auto local = [&](const QString &text) {
+        return repeatcommand::dispatchInput(*channel, text, [&open] { return open; });
+    };
+    EXPECT_EQ(local("!other 5"), Result::Unmatched);
+    EXPECT_EQ(local("!tg 5"), Result::Unavailable);
+    TwitchChannelTestAccess::setMod(*channel, true);
+    EXPECT_EQ(local("!tg"), Result::InvalidCount);
+    EXPECT_EQ(local("!tg 0"), Result::InvalidCount);
+    EXPECT_EQ(local("!tg 21"), Result::InvalidCount);
+    EXPECT_EQ(local("!tg 3 extra"), Result::InvalidCount);
+    const int before = sends;
+    ASSERT_EQ(local("!Тг  5"), Result::Handled);
+    EXPECT_EQ(local("!tg 1"), Result::Busy);
+    EXPECT_EQ(sends, before);
+    QEventLoop localBatch;
+    QTimer::singleShot(600, &localBatch, &QEventLoop::quit);
+    localBatch.exec();
+    EXPECT_EQ(sends, before + 5);
+    ASSERT_EQ(local("!tg 2"), Result::Handled);
+    open = false;
+    QTimer::singleShot(200, &localBatch, &QEventLoop::quit);
+    localBatch.exec();
+    EXPECT_EQ(sends, before + 5);
 }
 
 TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLoss)
@@ -2754,6 +2921,258 @@ TEST(IrcMessageHandler, AutoModerationGroupsSaveAndOrganizeMoreThanOneHundredRul
     });
 }
 
+TEST(IrcMessageHandler, AntiSpamLiveChatWarningsActionsAndEditor)
+{
+    using namespace automoderation;
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts = app.accounts.twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("spamfixture", "", "", "730801"));
+    accounts.load();
+    accounts.currentUsername = "spamfixture";
+    const auto room = [&](const QString &name, const QString &id, bool mod) {
+        auto ch = std::make_shared<TwitchChannel>(name);
+        TwitchChannelTestAccess::setRoomId(*ch, id);
+        TwitchChannelTestAccess::setMod(*ch, mod);
+        app.twitch.mockChannels[name] = ch;
+        return ch;
+    };
+    const auto language = activeUiLanguage();
+    const auto restoreLanguage = qScopeGuard([language] { initializeUiLanguage(language); });
+    initializeUiLanguage("ru");
+    auto live = room("spam_a", "730802", true);
+    auto guest = room("spam_b", "730803", false);
+    auto banned = room("spam_c", "730804", true);
+    auto deleted = room("spam_d", "730805", true);
+    auto test = room("spam_e", "730806", true);
+    for (auto &ch : {live, banned, guest})
+        ch->setSeventvEmotes(makeEmotes(Emote{.name = {u"mad"_s}}));
+    app.seventvEmotes.setGlobalEmotes(makeEmotes(Emote{.name = {u"global7"_s}}));
+    auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
+    moderator::Policy policy;
+    policy.revision = 1;
+    policy.version = "1.0.0";
+    policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
+    policy.allowed = {"730801"};
+    policy.source = "return function(t,r) return nil end";
+    ModeratorAutoRepliesTestAccess::configure(*module, policy, "730801",
+        {live->getName(), guest->getName(), banned->getName(), deleted->getName(), test->getName()}, live->getName());
+
+    Config config{"730802", true, false, {"excluded"}};
+    config.spam.warn = config.spam.punish = true;
+    config.spam.warning = "@{user} stop {count}/{seconds}";
+    config.spam.reason = "spam";
+    QJsonObject rooms{{live->getName(), encode(config)}};
+    config.roomId = guest->roomId();
+    config.rules.append(Rule{Kind::Words, "repeat"});
+    rooms.insert(guest->getName(), encode(config));
+    config.rules.clear();
+    config.dryRun = true;
+    config.roomId = test->roomId();
+    rooms.insert(test->getName(), encode(config));
+    config.dryRun = config.spam.warn = false;
+    config.spam.punishAt = 2;
+    config.spam.ignoreSevenTVOnly = false;
+    config.spam.action = SpamAction::Ban;
+    config.roomId = banned->roomId();
+    rooms.insert(banned->getName(), encode(config));
+    config.spam.ignoreSevenTVOnly = true;
+    config.spam.action = SpamAction::Delete;
+    config.roomId = deleted->roomId();
+    rooms.insert(deleted->getName(), encode(config));
+    const auto path = QDir(app.getPaths().settingsDirectory)
+                          .filePath("noctis-auto-moderation-730801.json");
+    {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{"schema",1},{"channels",rooms},
+                                             {"journal",QJsonArray{}}}).toJson());
+    }
+    ASSERT_TRUE(permittedAutoModeration(*live));
+    ASSERT_FALSE(permittedAutoModeration(*guest));
+    QStringList warnings;
+    for (const auto &ch : {live, guest, banned, deleted, test})
+        std::ignore = ch->sendReplySignal.connect([&, name = ch->getName()](
+            const QString &text, const QString &parent, bool &sent) {
+            EXPECT_TRUE(parent.isEmpty());
+            warnings.append(name + u'/' + text);
+            sent = true;
+        });
+
+    int actions = 0;
+    EXPECT_CALL(app.helix,banUser(QString("730802"),QString("730801"),QString("730810"),
+                                  std::optional<int>(30),QString("spam"),testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto,auto,auto done,auto){++actions;done();});
+    EXPECT_CALL(app.helix,banUser(QString("730804"),QString("730801"),QString("730810"),
+                                  std::optional<int>{},QString("spam"),testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto,auto,auto done,auto){++actions;done();});
+    const QByteArray id = "b73c4a5b-f0ca-4677-9023-172acbd96957";
+    EXPECT_CALL(app.helix,deleteChatMessages(QString("730805"), QString("730801"),
+                                            QString::fromUtf8(id),testing::_,testing::_))
+        .WillOnce([&](auto,auto,auto,auto done,auto){++actions;done();});
+    const auto post = [&](auto ch, QByteArray mid, QByteArray login = "viewer",
+                          QByteArray user = "730810", QByteArray extra = "", QByteArray body = {}) {
+        if (body.isEmpty())
+            body = ch == live ? "mad hello" : ch == guest || ch == test ? "repeat" : "mad";
+        const auto raw = "@id=" + mid + ";room-id=" + ch->roomId().toUtf8() +
+            ";user-id=" + user + ";badges=" + extra + ";display-name=VieWer;tmi-sent-ts=" +
+            QByteArray::number(QDateTime::currentMSecsSinceEpoch()) +
+            " :" + login + "!" + login + "@" + login + ".tmi.twitch.tv PRIVMSG #" +
+            ch->getName().toUtf8() + " :" + body;
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(raw, nullptr));
+        ASSERT_TRUE(irc);
+        observeAutoModerationMessage(*ch, irc->tags(), QString::fromUtf8(login),
+                                     QString::fromUtf8(body));
+        drainModerationIo();
+    };
+    for (int i = 0; i < 6; ++i)
+    {
+        const auto key = QByteArray::number(i);
+        post(live, "vip" + key, "vipuser", "730811", "vip/1");
+        post(live, "excluded" + key, "excluded", "730812");
+        post(live, "self" + key, "spamfixture", "730801");
+        post(live, "old" + key, "viewer", "730810", ";historical=1");
+        post(live, "shared" + key, "viewer", "730810", ";source-room-id=900");
+        post(test, "test" + key);
+    }
+    EXPECT_TRUE(warnings.isEmpty());
+    EXPECT_EQ(actions, 0);
+    post(live, "before1");
+    post(live, "before2");
+    for (int i = 0; i < 6; ++i)
+    {
+        const auto key = QByteArray::number(i);
+        post(live, "mad" + key, "viewer", "730810", {}, "mad");
+        post(live, "combo" + key, "other", "730813", {}, " mad   global7 mad  ");
+        post(guest, "global" + key, "viewer", "730810", {}, "global7");
+    }
+    EXPECT_TRUE(warnings.isEmpty());
+    EXPECT_EQ(actions, 0);
+    post(live, "one");
+    post(live, "two");
+    post(live, "other", "other", "730813");
+    post(live, "one");
+    EXPECT_TRUE(warnings.isEmpty());
+    post(live, "three");
+    post(live, "three");
+    post(live, "four");
+    EXPECT_EQ(warnings, QStringList({"spam_a/@VieWer stop 3/30"}));
+    EXPECT_EQ(actions, 0);
+    post(live, "five");
+    post(live, "five");
+    EXPECT_EQ(actions, 1);
+    post(banned, "first");
+    post(banned, "second");
+    post(deleted, "first");
+    post(deleted, id);
+    EXPECT_EQ(actions, 3);
+    TwitchChannelTestAccess::setMod(*guest, true);
+    EXPECT_TRUE(permittedAutoModeration(*guest));
+    TwitchChannelTestAccess::setMod(*guest, false);
+    EXPECT_FALSE(permittedAutoModeration(*guest));
+    for (int i = 0; i < 9; ++i)
+        post(guest, "guest" + QByteArray::number(i));
+    EXPECT_EQ(warnings.size(), 1);
+    EXPECT_EQ(actions, 3);
+    {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+        const auto history = readModerationData(file).value("journal").toArray();
+        QStringList results;
+        for (const auto &value : history)
+            if (value.toObject().value("channel").toString() == test->getName())
+                results.append(value.toObject().value("status").toString());
+        EXPECT_EQ(results, QStringList({"Test: would warn", "Test: would perform action"}));
+    }
+
+    QTimer::singleShot(0, [&] {
+        auto *dialog = automationdialog::current();
+        ASSERT_NE(dialog, nullptr);
+        const auto close = qScopeGuard([dialog] { dialog->reject(); });
+        auto *tabs = dialog->findChild<QTabWidget *>("AutoModerationTabs");
+        auto *picker = dialog->findChild<QComboBox *>("AutoModerationChannel");
+        auto *warn = dialog->findChild<QSpinBox *>("AntiSpamWarnAt");
+        auto *punish = dialog->findChild<QCheckBox *>("AntiSpamPunish");
+        auto *save = dialog->findChild<QPushButton *>("SaveRules");
+        auto *page = dialog->findChild<QScrollArea *>("AntiSpamScroll");
+        auto *skip = dialog->findChild<QCheckBox *>("AntiSpamIgnoreSevenTVOnly");
+        ASSERT_TRUE(tabs && picker && warn && punish && save && page && skip);
+        EXPECT_TRUE(tabs->tabText(tabs->indexOf(page)).contains(uiText("Anti-spam (Test)")));
+        EXPECT_EQ(picker->findText(guest->getName()), -1);
+        tabs->setCurrentWidget(page);
+        EXPECT_EQ(picker->findText(guest->getName()), -1);
+        picker->setCurrentText(test->getName());
+        EXPECT_TRUE(punish->isEnabled());
+        EXPECT_EQ(warn->value(), 3);
+        warn->setValue(5);
+        save->click();
+        {
+            QFile file(path);
+            ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+            EXPECT_EQ(QJsonDocument::fromJson(file.readAll()).object().value("channels").toObject(), rooms);
+        }
+        EXPECT_TRUE(skip->isChecked());
+        skip->click();
+        warn->setValue(4);
+        auto *status = dialog->findChild<QLabel *>("AutoModerationStatus");
+        ASSERT_TRUE(status);
+        EXPECT_TRUE(status->text().isEmpty());
+        picker->setCurrentText(live->getName());
+        EXPECT_EQ(warn->value(), 3);
+        picker->setCurrentText(test->getName());
+        EXPECT_EQ(warn->value(), 4);
+        EXPECT_FALSE(skip->isChecked());
+        QCoreApplication::processEvents();
+        if (const auto screenshot = qEnvironmentVariable("NOCTIS_SPAM_SCREENSHOT"); !screenshot.isEmpty())
+            EXPECT_TRUE(dialog->grab().save(screenshot));
+        save->click();
+    });
+    openAutoModeration(nullptr);
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto saved = QJsonDocument::fromJson(file.readAll()).object().value("channels").toObject();
+    EXPECT_EQ(saved.value(live->getName()), rooms.value(live->getName()));
+    EXPECT_EQ(saved.value(guest->getName()), rooms.value(guest->getName()));
+    EXPECT_EQ(saved.value(test->getName()).toObject().value("antiSpam").toObject().value("warnAt").toInt(), 4);
+    EXPECT_FALSE(saved.value(test->getName()).toObject().value("antiSpam").toObject()
+                     .value("ignoreSevenTVOnly").toBool(true));
+    file.close();
+
+    // Save after two messages, then change both threshold and interval.
+    post(test, "keep1", "keepuser", "730819");
+    post(test, "keep2", "keepuser", "730819");
+    post(test, "keep2", "keepuser", "730819");
+    QTimer::singleShot(0, [&] {
+        auto *dialog = automationdialog::current();
+        ASSERT_NE(dialog, nullptr);
+        const auto close = qScopeGuard([dialog] { dialog->reject(); });
+        auto *tabs = dialog->findChild<QTabWidget *>("AutoModerationTabs");
+        auto *picker = dialog->findChild<QComboBox *>("AutoModerationChannel");
+        auto *limit = dialog->findChild<QSpinBox *>("AntiSpamWarnAt");
+        auto *period = dialog->findChild<QSpinBox *>("AntiSpamWindowSeconds");
+        auto *save = dialog->findChild<QPushButton *>("SaveRules");
+        ASSERT_TRUE(tabs && picker && limit && period && save);
+        tabs->setCurrentWidget(dialog->findChild<QScrollArea *>("AntiSpamScroll"));
+        picker->setCurrentText(test->getName());
+        limit->setValue(3);
+        period->setValue(180);
+        save->click();
+        save->click();
+    });
+    openAutoModeration(nullptr);
+    invalidateAutoModerationTimeouts(*guest);
+    post(test, "keep2", "keepuser", "730819");
+    post(test, "keep3", "keepuser", "730819");
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto afterSave = readModerationData(file).value("journal").toArray();
+    QStringList triggers;
+    for (const auto &row : afterSave)
+        if (row.toObject().value("target").toString() == "keepuser")
+            triggers.append(row.toObject().value("id").toString());
+    EXPECT_EQ(triggers, QStringList({"730806/keep3"}));
+    file.close();
+}
+
 TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
 {
     using namespace automoderation;
@@ -2879,7 +3298,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         auto *tabs=dialog->findChild<QTabWidget *>("AutoModerationTabs");
         auto *dry=dialog->findChild<QCheckBox *>("AutoModerationDryRun");
         auto *save=dialog->findChild<QPushButton *>("SaveRules");
-        EXPECT_TRUE(tabs && tabs->count()==4);
+        EXPECT_TRUE(tabs && tabs->count()==5);
         EXPECT_TRUE(dry && save);
         if(tabs)
         {

@@ -402,20 +402,22 @@ void MessageLayoutContainer::paintElements(QPainter &painter,
     }
 }
 
-QRegion MessageLayoutContainer::paintAnimatedElements(QPainter &painter,
-                                                      qreal yOffset,
-                                                      bool isCollapsed) const
+void MessageLayoutContainer::paintAnimatedElements(
+    QPainter &painter, qreal yOffset, bool isCollapsed,
+    AnimationRegions *animations) const
 {
-    QRegion paintedRegion;
     for (const auto &element : this->elements_)
     {
         if (isCollapsed && element->getLine() > 0)
         {
             continue;
         }
-        paintedRegion += element->paintAnimated(painter, yOffset);
+        auto painted = element->paintAnimated(painter, yOffset);
+        if (animations && !painted.region.isEmpty())
+        {
+            animations->add(std::move(painted));
+        }
     }
-    return paintedRegion;
 }
 
 void MessageLayoutContainer::paintSelection(QPainter &painter,

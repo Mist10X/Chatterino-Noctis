@@ -22,6 +22,7 @@
 #include <QSet>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -60,6 +61,7 @@ public:
     // Some upstreams impose a hard cap below the requested query limit.
     std::vector<int> maxRows{0, 0, 0};
     // Per mirror: a status answered instead of lines (0 = lines).
+    std::vector<int> delayMs{0, 0, 0};
     std::vector<int> status{0, 0, 0};
     std::vector<QByteArray> statusBody{3};
     std::vector<std::vector<qint64>> arrivals{3};
@@ -145,10 +147,17 @@ private:
                 body = "No user logs found";
             }
         }
-        socket->write(head + "\r\nContent-Type: text/plain\r\nConnection: close\r\n"
+        const QByteArray reply = head + "\r\nContent-Type: text/plain\r\nConnection: close\r\n"
                              "Content-Length: " +
-                      QByteArray::number(body.size()) + "\r\n\r\n" + body);
-        socket->disconnectFromHost();
+                      QByteArray::number(body.size()) + "\r\n\r\n" + body;
+        const auto sendReply = [socket, reply] {
+            socket->write(reply);
+            socket->disconnectFromHost();
+        };
+        if (const auto delay = this->delayMs[size_t(mirror)]; delay > 0)
+            QTimer::singleShot(delay, socket, sendReply);
+        else
+            sendReply();
     }
 };
 

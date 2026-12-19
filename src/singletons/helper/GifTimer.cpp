@@ -36,8 +36,7 @@ void GIFTimer::initialize()
             return;
         }
 
-        this->position_ += GIF_FRAME_LENGTH;
-        this->signal.invoke();
+        this->advance();
         getApp()->getWindows()->repaintGifEmotes();
     });
 }

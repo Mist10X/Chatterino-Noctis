@@ -225,6 +225,27 @@ void SeventvPaints::refreshOwn()
     }
 }
 
+void SeventvPaints::refreshEquipped()
+{
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    if (!account || account->isAnon())
+        return;
+    // Do not wait for the usual own-account cache window. The existing
+    // batch queue still deduplicates reads and enforces its backoff.
+    auto request = [this, id = account->getUserId()] {
+        const auto current = getApp()->getAccounts()->twitch.getCurrent();
+        if (!current || current->isAnon() || current->getUserId() != id)
+            return;
+        {
+            std::unique_lock lock(this->mutex_);
+            this->lookupTimes_.erase(current->getUserName().toLower());
+        }
+        this->refreshOwn();
+    };
+    request();
+    QTimer::singleShot(3000, this, request);
+}
+
 void SeventvPaints::refreshActive()
 {
     if (!getSettings()->displaySevenTVPaints && !getSettings()->showBadgesSevenTV)

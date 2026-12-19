@@ -112,6 +112,43 @@ TEST(RepeatCommand, StrictCountAndWholeCommand)
     EXPECT_FALSE(ownsCommand({}, {}, {}, true));
 }
 
+TEST(RepeatCommand, FastCommandsKeepEventSpacingSeparate)
+{
+    using namespace repeatcommand;
+    static_assert(CommandSpacingMs < CommandIntervalMs && CommandIntervalMs < IntervalMs);
+    EXPECT_EQ(privilegedSpacing(nullptr), PrivilegedSendSpacingMs);
+    Batch batch;
+    QEventLoop loop;
+    QElapsedTimer clock;
+    clock.start();
+    int sent = 0;
+    qint64 last = 0;
+    qint64 finished = 0;
+    qint64 event = 0;
+    ASSERT_TRUE(batch.startCommand(MaxMessages, [&] {
+        const auto now = clock.elapsed();
+        EXPECT_GE(now - last, CommandSpacingMs);
+        last = now;
+        if (++sent == MaxMessages)
+            finished = now;
+        return true;
+    }));
+    EXPECT_EQ(sent, 0);
+    EXPECT_FALSE(batch.startCommand(1, [] { return true; }));
+    ASSERT_TRUE(batch.enqueue(1, [&] {
+        event = clock.elapsed();
+        loop.quit();
+        return true;
+    }));
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    loop.exec();
+    EXPECT_EQ(sent, MaxMessages);
+    EXPECT_GE(event - finished, IntervalMs - 1);
+    EXPECT_FALSE(batch.active());
+    RecordProperty("batch_ms", static_cast<int>(finished));
+    RecordProperty("event_gap_ms", static_cast<int>(event - finished));
+}
+
 TEST(RepeatCommand, BatchIsBoundedAndStopsOnRejectedDispatch)
 {
     using namespace repeatcommand;

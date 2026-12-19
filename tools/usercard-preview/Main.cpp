@@ -65,6 +65,10 @@
 #else
 #    include "providers/twitch/TwitchAccount.hpp"
 #    include "widgets/dialogs/TwitchBadgePickerDialog.hpp"
+#    include "widgets/dialogs/UsercardEquip.hpp"
+#    ifdef NOCTIS_EQUIP_FIXTURE
+#        include "mocks/Helix.hpp"
+#    endif
 #    include "widgets/dialogs/EmotePopup.hpp"
 #    include "widgets/dialogs/SelectChannelDialog.hpp"
 #    include "widgets/helper/ResizingTextEdit.hpp"
@@ -108,9 +112,12 @@
 #endif
 #include "widgets/Label.hpp"
 #include "widgets/splits/Split.hpp"
+#include "singletons/helper/GifTimer.hpp"
 
 #include <IrcMessage>
 #include <QApplication>
+#include <QAbstractButton>
+#include <QThread>
 #include <QCommandLineParser>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -839,6 +846,106 @@ struct EmotePickerPreviewCheck {
     }
 };
 struct BadgePickerPreviewCheck {
+    static TwitchBadgePickerDialog *offlinePicker()
+    {
+        auto *picker = new TwitchBadgePickerDialog(nullptr);
+        picker->initialFetchDone_ = true;
+        picker->setAttribute(Qt::WA_DontShowOnScreen);
+        return picker;
+    }
+
+    static bool checkGridReuse(const GqlBadge &sample)
+    {
+        auto channel = std::make_shared<TwitchChannel>("grid_fixture");
+        TwitchBadgePickerDialog dialog(channel.get());
+        dialog.initialFetchDone_ = true;
+        dialog.badges_.useCustomChannelBadge = true;
+        for (int i = 0; i < 350; ++i)
+        {
+            auto item = sample;
+            item.title = QStringLiteral("Owned %1").arg(i);
+            item.setID = QStringLiteral("test-set-%1").arg(i);
+            dialog.badges_.availableGlobal.append(item);
+            dialog.badges_.availableChannel.append(item);
+        }
+        dialog.rebuildContent();
+        dialog.show();
+        const auto countVisible = [&] {
+            int count = 0;
+            for (auto *button :
+                 dialog.contentWidget_->findChildren<QPushButton *>())
+            {
+                if (button->accessibleName().startsWith("Owned ") &&
+                    button->isVisible())
+                {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        using View = TwitchBadgePickerDialog::View;
+        for (auto view : {View::GlobalBadges, View::ChannelBadges})
+        {
+            if (dialog.view_ != view)
+            {
+                dialog.switchView(view);
+            }
+            owntimeout::pump(200);
+            QPointer<QPushButton> last;
+            for (auto *button :
+                 dialog.contentWidget_->findChildren<QPushButton *>())
+            {
+                if (button->accessibleName() == "Owned 349")
+                {
+                    last = button;
+                }
+            }
+            const auto children =
+                dialog.contentWidget_->findChildren<QWidget *>().size();
+            if (!last || !last->isEnabled() || countVisible() != 350)
+            {
+                return false;
+            }
+            dialog.searchInput_->setText("OWNED 349");
+            owntimeout::pump(20);
+            if (!last || !last->isVisible() || countVisible() != 1)
+            {
+                return false;
+            }
+            for (int i = 0; i < 8; ++i)
+            {
+                dialog.searchInput_->setText(QStringLiteral("absent%1").arg(i));
+            }
+            owntimeout::pump(20);
+            auto *empty = dialog.findChild<QLabel *>("TwitchBadgePickerEmpty");
+            if (!last || last->isVisible() || !empty || !empty->isVisible() ||
+                countVisible() != 0 ||
+                children !=
+                    dialog.contentWidget_->findChildren<QWidget *>().size())
+            {
+                return false;
+            }
+            dialog.searchInput_->setText("TEST-set-349");
+            owntimeout::pump(20);
+            if (!last || !last->isVisible() || countVisible() != 1)
+            {
+                return false;
+            }
+            dialog.searchInput_->clear();
+            dialog.resize(
+                dialog.width() + (view == View::GlobalBadges ? 100 : -100),
+                dialog.height());
+            owntimeout::pump(80);
+            if (!last || !last->isVisible() || countVisible() != 350 ||
+                dialog.scrollArea_->horizontalScrollBar()->maximum() > 0 ||
+                !dialog.scrollArea_->verticalScrollBar()->maximum())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool checkAccountNames()
     {
         auto channel = std::make_shared<TwitchChannel>("badge_names_fixture");
@@ -901,6 +1008,11 @@ struct BadgePickerPreviewCheck {
         asset.fill(QColor("#529bea"));
         if (!asset.save(path + ".asset.png"))
             return false;
+        if (!checkGridReuse(badge))
+        {
+            std::fprintf(stderr, "badge picker grid reuse failed\n");
+            return false;
+        }
         dialog->badges_.availableGlobal.append(badge);
         dialog->rebuildContent();
         dialog->show();
@@ -939,35 +1051,16 @@ struct BadgePickerPreviewCheck {
             const bool fontMatches = setting && setting->font().family() ==
                 getApp()->getFonts()->getFont(FontStyle::ChatMedium, dialog->scale()).family() &&
                 dialog->globalTabButton_->font().family() == setting->font().family();
-            dialog->eventBadgesLoaded_ = true;
-            dialog->eventBadgesCacheTime_ = QDateTime::currentDateTimeUtc();
-            for (int i = 0; i < 32; ++i)
-            {
-                dialog->eventBadgesCache_.append(EventBadge{
-                    .id = QString("fixture-event-%1").arg(i),
-                    .name = QString("Fixture event badge %1").arg(i),
-                    .imageUrl = badge.image4x,
-                    .startAt = QDateTime::currentDateTimeUtc().addDays(-1),
-                    .endAt = QDateTime::currentDateTimeUtc().addDays(1),
-                    .free = i % 2 == 0});
-            }
-            dialog->switchView(TwitchBadgePickerDialog::View::EventBadges);
             owntimeout::pump(240);
-            const auto *price = dialog->findChild<QLabel *>("TwitchBadgePickerEventBadgePrice");
-            const bool eventTranslated = price && price->text() == uiText("Free");
-            const auto priceLabels = dialog->findChildren<QLabel *>("TwitchBadgePickerEventBadgePrice");
-            const int viewportWidth = dialog->scrollArea_->viewport()->width();
-            bool priceFits = priceLabels.size() == 32;
-            for (const auto *label : priceLabels)
-            {
-                const auto left = label->mapTo(dialog->scrollArea_->viewport(), QPoint(0, 0)).x();
-                priceFits &= label->contentsRect().width() >= QFontMetrics(label->font()).horizontalAdvance(label->text()) &&
-                             left >= 0 && left + label->width() <= viewportWidth;
-            }
             const bool finished = !dialog->contentWidget_->graphicsEffect();
-            dialog->grab().save(path + ".event.png");
-            std::fprintf(stderr, "picker: rounded=%d hover=%d closed=%d animation=%d/%d translated=%d font=%d event=%d tab=%d/%d 32-price-labels-fit=%d columns=%d\n",
-                         rounded, shown, previewClosed, applying, applied, translated, fontMatches, eventTranslated, tabAnimation, finished, priceFits, dialog->badgeGridColumns());
+            const auto seven = dialog->sevenTabButton_;
+            const bool tabs = seven->isVisible() && seven->text() == "7TV" &&
+                seven->mapTo(dialog, QPoint{}).y() == dialog->colorTabButton_->mapTo(dialog, QPoint{}).y() &&
+                seven->mapTo(dialog, QPoint{}).x() > dialog->colorTabButton_->mapTo(dialog, QPoint{}).x() &&
+                !seven->isEnabled();
+            dialog->grab().save(path + ".tabs.png");
+            std::fprintf(stderr, "picker: rounded=%d hover=%d closed=%d animation=%d/%d translated=%d font=%d tabs=%d/%d/%d columns=%d\n",
+                         rounded, shown, previewClosed, applying, applied, translated, fontMatches, tabs, tabAnimation, finished, dialog->badgeGridColumns());
             const auto drag = [&](QPoint edge, QPoint delta) {
                 auto *grip = dialog->childAt(edge);
                 if (grip != dialog->resizeGrip_)
@@ -1011,7 +1104,7 @@ struct BadgePickerPreviewCheck {
             std::fprintf(stderr, "picker resize: expanded=%d reflow=%d reduced=%d retained=%d\n",
                          expanded, reflowed, reduced, keptSize);
             const bool ok = rounded && shown && previewClosed && applying && applied &&
-                translated && fontMatches && eventTranslated && priceFits && tabAnimation && finished &&
+                translated && fontMatches && tabs && tabAnimation && finished &&
                 expanded && reflowed && reduced && keptSize;
             delete dialog.data();
             return ok;
@@ -1702,6 +1795,11 @@ int main(int argc, char **argv)
         {{QStringLiteral("roles-checks")},
          QStringLiteral("Exercise the actual role page and provider against a "
                         "process-owned synthetic local server")},
+        {{QStringLiteral("inventory-resize")},
+         QStringLiteral("Measure inventory resizing with large collections in all three tabs")},
+        {{QStringLiteral("inventory-checks")},
+         QStringLiteral("Check 7TV collections in the real popup with offline fixtures"),
+         QStringLiteral("sample")},
         {{QStringLiteral("large-badge-checks")},
          QStringLiteral("Verify large badge collections fit and scroll in the actual user card")},
         {{QStringLiteral("scripted-checks")},
@@ -3436,6 +3534,685 @@ int main(int argc, char **argv)
     bool checksPassed = true;
 
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+    if (parser.isSet(QStringLiteral("inventory-checks")))
+    {
+        QTimer::singleShot(240, &popup, [&] {
+            auto *strip = popup.findChild<QWidget *>("UsercardObservedBadges");
+            auto *inventory = popup.findChild<QWidget *>("UsercardInventory");
+            auto *facts = popup.findChild<QWidget *>("UsercardFacts");
+            auto *buttons = popup.findChild<QWidget *>("UsercardQuickActions");
+            auto *scroll = popup.findChild<QScrollArea *>("SevenTVScroll");
+            auto tab = [&](int i) {
+                return popup.findChild<QAbstractButton *>(QString("InventoryTab%1").arg(i));
+            };
+            auto check = [&](const char *name, bool pass) {
+                checks.append(QJsonObject{{"name", name}, {"pass", pass}});
+                checksPassed &= pass;
+                if (!pass)
+                    qWarning() << "Inventory check failed:" << name;
+            };
+            const QString path = parser.value("screenshot");
+            auto capture = [&](QString suffix) {
+                owntimeout::pump(120);
+                if (!path.isEmpty())
+                    check("capture", popup.grab().save(path + suffix + ".png"));
+            };
+            const bool found = strip && scroll && inventory && facts && buttons &&
+                               tab(0) && tab(1) && tab(2) && tab(3);
+            check("real inventory controls", found);
+            if (found)
+            {
+                QJsonArray badges, paints;
+                QVariantMap icons;
+                // Match v4's ordering: the still and animated WebP have
+                // identical dimensions. Only the latter should be displayed.
+                auto animatedAsset = [&](const QString &kind, QSize size) {
+                    const QString base = "https://cdn.7tv.app/" + kind + "/demo/2x";
+                    QPixmap first(size), second(size);
+                    first.fill(QColor("#fb778f"));
+                    second.fill(QColor("#6eeacb"));
+                    const auto image = Image::fromPixmap(first);
+                    // Six 20 ms clock ticks must pass the frame boundary.
+                    chatterino::detail::assignFrames(image, {{first, 110}, {second, 110}});
+                    icons.insert(base + ".webp", QVariant::fromValue(image));
+                    icons.insert(base + "_static.webp", first);
+                    QJsonArray files;
+                    for (const auto &suffix : {"_static.webp", ".webp"})
+                        files.append(QJsonObject{{"url", base + suffix},
+                            {"width", size.width()}, {"height", size.height()}});
+                    return files;
+                };
+                const auto movingBadge = animatedAsset("badge", QSize(36, 36));
+                const auto movingPaint = animatedAsset("paint", QSize(256, 64));
+                const bool resizing = parser.isSet("inventory-resize");
+                const int badgeCount = resizing ? 96 : 16;
+                const auto badgeIcons = fixtureBadgeCollection(badgeCount);
+                for (int i = 0; i < badgeCount; ++i)
+                {
+                    const auto id = QString::number(i);
+                    const auto image = badgeIcons[i]->images.getImage1()->pixmapOrLoad();
+                    if (image)
+                        icons.insert(id, *image);
+                    const QJsonObject badge{{"name", "Badge " + id},
+                        {"images", i == 7 ? movingBadge : QJsonArray{QJsonObject{{"url", id}}}}};
+                    badges.append(QJsonObject{{"accessible", i < 12},
+                        {"to", QJsonObject{{"badgeId", id}, {"badge", badge}}}});
+                }
+                badges.append(badges.first());
+                for (int i = 0; i < 120; ++i)
+                {
+                    const auto id = QString::number(i);
+                    const auto color = QColor::fromHsv(i * 43 % 360, 180, 255);
+                    const auto start = color.name() + "ff";
+                    const QJsonObject gradient{{"__typename", i % 2 ? "PaintLayerTypeRadialGradient" : "PaintLayerTypeLinearGradient"},
+                        {"angle", 120}, {"stops", QJsonArray{
+                            QJsonObject{{"at", 0}, {"color", QJsonObject{{"hex", start}}}},
+                            QJsonObject{{"at", 1}, {"color", QJsonObject{{"hex", "#fff4a8ff"}}}}}}};
+                    const auto layer = i == 11 ? QJsonObject{{"__typename", "PaintLayerTypeImage"},
+                                                               {"images", movingPaint}} : gradient;
+                    const QJsonObject paint{{"name", "Aurora " + id},
+                        {"data", QJsonObject{{"layers", QJsonArray{QJsonObject{{"ty", layer}}}}}}};
+                    paints.append(QJsonObject{{"accessible", i % 4 != 0},
+                        {"to", QJsonObject{{"paintId", id}, {"paint", paint}}}});
+                }
+                auto response = [](QJsonValue profile) {
+                    const QJsonObject users{{"userByConnection", profile}};
+                    return QJsonObject{{"data", QJsonObject{{"users", users}}}};
+                };
+                const auto bundle = response(QJsonObject{
+                    {"id", "fixture-profile"},
+                    {"style", QJsonObject{{"activeBadgeId", "7"}, {"activePaintId", "11"}}},
+                    {"inventory", QJsonObject{{"badges", badges}, {"paints", paints}}}});
+                auto open = [&](int count, QJsonObject data) {
+                    popup.setProperty("inventoryFixture", data);
+                    popup.setProperty("inventoryPixmaps", icons);
+                    current.earnedBadges = fixtureBadgeCollection(count);
+                    popup.setOfflinePreviewData(current);
+                    popup.resize(width, height);
+                    owntimeout::pump(160);
+                    check("collapsed", !inventory->isVisible());
+                    clickBadgeChip(strip, popup.scale());
+                    owntimeout::pump(count > 20 ? 2030 : 1120);
+                    check("switcher without a duplicate chevron", inventory->isVisible() &&
+                          tab(0)->isVisible() && !tab(3)->isVisible());
+                };
+                current.login = "sample_name";
+                current.displayName = "Sample_Name";
+                if (qEnvironmentVariableIsSet("NOCTIS_CHECK_SHORT_REVEAL"))
+                {
+                    auto *area = popup.findChild<QScrollArea *>("UsercardBadgeScroll");
+                    if (area)
+                    {
+                        for (const int count : {3, 12, 19, 229})
+                        {
+                            popup.setProperty("inventoryFixture", bundle);
+                            popup.setProperty("inventoryPixmaps", icons);
+                            current.earnedBadges = fixtureBadgeCollection(count);
+                            popup.setOfflinePreviewData(current);
+                            popup.resize(width, height);
+                            owntimeout::pump(160);
+                            int previous = area->height(), frames = 0, jumps = 0, peak = 0;
+                            qint64 first = -1, last = -1;
+                            QElapsedTimer clock;
+                            QTimer sample;
+                            sample.setTimerType(Qt::PreciseTimer);
+                            QObject::connect(&sample, &QTimer::timeout, &sample, [&] {
+                                const int step = area->height() - previous;
+                                if (!step)
+                                    return;
+                                if (first < 0)
+                                    first = clock.elapsed();
+                                last = clock.elapsed();
+                                ++frames;
+                                peak = std::max(peak, step);
+                                jumps += step < 0;
+                                previous = area->height();
+                            });
+                            clock.start();
+                            sample.start(6);
+                            clickBadgeChip(strip, popup.scale());
+                            owntimeout::pump(count > 20 ? 2110 : 1320);
+                            sample.stop();
+                            std::fprintf(stderr, "reveal count=%d ms=%lld frames=%d peak=%d reverse=%d\n",
+                                         count, static_cast<long long>(last - first), frames, peak, jumps);
+                            check("inventory keeps expanding smoothly for small and large sets",
+                                  last - first >= 420 && frames >= 17 && !jumps &&
+                                  strip->property("badgeRevealProgress").toDouble() == 1.);
+                        }
+                    }
+                    check("inventory viewport present", area != nullptr);
+                    if (!report.isEmpty())
+                        checksPassed &= writeReport(report, app, current, popup, checks);
+                    qapp.exit(checksPassed ? 0 : 31);
+                    return;
+                }
+#ifdef NOCTIS_EQUIP_FIXTURE
+                if (qEnvironmentVariableIsSet("NOCTIS_CHECK_EQUIP"))
+                {
+                    testing::NiceMock<mock::Helix> helix;
+                    initializeHelix(&helix);
+                    auto &accounts = app.accounts.twitch;
+                    accounts.accounts.append(std::make_shared<TwitchAccount>(
+                        "sample_name", "", "", "900901"));
+                    accounts.load();
+                    accounts.currentUsername = "sample_name";
+                    current.userId = "900901";
+                    const equip7tv::Change remove{"900901", "fixture-profile", "11", false, true};
+                    QJsonObject me{{"id", "fixture-profile"}, {"connections", QJsonArray{
+                        QJsonObject{{"platform", "TWITCH"}, {"platformId", "900901"}}}}};
+                    check("linked Twitch account", remove.matches(me));
+                    check("missing style is not proof of removal", !remove.confirmed(me));
+                    me.insert("style", QJsonObject{{"activePaintId", QJsonValue::Null}});
+                    check("explicit null confirms removal", remove.confirmed(me));
+                    me.insert("id", "another");
+                    check("reject other 7TV profile", !remove.matches(me) && !remove.confirmed(me));
+                    me.insert("id", "fixture-profile");
+                    me.insert("connections", QJsonArray{QJsonObject{
+                        {"platform", "TWITCH"}, {"platformId", "900902"}}});
+                    check("reject other Twitch account", !remove.matches(me));
+                    auto pick = [&](QWidget *window, int x, int y, double scale) {
+                        auto *canvas = window->findChild<QWidget *>("SevenTVCollection");
+                        window->setProperty("inventoryMutation", QVariant());
+                        if (!canvas || !canvas->isVisible())
+                            return QJsonObject{};
+                        const auto geometry = canvas->parentWidget()->geometry();
+                        const QPoint point(qRound(x * scale), qRound(y * scale));
+                        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease})
+                        {
+                            QMouseEvent mouse(type, QPointF(point), QPointF(canvas->mapToGlobal(point)),
+                                              Qt::LeftButton, type == QEvent::MouseButtonPress
+                                                  ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+                            QApplication::sendEvent(canvas, &mouse);
+                        }
+                        owntimeout::pump(60);
+                        check("direct click never opens a toolbar or shifts the list",
+                              !window->findChild<QWidget *>("SevenTVActionBar") &&
+                              canvas->parentWidget()->geometry() == geometry);
+                        return window->property("inventoryMutation").toJsonObject();
+                    };
+                    auto submitted = [](const QJsonObject &payload, bool badge, bool clear) {
+                        const auto args = payload.value("variables").toObject();
+                        const auto item = args.value("item");
+                        return args.value("id").toString() == u"fixture-profile" &&
+                               payload.value("query").toString().contains(
+                                   badge ? "activeBadge(badgeId:" : "activePaint(paintId:") &&
+                               (clear ? item.isNull() : !item.toString().isEmpty());
+                    };
+                    open(0, bundle);
+                    tab(1)->click();
+                    check("click active badge to remove", submitted(pick(&popup, 22, 20, popup.scale()), true, true));
+                    check("click badge to equip", submitted(pick(&popup, 70, 20, popup.scale()), true, false));
+                    capture("-badge");
+                    tab(2)->click();
+                    check("click active paint to remove", submitted(pick(&popup, 24, 15, popup.scale()), false, true));
+                    check("click paint to equip", submitted(pick(&popup, 24, 50, popup.scale()), false, false));
+                    capture("-paint");
+                    check("locked item cannot be applied", pick(&popup, 24, 91 * 36 + 15, popup.scale()).isEmpty());
+                    current.userId = "900902";
+                    open(12, bundle);
+                    tab(2)->click();
+                    check("other profile is read-only", pick(&popup, 24, 15, popup.scale()).isEmpty());
+                    auto *picker = BadgePickerPreviewCheck::offlinePicker();
+                    picker->setProperty("inventoryFixture", bundle);
+                    picker->setProperty("inventoryPixmaps", icons);
+                    picker->show();
+                    owntimeout::pump(150);
+                    QAbstractButton *toggle = nullptr;
+                    for (auto *b : picker->findChildren<QAbstractButton *>())
+                        if (b->text() == "7TV")
+                            toggle = b;
+                    check("picker has 7TV switch", toggle && toggle->isVisible());
+                    if (toggle)
+                    {
+                        toggle->click();
+                        owntimeout::pump(150);
+                        auto *tabPaint = picker->findChild<QAbstractButton *>("InventoryTab2");
+                        auto *grid = picker->findChild<QWidget *>("SevenTVCollection");
+                        check("picker lays out a grid of badges", grid && grid->height() <= qRound(6 * 47 * picker->scale()));
+                        auto applyBadge = pick(picker, 22, 20, picker->scale());
+                        check("capture picker badges", picker->grab().save(path + "-picker.png"));
+                        check("picker can remove badge", submitted(applyBadge, true, true));
+                        if (tabPaint)
+                            tabPaint->click();
+                        // Let the new tab lay out its scroll bar before recording click geometry.
+                        owntimeout::pump(100);
+                        auto applyPaint = pick(picker, 24, 50, picker->scale());
+                        check("capture picker paints", picker->grab().save(path + "-pickerpaint.png"));
+                        check("picker can equip paint", submitted(applyPaint, false, false));
+                        check("clicking the same paint removes it",
+                              submitted(pick(picker, 24, 50, picker->scale()), false, true));
+                        auto *global = picker->findChild<QPushButton *>("TwitchBadgePickerTab");
+                        if (global)
+                            global->click();
+                        check("back to Twitch", global && global != toggle && !toggle->isChecked() &&
+                            global->isChecked() && grid && !grid->isVisible());
+                    }
+                    picker->close();
+                    if (!report.isEmpty())
+                        checksPassed &= writeReport(report, app, current, popup, checks);
+                    qapp.exit(checksPassed ? 0 : 31);
+                    return;
+                }
+#endif
+                open(229, bundle);
+                capture("-twitch");
+                check("deduplication and counts", tab(1)->accessibleName().endsWith(" " + QString::number(badgeCount)) &&
+                      tab(2)->accessibleName().endsWith(" 120"));
+                check("compact inventory header", tab(0)->height()
+                      <= qRound(25 * popup.scale()));
+                auto *outer = popup.findChild<QScrollArea *>("UsercardBadgeScroll");
+                auto grow = [&](int page) {
+                    if (!resizing || !outer)
+                        return;
+                    const auto full = popup.size();
+                    // Drag in small increments across whole-row thresholds. A single
+                    // final-size check misses transient outer scrollbars and row jumps.
+                    auto *profile = popup.findChild<QScrollArea *>("UsercardProfileScroll");
+                    owntimeout::pump(120);
+                    const auto top = outer->mapTo(&popup, QPoint());
+                    const auto header = tab(page)->mapTo(&popup, QPoint());
+                    const int profileWidth = profile->viewport()->width();
+                    int y = facts->mapTo(&popup, QPoint()).y();
+                    int jump = 0, reverse = 0, moved = 0, widths = 0, clipped = 0;
+                    auto measure = [&] {
+                        const int next = facts->mapTo(&popup, QPoint()).y();
+                        jump = std::max(jump, y - next);
+                        reverse = std::max(reverse, next - y);
+                        y = next;
+                        moved += outer->mapTo(&popup, QPoint()) != top ||
+                                 tab(page)->mapTo(&popup, QPoint()) != header;
+                        widths += profile->viewport()->width() != profileWidth;
+                        clipped += buttons->visibleRegion().boundingRect().height() < buttons->height();
+                    };
+                    for (int delta = 3; delta <= 150; delta += 3)
+                    {
+                        popup.resize(full.width(), full.height() - delta);
+                        owntimeout::pump(11);
+                        measure();
+                    }
+                    const auto smaller = popup.size();
+                    for (int n = 0; n < 36; ++n)
+                    {
+                        owntimeout::pump(10);
+                        measure();
+                    }
+                    std::fprintf(stderr, "shrink page=%d jump=%d reverse=%d moved=%d widths=%d clipped=%d\n",
+                                 page, jump, reverse, moved, widths, clipped);
+                    check("inventory contracts without row jumps or profile jitter",
+                          jump <= qRound(10 * popup.scale()) && reverse == 0 &&
+                          !moved && !widths && !clipped);
+                    owntimeout::pump(340);
+                    check("manual resize is not undone by deferred fitting", popup.size() == smaller);
+                    auto *area = page == 0 ? outer : scroll;
+                    const int start = area->viewport()->height();
+                    int last = start, steps = 0, up = 0, peak = 0;
+                    const auto anchor = outer->mapToGlobal(QPoint());
+                    QTimer sample;
+                    sample.setTimerType(Qt::PreciseTimer);
+                    QObject::connect(&sample, &QTimer::timeout, &popup, [&] {
+                        const int current = area->viewport()->height();
+                        if (current > last)
+                            ++steps;
+                        if (current < last)
+                            ++up;
+                        peak = std::max(peak, current - last);
+                        last = current;
+                    });
+                    sample.start(6);
+                    popup.resize(full);
+                    owntimeout::pump(420);
+                    sample.stop();
+                    std::fprintf(stderr, "growth page=%d start=%d end=%d steps=%d peak=%d reverse=%d\n",
+                                 page, start, last, steps, peak, up);
+                    check("inventory grows in smooth steps", last > start && steps >= 4 &&
+                          peak < (last - start) / 2 && up == 0 && outer->mapToGlobal(QPoint()) == anchor);
+                    check("profile actions visible after resize", buttons->visibleRegion().boundingRect().height() == buttons->height());
+                    if (page == 2)
+                        return;
+                    const int oldWidth = area->viewport()->width();
+                    const int step = page == 0 ? int(24 * popup.scale()) : qRound(47 * popup.scale());
+                    popup.resize(full.width() + 210, full.height());
+                    owntimeout::pump(42);
+                    const auto *vp = area->viewport();
+                    const auto bounds = QRect(0, vp->height() - step, vp->width(), step);
+                    const auto early = area->viewport()->grab(bounds).toImage();
+                    owntimeout::pump(180);
+                    const auto late = area->viewport()->grab(bounds).toImage();
+                    std::fprintf(stderr, "columns page=%d old=%d new=%d fade=%d\n",
+                                 page, oldWidth, vp->width(), early != late);
+                    check("new columns fade after widening", vp->width() >= oldWidth + step &&
+                          early != late && vp->width() == bounds.width() && vp->height() == bounds.bottom() + 1);
+                    if (!path.isEmpty())
+                    {
+                        const auto base = path + "-widen-" + QString::number(page);
+                        early.save(base + "-early.png");
+                        late.save(base + "-late.png");
+                    }
+                    popup.resize(full);
+                    owntimeout::pump(350);
+                };
+                grow(0);
+                tab(1)->click();
+                capture("-badges");
+                grow(1);
+                auto checkMotion = [&](const char *name, int w, int h) {
+                    auto *canvas = scroll->widget();
+                    struct Observer final : QObject {
+                        bool repainted = false;
+                        bool eventFilter(QObject *, QEvent *event) override
+                        {
+                            repainted |= event->type() == QEvent::Paint;
+                            return false;
+                        }
+                    } probe;
+                    const auto area = QRect(0, 0, qRound(w * popup.scale()), qRound(h * popup.scale()));
+                    const auto before = canvas->grab(area).toImage();
+                    canvas->installEventFilter(&probe);
+                    auto *timer = app.getEmotes()->getGIFTimer();
+                    for (int i = 0; i < 6; ++i)
+                        timer->advance();
+                    app.getWindows()->repaintGifEmotes();
+                    owntimeout::pump(60);
+                    canvas->removeEventFilter(&probe);
+                    const auto after = canvas->grab(area).toImage();
+                    check(name, probe.repainted && before != after);
+                    if (!path.isEmpty())
+                    {
+                        before.save(path + "." + name + "-a.png");
+                        after.save(path + "." + name + "-b.png");
+                    }
+                };
+                check("badge grid", scroll->isVisible() && scroll->viewport()->height() > 0);
+                checkMotion("moving-badge", 44, 44);
+                check("badge grid has integral rows", scroll->viewport()->height() % qRound(47 * popup.scale()) == 0);
+                auto *list = scroll->widget();
+                const QPoint hoverPoint(15, 15);
+                QMouseEvent hover(QEvent::MouseMove, QPointF(hoverPoint),
+                                  QPointF(list->mapToGlobal(hoverPoint)), Qt::NoButton,
+                                  Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(list, &hover);
+                owntimeout::pump(60);
+                QPointer<QWidget> enlarged;
+                for (auto *widget : QApplication::allWidgets())
+                    if (widget->objectName() == "SevenTVBadgePreview")
+                        enlarged = widget;
+                check("7TV badge hover", enlarged && enlarged->isVisible());
+                QEvent leave(QEvent::Leave);
+                QApplication::sendEvent(list, &leave);
+                check("7TV badge preview closes", enlarged && !enlarged->isVisible());
+                tab(2)->click();
+                capture("-paints");
+                grow(2);
+                checkMotion("moving-name", 115, 36);
+                auto *bar = scroll->verticalScrollBar();
+                const auto bottom = bar->maximum();
+                const auto before = facts->mapTo(&popup, QPoint());
+                const int line = qRound(36 * popup.scale());
+                bar->setValue(line + 11);
+                owntimeout::pump(50);
+                check("paint scroll uses full rows", bar->value() % line == 0 &&
+                      scroll->viewport()->height() % line == 0);
+                const auto *profile = popup.findChild<QScrollArea *>("UsercardProfileScroll");
+                const int spare = profile->viewport()->height() -
+                    buttons->mapTo(profile->viewport(), QPoint()).y() - buttons->height();
+                check("paint list uses available space", spare < line + qRound(22 * popup.scale()));
+                bar->setValue(bottom);
+                owntimeout::pump(100);
+                check("all rows reachable while facts stay put", bottom > 0 &&
+                      facts->mapTo(&popup, QPoint()) == before &&
+                      !buttons->visibleRegion().isEmpty() && !facts->visibleRegion().isEmpty() &&
+                      scroll->widget()->mapTo(scroll->viewport(), QPoint(1, scroll->widget()->height() - 3)).y()
+                          < scroll->viewport()->height());
+                tab(1)->click();
+                owntimeout::pump(80);
+                tab(2)->click();
+                owntimeout::pump(80);
+                check("independent positions", bar->value() == bottom);
+                if (resizing)
+                {
+                    const QSize restored = popup.size();
+                    const auto *vp = profile->viewport();
+                    const auto room = [&] {
+                        return vp->height() - buttons->mapTo(vp, QPoint()).y() - buttons->height();
+                    };
+                    const auto inspect = [&](const char *where) {
+                        std::fprintf(stderr,
+                            "%s popup=%dx%d profile=%dx%d outer=%dx%d content=%dx%d offset=%d/%d slack=%d\n",
+                            where, popup.width(), popup.height(), vp->width(), vp->height(),
+                            outer->width(), outer->height(), strip->width(), strip->height(),
+                            outer->verticalScrollBar()->value(), outer->verticalScrollBar()->maximum(), room());
+                    };
+                    const int stride = outer->minimumSizeHint().height();
+                    auto verifyGrid = [&](const char *where) {
+                        inspect(where);
+                        const int extra = strip->height() - outer->viewport()->height();
+                        check("Twitch fills available rows after resize and page switch",
+                              extra <= 0 || room() < stride + qRound(22 * popup.scale()));
+                        check("Twitch scroll extent matches content after switch",
+                              outer->verticalScrollBar()->maximum() == std::max(0, extra));
+                    };
+                    tab(0)->click();
+                    owntimeout::pump(290);
+                    verifyGrid("before");
+                    const int original = outer->height();
+                    for (int page : {2, 1})
+                    {
+                        tab(page)->click();
+                        owntimeout::pump(130);
+                        popup.resize(restored.width() + 180, restored.height() - 166);
+                        owntimeout::pump(340);
+                        inspect("narrow");
+                        popup.resize(restored);
+                        if (page == 1)
+                            owntimeout::pump(330);
+                        tab(0)->click();
+                        // The Twitch page must not reuse the previous tab's
+                        // cached height, even before the next deferred layout.
+                        inspect("switch");
+                        check("Twitch uses the restored height immediately", outer->height() == original);
+                        owntimeout::pump(340);
+                        verifyGrid("restored");
+                        check("Twitch recovers the original height", outer->height() == original);
+                    }
+                    tab(2)->click();
+                    owntimeout::pump(180);
+                    // A slow continuous drag should move the profile with the
+                    // pointer, not stall then catch up once per whole row.
+                    int last = facts->mapTo(&popup, QPoint()).y();
+                    int step = 0, stall = 0, idle = 0, moving = 0, lag = 0;
+                    for (int k = 1; k <= 120; ++k)
+                    {
+                        popup.resize(restored.width(), restored.height() - k);
+                        owntimeout::pump(12);
+                        const int next = facts->mapTo(&popup, QPoint()).y();
+                        step = std::max(step, last - next);
+                        if (last == next && moving)
+                            stall = std::max(stall, ++idle);
+                        if (last != next)
+                        {
+                            moving++;
+                            idle = 0;
+                        }
+                        lag = std::max(lag, room());
+                        last = next;
+                    }
+                    std::fprintf(stderr, "slow drag step=%d stall=%d moving=%d slack=%d\n", step, stall, moving, lag);
+                    check("continuous drag tracks the edge without row pauses",
+                          step <= 2 && stall <= 2 && moving >= 120 - line - qRound(8 * popup.scale()));
+                    popup.resize(restored);
+                    owntimeout::pump(380);
+                    // Start closing while the viewport is still catching up
+                    // with a drag. It must not jump to the full extent first.
+                    const auto full = popup.size();
+                    popup.resize(full.width(), full.height() - 150);
+                    owntimeout::pump(280);
+                    bar->setValue(bar->maximum());
+                    const int small = scroll->viewport()->height();
+                    for (int n = 4; n >= 0; --n)
+                    {
+                        popup.resize(full.width(), full.height() - 30 * n);
+                        owntimeout::pump(38);
+                    }
+                    check("paint list is growing during drag", scroll->viewport()->height() > small &&
+                          scroll->viewport()->height() < before.y() - scroll->viewport()->mapTo(&popup, QPoint()).y());
+                }
+                const auto geometry = popup.geometry();
+                const auto rowAnchor = outer->mapToGlobal(QPoint());
+                const auto headerAnchor = tab(2)->mapToGlobal(QPoint());
+                int lastY = facts->mapToGlobal(QPoint()).y();
+                int backwards = 0, largest = 0, displaced = 0, headerMoves = 0;
+                int widthChanges = 0, pendingMoves = 0, endDrift = 0;
+                const auto initialWidth = profile->viewport()->width();
+                const auto initialHeight = outer->height();
+                const int initialY = lastY;
+                int closeFrames = 0, jumpChange = 0, previousStep = 0;
+                QTimer closing;
+                closing.setTimerType(Qt::PreciseTimer);
+                QObject::connect(&closing, &QTimer::timeout, &popup, [&] {
+                    const auto y = facts->mapToGlobal(QPoint()).y();
+                    widthChanges += profile->viewport()->width() != initialWidth;
+                    pendingMoves = std::max(pendingMoves, std::abs(y - initialY - (outer->height() - initialHeight)));
+                    if (y != lastY)
+                    {
+                        ++closeFrames;
+                        jumpChange = std::max(jumpChange, std::abs((lastY - y) - previousStep));
+                        previousStep = lastY - y;
+                    }
+                    if (strip->property("badgeRevealProgress").toDouble() == 0)
+                        endDrift = std::max(endDrift, std::abs(y - lastY));
+                    if (y > lastY)
+                        ++backwards;
+                    largest = std::max(largest, std::abs(y - lastY));
+                    lastY = y;
+                    if (outer->mapToGlobal(QPoint()) != rowAnchor)
+                        ++displaced;
+                    if (inventory->isVisible() && tab(2)->mapToGlobal(QPoint()) != headerAnchor)
+                        ++headerMoves;
+                });
+                closing.start(6);
+                clickBadgeChip(strip, popup.scale());
+                owntimeout::pump(2060);
+                closing.stop();
+                std::fprintf(stderr, "closing frames=%d widths=%d layoutSkew=%d tail=%d change=%d\n",
+                             closeFrames, widthChanges, pendingMoves, endDrift, jumpChange);
+                std::fprintf(stderr, "collapse reverse=%d peak=%d displaced=%d headerMoves=%d changed=%d\n",
+                             backwards, largest, displaced, headerMoves, popup.geometry() != geometry);
+                if (resizing)
+                    check("inventory and facts close together without a final snap",
+                          closeFrames >= 60 && !widthChanges && !pendingMoves && !endDrift);
+                if (resizing)
+                    check("manual card and pinned row remain stable throughout collapse",
+                          popup.geometry() == geometry && !backwards && !displaced && !headerMoves &&
+                          largest <= qRound(48 * popup.scale()));
+                check("collapse from last paint", !inventory->isVisible() && strip->isVisible());
+                current.userId = "910000005";
+                open(0, response(QJsonValue::Null));
+                tab(2)->click();
+                capture("-no-profile");
+                check("new identity clears previous items", !tab(2)->accessibleName().endsWith(" 120") &&
+                      bar->maximum() == 0 && scroll->isVisible());
+                current.userId = "910000008";
+                open(1, response(QJsonObject{{"inventory", QJsonObject{
+                    {"badges", QJsonArray{}}, {"paints", QJsonArray{}}}}}));
+                tab(1)->click();
+                check("empty differs from missing", tab(1)->accessibleName().endsWith(" 0") &&
+                      tab(2)->accessibleName().endsWith(" 0"));
+                current.userId = "910000006";
+                open(2, {});
+                tab(1)->click();
+                capture("-retry");
+                popup.setProperty("inventoryFixture", bundle);
+                auto *canvas = scroll->widget();
+                const auto pt = canvas->rect().center();
+                QMouseEvent release(QEvent::MouseButtonRelease, QPointF(pt), QPointF(canvas->mapToGlobal(pt)),
+                                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(canvas, &release);
+                owntimeout::pump(100);
+                check("recover after GraphQL failure", tab(1)->accessibleName().endsWith(" " + QString::number(badgeCount)));
+                QFile sample(parser.value("inventory-checks"));
+                if (sample.open(QIODevice::ReadOnly))
+                {
+                    const auto json = QJsonDocument::fromJson(sample.readAll()).object();
+                    current.userId = "910000007";
+                    open(resizing ? 50 : 8, json);
+                    tab(2)->click();
+                    capture("-sample");
+                    check("v4 sample", tab(2)->accessibleName().endsWith(" 29"));
+                    if (resizing)
+                    {
+                        // Match the narrow profile with 10 pinned badges,
+                        // three full rows of 12 and a final row of four.
+                        tab(0)->click();
+                        owntimeout::pump(340);
+                        auto *columns = popup.findChild<QSplitter *>("UsercardColumns");
+                        if (columns && columns->orientation() == Qt::Horizontal)
+                        {
+                            const int row = outer->minimumSizeHint().height();
+                            const int side = profile->width() - outer->contentsRect().width() +
+                                             outer->verticalScrollBar()->sizeHint().width();
+                            const int left = side + 12 * row + 2;
+                            const int total = columns->width() - columns->handleWidth();
+                            columns->setSizes({left, std::max(1, total - left)});
+                            Q_EMIT columns->splitterMoved(left, 1);
+                            owntimeout::pump(340);
+                        }
+                        // Leave four pixels below the last action button.
+                        const auto *vp = profile->viewport();
+                        auto visibleGap = [&] {
+                            return vp->height() - buttons->mapTo(vp, QPoint()).y() -
+                                   buttons->height() + buttons->layout()->contentsMargins().bottom();
+                        };
+                        const auto inspectCompact = [&](const char *where) {
+                            std::fprintf(stderr,
+                                "%s height=%d profile=%dx%d first=%d outer=%dx%d content=%dx%d gap=%d remaining=%d\n",
+                                where, popup.height(), vp->width(), vp->height(),
+                                strip->property("firstRowBadgeCount").toInt(), outer->width(), outer->height(),
+                                strip->width(), strip->height(), visibleGap(), outer->verticalScrollBar()->maximum());
+                        };
+                        const auto gridClear = [&] {
+                            return outer->mapTo(vp, QPoint()).y() + outer->height() <=
+                                   facts->mapTo(vp, QPoint()).y();
+                        };
+                        inspectCompact("tall");
+                        capture("-tall");
+                        check("50 badges use all rows after moving the splitter",
+                              strip->property("firstRowBadgeCount").toInt() == 10 &&
+                              outer->verticalScrollBar()->maximum() == 0 &&
+                              outer->viewport()->height() == strip->height() && gridClear());
+                        const int compact = popup.height() - visibleGap() + 4;
+                        const int targetWidth = popup.width();
+                        tab(2)->click();
+                        popup.resize(targetWidth, compact - outer->minimumSizeHint().height() * 2);
+                        owntimeout::pump(350);
+                        inspectCompact("reduced");
+                        popup.resize(targetWidth, compact);
+                        owntimeout::pump(360);
+                        inspectCompact("larger");
+                        tab(0)->click();
+                        owntimeout::pump(360);
+                        capture("-fifty");
+                        std::fprintf(stderr, "fifty height=%d row=%d first=%d gap=%d remaining=%d\n",
+                                     popup.height(), outer->minimumSizeHint().height(),
+                                     strip->property("firstRowBadgeCount").toInt(), visibleGap(),
+                                     outer->verticalScrollBar()->maximum());
+                        check("compact Twitch layout has a partially filled fourth row",
+                              strip->property("firstRowBadgeCount").toInt() == 10 &&
+                              outer->contentsRect().width() - outer->verticalScrollBar()->sizeHint().width() >=
+                                  12 * outer->minimumSizeHint().height());
+                        check("50 badges use the final row above visible actions",
+                              outer->verticalScrollBar()->maximum() == 0 &&
+                              outer->viewport()->height() == strip->height() &&
+                              profile->verticalScrollBar()->maximum() == 0 &&
+                              gridClear() && visibleGap() >= 0);
+                    }
+                }
+            }
+            if (!report.isEmpty())
+                checksPassed &= writeReport(report, app, current, popup, checks);
+            qapp.exit(checksPassed ? 0 : 31);
+        });
+    }
+
     if (parser.isSet(QStringLiteral("large-badge-checks")))
     {
         QTimer::singleShot(240, &popup, [&] {
@@ -3456,7 +4233,7 @@ int main(int argc, char **argv)
             {
                 const auto screenshot = parser.value(QStringLiteral("screenshot"));
                 const auto available = popup.screen()->availableGeometry();
-                for (const int count : {325, 1000})
+                for (const int count : {229, 325, 1000})
                 {
                     current.earnedBadges = fixtureBadgeCollection(count);
                     popup.setOfflinePreviewData(current);
@@ -3467,8 +4244,41 @@ int main(int argc, char **argv)
                     check(label + " badges retained while collapsed",
                           strip->property("badgeCount").toInt() == count &&
                               !strip->property("expanded").toBool());
+                    const auto origin = popup.geometry();
+                    auto *tabs = popup.findChild<QWidget *>("UsercardInventory");
+                    QTimer sample;
+                    sample.setTimerType(Qt::PreciseTimer);
+                    bool opening = true;
+                    int reversals = 0, jumps = 0;
+                    int lastY = facts->mapTo(profile->viewport(), QPoint()).y();
+                    int lastHeight = popup.height();
+                    int lastList = badgeScroll->height();
+                    int largestStep = 0;
+                    QObject::connect(&sample, &QTimer::timeout, &popup, [&] {
+                        const int y = facts->mapTo(profile->viewport(), QPoint()).y();
+                        const int sign = opening ? 1 : -1;
+                        if ((y - lastY) * sign < -1 || (badgeScroll->height() - lastList) * sign < -1 ||
+                            (popup.height() - lastHeight) * sign < -1)
+                            ++reversals;
+                        largestStep = std::max(largestStep, std::abs(y - lastY));
+                        if (std::abs(y - lastY) > collapsed * 2)
+                            ++jumps;
+                        lastY = y;
+                        lastHeight = popup.height();
+                        lastList = badgeScroll->height();
+                    });
+                    sample.start(7);
                     clickBadgeChip(strip, popup.scale());
+                    if (count == 325)
+                    {
+                        // Reproduce a delayed GUI tick mid-reveal. The next
+                        // frame must not skip several rows to catch up.
+                        QTimer::singleShot(315, &popup, [] {
+                            QThread::msleep(175);
+                        });
+                    }
                     owntimeout::pump(2260);
+                    sample.stop();
                     const bool expanded = strip->property("expanded").toBool() &&
                         strip->property("badgeRevealProgress").toDouble() == 1 &&
                         strip->height() > collapsed;
@@ -3480,6 +4290,22 @@ int main(int argc, char **argv)
                     const auto factsAt = facts->mapTo(profile->viewport(), QPoint{});
                     const auto actionsAt = actions->mapTo(profile->viewport(), QPoint{});
                     auto *bar = badgeScroll->verticalScrollBar();
+                    const int spare = profile->viewport()->height() - actionsAt.y() - actions->height();
+                    const auto gap = tabs ? tabs->height() : 0;
+                    qWarning() << "fit" << count << origin << popup.geometry() << "viewport" << badgeScroll->viewport()->size()
+                               << "row" << collapsed << "header" << gap << "spare" << spare;
+                    check(label + " inventory uses available whole rows",
+                          spare < collapsed + qRound(22 * popup.scale()) &&
+                          (badgeScroll->viewport()->height() - gap) % collapsed == 0);
+                    if (count == 229 && !screenshot.isEmpty())
+                        popup.grab().save(screenshot + ".open.png");
+                    bar->setValue(collapsed / 2 + 1);
+                    owntimeout::pump(85);
+                    check(label + " header stays fixed and both edges align on intermediate scroll",
+                          tabs && tabs->y() == collapsed && bar->value() % collapsed == 0 &&
+                          !popup.findChild<QWidget *>("InventoryTab3")->isVisible());
+                    if (count == 229 && !screenshot.isEmpty())
+                        popup.grab().save(screenshot + ".partial.png");
                     bar->setValue(bar->maximum());
                     owntimeout::pump(120);
                     const QPoint lastRow = strip->mapTo(badgeScroll->viewport(),
@@ -3503,10 +4329,25 @@ int main(int argc, char **argv)
                         check("scrolled collection screenshot saved",
                               popup.grab().save(screenshot));
                     }
-                    bar->setValue(0);
+                    check(label + " fixed tab position even at the last badge", tabs && tabs->y() == collapsed);
+                    if (count == 229)
+                        bar->setValue(0);
                     owntimeout::pump(80);
-                    clickBadgeChip(strip, popup.scale());
+                    opening = false;
+                    sample.start(7);
+                    // The pinned count stays at the top of the viewport
+                    // even when the underlying strip is scrolled.
+                    const auto pt = strip->mapFrom(badgeScroll->viewport(), QPoint(
+                        strip->property("firstRowBadgeCount").toInt() * collapsed + 5, collapsed / 2));
+                    const auto global = strip->mapToGlobal(pt);
+                    QMouseEvent down(QEvent::MouseButtonPress, pt, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                    QMouseEvent up(QEvent::MouseButtonRelease, pt, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                    QApplication::sendEvent(strip, &down);
+                    QApplication::sendEvent(strip, &up);
                     owntimeout::pump(2050);
+                    sample.stop();
+                    check(label + " smooth monotone motion", reversals == 0 && jumps == 0);
+                    check(label + " restores original height", popup.height() == origin.height());
                     check(label + " badges collapse back to a single row",
                           !strip->property("expanded").toBool() &&
                               strip->height() == collapsed);
@@ -3572,6 +4413,15 @@ int main(int argc, char **argv)
                                                                        : 18));
             }
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
+            // A filtered timeline includes a heading for each local date.
+            const auto omitDateDividers = [](std::vector<MessagePtr> rows) {
+                std::erase_if(rows, [](const auto &message) {
+                    return message->id.isEmpty() && message->flags.has(MessageFlag::Centered) &&
+                           message->flags.has(MessageFlag::System) && message->flags.has(MessageFlag::DoNotLog) &&
+                           message->flags.has(MessageFlag::DoNotTriggerNotification);
+                });
+                return rows;
+            };
             {
                 auto mixed = fixture(QStringLiteral("a"));
                 auto appendIdentityRow = [&](const QString &uid,
@@ -3603,7 +4453,7 @@ int main(int argc, char **argv)
                 popup.setOfflinePreviewData(mixed);
                 auto *view = popup.findChild<ChannelView *>();
                 const auto visible = view
-                                         ? view->channel()->getMessageSnapshot()
+                                         ? omitDateDividers(view->channel()->getMessageSnapshot())
                                          : std::vector<MessagePtr>{};
                 check(QStringLiteral("normal UID filter excludes same-login "
                                      "other UID and includes old login"),
@@ -3661,7 +4511,7 @@ int main(int argc, char **argv)
                 auto shown = [&](const PreviewData &data) {
                     popup.setOfflinePreviewData(data);
                     auto *view = popup.findChild<ChannelView *>();
-                    return view ? view->channel()->getMessageSnapshot()
+                    return view ? omitDateDividers(view->channel()->getMessageSnapshot())
                                 : std::vector<MessagePtr>{};
                 };
                 auto person = [&](const QString &login, const QString &uid) {
@@ -3697,9 +4547,7 @@ int main(int argc, char **argv)
                       notices(rows) == 2 &&
                           std::any_of(rows.begin(), rows.end(),
                                       [](const auto &m) {
-                                          return m->messageText.contains(
-                                              QStringLiteral(
-                                                  "permanently banned"));
+                                          return m->channelNotice == Message::ChannelNotice::ModerationBan;
                                       }) &&
                           rows.size() == size_t(18 + 2));
 
@@ -3710,9 +4558,8 @@ int main(int argc, char **argv)
                 rows = shown(silent);
                 check(QStringLiteral("ban shown without any messages"),
                       rows.size() == 1 && notices(rows) == 1 &&
-                          rows.front()->messageText.contains(
-                              QStringLiteral("silent_user has been "
-                                             "permanently banned")));
+                          rows.front()->timeoutUser == silent.login &&
+                          rows.front()->channelNotice == Message::ChannelNotice::ModerationBan);
 
                 // 6. reopening does not duplicate
                 rows = shown(silent);
@@ -3727,8 +4574,8 @@ int main(int argc, char **argv)
                 rows = shown(muted);
                 check(QStringLiteral("timeout shown without any messages"),
                       rows.size() == 1 &&
-                          rows.front()->messageText.contains(
-                              QStringLiteral("has been timed out")));
+                          rows.front()->timeoutUser == muted.login &&
+                          rows.front()->channelNotice == Message::ChannelNotice::ModerationTimeout);
 
                 // 4. nothing at all
                 auto nobody = person(QStringLiteral("nobody_user"),
@@ -3854,8 +4701,19 @@ int main(int argc, char **argv)
                 popup.resize(880, 315);
                 owntimeout::pump(180);
                 const auto *initialScroll = popup.findChild<QScrollArea *>("UsercardProfileScroll");
+                const auto *quick = popup.findChild<QWidget *>("UsercardQuickActions");
+                const auto fits = [initialScroll](const QWidget *part) {
+                    if (!initialScroll || !part || !part->isVisible())
+                        return false;
+                    auto *viewport = initialScroll->viewport();
+                    return viewport->rect().contains(QRect(part->mapTo(viewport, QPoint()), part->size()));
+                };
+                if (initialScroll)
+                    std::fprintf(stderr, "profile height=%d viewport=%d scroll=%d badges=%d actions=%d\n",
+                        popup.height(), initialScroll->viewport()->height(), initialScroll->verticalScrollBar()->maximum(),
+                        int(fits(badges)), int(fits(quick)));
                 check("unresized usercard fits collapsed profile instead of opening with scrollbar",
-                      popup.height() > 315 && initialScroll && initialScroll->verticalScrollBar()->maximum() == 0 &&
+                      fits(badges) && fits(quick) && initialScroll->verticalScrollBar()->maximum() == 0 &&
                       !initialScroll->verticalScrollBar()->isVisible());
                 const int baseHeight = badges->height();
                 const int basePopupHeight = popup.height();
@@ -4263,8 +5121,16 @@ int main(int argc, char **argv)
                     tabs && profile && tabs->hasMouseTracking() &&
                         profile->hasMouseTracking() &&
                         popup.windowFlags().testFlag(Qt::FramelessWindowHint));
+                QStringList publicPages{"UsercardMessages", "UsercardRolesPage"};
+#ifdef NOCTIS_PUBLIC_RELAY
+                publicPages.append("UsercardBanTab");
+#endif
+                QStringList actualPages;
+                if (tabs)
+                    for (int i = 0; i < tabs->count(); ++i)
+                        actualPages.append(tabs->widget(i)->objectName());
                 check(QStringLiteral("public card has no private history tab"),
-                      tabs && tabs->count() <= 2 &&
+                      tabs && actualPages == publicPages &&
                           !popup.findChild<QWidget *>(QStringLiteral("UsercardArchiveToggle")) &&
                           !popup.findChild<QWidget *>(QStringLiteral("archiveUserCard")));
             }

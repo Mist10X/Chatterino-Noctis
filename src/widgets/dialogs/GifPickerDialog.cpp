@@ -130,6 +130,12 @@ public:
             if (this->dialog_.hoverImage_->loaded())
             {
                 image = this->dialog_.hoverImage_;
+                this->dialog_.hoverDeadline_.reset();
+                if (image->animated())
+                {
+                    this->dialog_.hoverDeadline_.include(
+                        image->ticksUntilFrameChange());
+                }
             }
         }
         const auto pixmap = image ? image->pixmapOrLoad() : std::nullopt;
@@ -290,7 +296,8 @@ GifPickerDialog::GifPickerDialog(TwitchChannel *channel,
         getApp()->getWindows()->gifRepaintRequested, [this] {
             if (this->hoverImage_ && this->isVisible() &&
                 this->isActiveWindow() && this->hoveredRow_ >= 0 &&
-                this->hoveredRow_ < this->grid_->count())
+                this->hoveredRow_ < this->grid_->count() &&
+                this->hoverDeadline_.advance())
             {
                 this->grid_->viewport()->update(this->grid_->visualItemRect(
                     this->grid_->item(this->hoveredRow_)));
@@ -480,6 +487,7 @@ void GifPickerDialog::updateHover(int row)
         return;
     }
     this->hoverImage_.reset();
+    this->hoverDeadline_.reset();
     const auto previous = this->hoveredRow_;
     this->hoveredRow_ = row;
     if (row >= 0)

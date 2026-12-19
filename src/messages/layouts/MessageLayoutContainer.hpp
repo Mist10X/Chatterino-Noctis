@@ -25,6 +25,8 @@ class QPainter;
 
 namespace chatterino {
 
+class AnimationRegions;
+
 enum class MessageElementFlag : int64_t;
 
 enum class TextDirection : uint8_t {
@@ -63,8 +65,9 @@ struct MessageLayoutContainer {
 
     void paintElements(QPainter &painter, const MessagePaintContext &ctx) const;
 
-    QRegion paintAnimatedElements(QPainter &painter, qreal yOffset,
-                                  bool isCollapsed = false) const;
+    void paintAnimatedElements(QPainter &painter, qreal yOffset,
+                               bool isCollapsed = false,
+                               AnimationRegions *animations = nullptr) const;
 
     void paintSelection(QPainter &painter, size_t messageIndex,
                         const Selection &selection, qreal yOffset) const;

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "messages/AnimationDeadline.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/TwitchNameHistory.hpp"
@@ -532,6 +533,7 @@ private:
 
     QMovie *seventvAvatar_ = nullptr;
     std::shared_ptr<Paint> seventvPaint_;
+    AnimationDeadline paintDeadline_;
     bool isTwitchAvatarShown_ = true;
     bool columnsBalanced_ = false;
     QString headingChannel_;

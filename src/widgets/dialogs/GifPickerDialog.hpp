@@ -1,5 +1,6 @@
 #pragma once
 
+#include "messages/AnimationDeadline.hpp"
 #include "messages/Image.hpp"
 #include "providers/moltorino/MoltorinoAuth.hpp"
 #include "providers/twitch/api/TwitchGifs.hpp"
@@ -69,6 +70,7 @@ private:
     QTimer viewportUpdate_;
     QHash<int, ImagePtr> thumbnails_;
     ImagePtr hoverImage_;
+    AnimationDeadline hoverDeadline_;
     int hoveredRow_ = -1;
     QVector<int> rowTops_;
     int layoutWidth_ = -1;

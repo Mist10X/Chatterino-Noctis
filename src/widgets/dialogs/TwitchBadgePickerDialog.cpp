@@ -4,10 +4,10 @@
 
 #include "common/UiLanguage.hpp"
 #include "widgets/dialogs/TwitchBadgePickerDialog.hpp"
+#include "widgets/dialogs/UsercardInventory.hpp"
+#include "widgets/dialogs/UsercardEquip.hpp"
 
 #include "Application.hpp"
-#include "common/network/NetworkRequest.hpp"
-#include "common/network/NetworkResult.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "messages/Image.hpp"
 #include "messages/ImageSet.hpp"
@@ -20,6 +20,7 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/UsercardBadges.hpp"
 #include "providers/twitch/TwitchUsers.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/Theme.hpp"
@@ -39,8 +40,6 @@
 #include <pajlada/signals/signalholder.hpp>
 #include <QColor>
 #include <QCursor>
-#include <QDateTime>
-#include <QDesktopServices>
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QGraphicsOpacityEffect>
@@ -63,7 +62,6 @@
 #include <QShowEvent>
 #include <QtGlobal>
 #include <QTimer>
-#include <QUrl>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -118,15 +116,6 @@ int contentHorizontalMargin(float scale)
 int badgeTileSize()
 {
     return BADGE_ICON_SIZE.width() + BADGE_TILE_PADDING * 2;
-}
-
-int eventBadgeCellWidth(float scale)
-{
-    const QFontMetrics metrics(getApp()->getFonts()->getFont(
-        FontStyle::ChatMediumSmall, scale));
-    const int labelWidth = std::max(metrics.horizontalAdvance(uiText("Free")),
-                                    metrics.horizontalAdvance(uiText("Paid")));
-    return std::max(badgeTileSize(), labelWidth + 4);
 }
 
 int badgeGridColumnsForWidth(int availableWidth, int cellWidth)
@@ -802,7 +791,7 @@ std::unordered_map<QString, GqlBadge> gqlBadgeLookup(
     const auto add = [&](const GqlBadge &badge) {
         if (!badge.setID.isEmpty())
         {
-            lookup[badge.setID] = badge;
+            lookup[badge.setID + u'/' + badge.version] = badge;
         }
     };
 
@@ -861,6 +850,79 @@ int measureMessageContentWidth(const MessagePtr &message, float scale,
 
 }  // namespace
 
+// Keep the buttons, their image connections, selection and keyboard order
+// alive for one data set. Only the matching buttons belong to the layout.
+class TwitchBadgePickerDialog::BadgeGrid final : public QWidget
+{
+public:
+    explicit BadgeGrid(QWidget *parent)
+        : QWidget(parent)
+    {
+    }
+
+    void arrange(int columns, const QString &query)
+    {
+        const auto needle = query.trimmed();
+        QList<QPushButton *> visible;
+        visible.reserve(this->tiles.size() + 1);
+        if (this->none)
+        {
+            this->none->setVisible(needle.isEmpty());
+            if (needle.isEmpty())
+            {
+                visible.append(this->none);
+            }
+        }
+        int count = 0;
+        for (auto *tile : this->tiles)
+        {
+            const bool match = badgeMatchesSearch(tile->badge(), needle);
+            tile->setVisible(match);
+            if (match)
+            {
+                visible.append(tile);
+                ++count;
+            }
+        }
+        if (this->none)
+        {
+            this->heading->setText(
+                count ? uiText(QStringLiteral("Your Badges (%1)")).arg(count)
+                      : uiText(QStringLiteral("Your Badges")));
+        }
+        this->empty->setVisible(visible.isEmpty());
+        this->setVisible(!visible.isEmpty());
+        if (columns == this->columns_ && visible == this->visible_)
+        {
+            return;
+        }
+        // QGridLayout retains empty rows and columns after takeAt(). A
+        // new layout keeps spacing correct even after a narrower resize.
+        delete this->layout();
+        auto *grid = new QGridLayout(this);
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setSpacing(BADGE_GRID_SPACING);
+        int index = 0;
+        for (auto *button : visible)
+        {
+            grid->addWidget(button, index / columns, index % columns);
+            ++index;
+        }
+        this->visible_ = std::move(visible);
+        this->columns_ = columns;
+        this->updateGeometry();
+    }
+
+    QLabel *heading{};
+    QLabel *empty{};
+    NoBadgeTileButton *none{};
+    QList<BadgeTileButton *> tiles;
+
+private:
+    QList<QPushButton *> visible_;
+    int columns_ = 0;
+};
+
 std::vector<QPointer<TwitchBadgePickerDialog>>
     TwitchBadgePickerDialog::activeDialogs_;
 
@@ -897,7 +959,6 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
     this->headerTitleLabel_->setObjectName("TwitchBadgePickerTitle");
     headerLayout->addWidget(this->headerTitleLabel_);
     headerLayout->addStretch(1);
-
     this->pinButton_ = this->createPinButton();
     headerLayout->addWidget(this->pinButton_);
 
@@ -984,20 +1045,20 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
                          this->switchView(View::Color);
                      });
 
-    this->eventTabButton_ = new QPushButton(uiText("Missing / Soon"), container);
-    this->eventTabButton_->setObjectName("TwitchBadgePickerTab");
-    this->eventTabButton_->setCheckable(true);
-    this->eventTabButton_->setChecked(false);
-    this->eventTabButton_->setCursor(Qt::PointingHandCursor);
-    this->eventTabButton_->setSizePolicy(QSizePolicy::Expanding,
+    this->sevenTabButton_ = new QPushButton(QStringLiteral("7TV"), container);
+    this->sevenTabButton_->setObjectName("TwitchBadgePickerTab");
+    this->sevenTabButton_->setCheckable(true);
+    this->sevenTabButton_->setEnabled(!equip7tv::currentID().isEmpty());
+    this->sevenTabButton_->setCursor(Qt::PointingHandCursor);
+    this->sevenTabButton_->setSizePolicy(QSizePolicy::Expanding,
                                          QSizePolicy::Fixed);
-    QObject::connect(this->eventTabButton_, &QPushButton::clicked, this,
+    QObject::connect(this->sevenTabButton_, &QPushButton::clicked, this,
                      [this] {
-                         this->switchView(View::EventBadges);
+                         this->switchView(View::SevenTV);
                      });
 
     otherTabRow->addWidget(this->colorTabButton_, 1);
-    otherTabRow->addWidget(this->eventTabButton_, 1);
+    otherTabRow->addWidget(this->sevenTabButton_, 1);
     tabRows->addLayout(otherTabRow);
     this->mainLayout_->addLayout(tabRows);
 
@@ -1008,7 +1069,7 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
     QObject::connect(this->searchInput_, &QLineEdit::textChanged, this,
                      [this](const QString &text) {
                          this->searchQuery_ = text;
-                         this->rebuildContent();
+                         this->refreshBadgeLayout();
                          if (this->searchInput_ != nullptr)
                          {
                              this->searchInput_->setFocus(Qt::OtherFocusReason);
@@ -1032,6 +1093,16 @@ TwitchBadgePickerDialog::TwitchBadgePickerDialog(TwitchChannel *channel,
     this->scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     this->scrollArea_->viewport()->setAutoFillBackground(false);
     this->mainLayout_->addWidget(this->scrollArea_, 1);
+    this->inventory_ = new UsercardInventory(container);
+    this->inventory_->setPickerMode();
+    this->inventory_->pinForLogin = [this, pinned = false](bool active) mutable {
+        if (active)
+            pinned = this->ensurePinned();
+        else if (pinned)
+            this->togglePinned();
+    };
+    this->inventory_->cosmeticsChanged = [this] { this->updatePreview(); };
+    this->mainLayout_->addWidget(this->inventory_, 1);
 
     this->contentWidget_ = new QWidget();
     this->contentWidget_->setObjectName("TwitchBadgePickerDialogContent");
@@ -1136,7 +1207,7 @@ void TwitchBadgePickerDialog::scaleChangedEvent(float scale)
     }
     if (this->badgeGridColumns() != this->lastBadgeGridColumns_)
     {
-        this->rebuildContent();
+        this->refreshBadgeLayout();
     }
 }
 
@@ -1145,18 +1216,7 @@ int TwitchBadgePickerDialog::badgeGridColumns() const
     int availableWidth = 0;
     if (this->scrollArea_ != nullptr)
     {
-        if (this->view_ == View::EventBadges)
-        {
-            // Reserve the scrollbar's width before laying out the rows.
-            // Otherwise adding a row can make the last column overflow when
-            // the scrollbar appears.
-            availableWidth = this->scrollArea_->maximumViewportSize().width() -
-                this->scrollArea_->verticalScrollBar()->sizeHint().width();
-        }
-        else
-        {
-            availableWidth = this->scrollArea_->viewport()->width();
-        }
+        availableWidth = this->scrollArea_->viewport()->width();
     }
 
     if (availableWidth <= 0)
@@ -1167,9 +1227,7 @@ int TwitchBadgePickerDialog::badgeGridColumns() const
             contentHorizontalMargin(scale) * 2;
     }
 
-    const int cellWidth = this->view_ == View::EventBadges
-        ? eventBadgeCellWidth(this->scale()) : badgeTileSize();
-    return badgeGridColumnsForWidth(availableWidth, cellWidth);
+    return badgeGridColumnsForWidth(availableWidth, badgeTileSize());
 }
 
 void TwitchBadgePickerDialog::resizeEvent(QResizeEvent *event)
@@ -1186,7 +1244,7 @@ void TwitchBadgePickerDialog::resizeEvent(QResizeEvent *event)
 
     if (this->badgeGridColumns() != this->lastBadgeGridColumns_)
     {
-        this->rebuildContent();
+        this->refreshBadgeLayout();
     }
 
     if (this->scrollArea_ != nullptr)
@@ -1236,6 +1294,13 @@ void TwitchBadgePickerDialog::loadBadges(bool force)
                 return;
             self->badgesLoading_ = false;
             self->badgesLoaded_ = true;
+            auto catalog = badges.availableGlobal;
+            catalog.append(badges.availableChannel);
+            catalog.append(badges.authorityBadges);
+            catalog.append(badges.selectedGlobalBadge);
+            catalog.append(badges.selectedChannelBadge);
+            catalog.append(badges.selectedAuthorityBadge);
+            supplementChatBadges(*self->channel_, catalog);
             self->badges_ = std::move(badges);
             self->setStatus({});
             self->rebuildContent();
@@ -1253,6 +1318,12 @@ void TwitchBadgePickerDialog::loadBadges(bool force)
 
 void TwitchBadgePickerDialog::rebuildContent()
 {
+    // A late Twitch response must not replace the active 7TV collection.
+    if (this->view_ == View::SevenTV)
+    {
+        this->updatePreview();
+        return;
+    }
     this->clearContent();
 
     this->statusLabel_ = new QLabel(this->contentWidget_);
@@ -1271,11 +1342,9 @@ void TwitchBadgePickerDialog::rebuildContent()
     }
 
     if (this->view_ == View::GlobalBadges)
-        this->rebuildGlobalBadges();
+        this->buildBadgeGrid();
     else if (this->view_ == View::ChannelBadges)
         this->rebuildChannelBadges();
-    else if (this->view_ == View::EventBadges)
-        this->rebuildEventBadges();
     else
         this->rebuildColors();
 
@@ -1290,109 +1359,97 @@ void TwitchBadgePickerDialog::rebuildContent()
     }
 }
 
-void TwitchBadgePickerDialog::rebuildGlobalBadges()
+void TwitchBadgePickerDialog::refreshBadgeLayout()
 {
-    const auto &available = this->badges_.availableGlobal;
-    const auto &selected = this->badges_.selectedGlobalBadge;
-    const auto needle = this->searchQuery_.trimmed();
+    if (this->view_ == View::SevenTV)
+        return;
+    if (!this->badgeGrid_)
+    {
+        this->rebuildContent();
+        return;
+    }
+    this->lastBadgeGridColumns_ = this->badgeGridColumns();
+    this->badgeGrid_->arrange(this->lastBadgeGridColumns_, this->searchQuery_);
+    this->scrollArea_->horizontalScrollBar()->setValue(0);
+}
 
+void TwitchBadgePickerDialog::buildBadgeGrid()
+{
+    const bool global = this->view_ == View::GlobalBadges;
+    const auto &available =
+        global ? this->badges_.availableGlobal : this->badges_.availableChannel;
+    const auto &selected = global ? this->badges_.selectedGlobalBadge
+                                  : this->badges_.selectedChannelBadge;
     if (available.isEmpty())
     {
         if (!(this->statusIsError_ && !this->statusText_.isEmpty()))
-            this->setStatus(uiText("No global badges available."));
+        {
+            this->setStatus(
+                global ? uiText("No global badges available.")
+                       : uiText("No channel-specific badges available."));
+        }
         return;
     }
 
-    int badgeCount = 0;
-    for (const auto &badge : available)
-    {
-        if (badgeMatchesSearch(badge, needle))
-        {
-            ++badgeCount;
-        }
-    }
-
-    const auto labelText =
-        badgeCount > 0 ? uiText(QStringLiteral("Your Badges (%1)")).arg(badgeCount)
-                       : uiText(QStringLiteral("Your Badges"));
-    auto *label = new QLabel(labelText, this->contentWidget_);
+    auto *grid = new BadgeGrid(this->contentWidget_);
+    auto *label = new QLabel(this->contentWidget_);
     label->setObjectName("TwitchBadgePickerSectionLabel");
+    grid->heading = label;
     this->contentLayout_->addWidget(label);
-
-    const int gridColumns = this->badgeGridColumns();
-
-    auto *gridWidget = new QWidget(this->contentWidget_);
-    auto *grid = new QGridLayout(gridWidget);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setSpacing(BADGE_GRID_SPACING);
-
-    int row = 0;
-    int col = 0;
-
-    if (needle.isEmpty())
+    if (global)
     {
-        auto *noBadgeTile = new NoBadgeTileButton(gridWidget);
-        noBadgeTile->setEnabled(!this->actionInFlight_);
-        if (selected.setID.isEmpty())
-            noBadgeTile->setSelected(true);
-        QObject::connect(noBadgeTile, &QPushButton::clicked, this, [this] {
+        grid->none = new NoBadgeTileButton(grid);
+        grid->none->setEnabled(!this->actionInFlight_);
+        grid->none->setSelected(selected.setID.isEmpty());
+        QObject::connect(grid->none, &QPushButton::clicked, this, [this] {
             this->deselectGlobal();
         });
-        grid->addWidget(noBadgeTile, row, col);
-        col = 1;
+    }
+    else
+    {
+        label->setText(uiText(QStringLiteral("Badges for %1"))
+                           .arg(this->channel_->getName()));
     }
 
-    int shown = 0;
+    const bool active = global || this->badges_.useCustomChannelBadge;
+    grid->tiles.reserve(available.size());
     for (const auto &badge : available)
     {
-        if (!badgeMatchesSearch(badge, needle))
+        auto *tile = new BadgeTileButton(badge, this->badgePreview_, grid);
+        grid->tiles.append(tile);
+        tile->setEnabled(!this->actionInFlight_ && active);
+        if (active && !selected.setID.isEmpty() &&
+            badge.setID == selected.setID && badge.version == selected.version)
         {
-            continue;
-        }
-
-        auto *tile = new BadgeTileButton(badge, this->badgePreview_, gridWidget);
-        tile->setEnabled(!this->actionInFlight_);
-
-        if (!selected.setID.isEmpty() && badge.setID == selected.setID &&
-            badge.version == selected.version)
             tile->setSelected(true);
-
-        QObject::connect(tile, &QPushButton::clicked, this, [this, badge] {
-            this->selectGlobal(badge);
-        });
-        grid->addWidget(tile, row, col);
-        ++shown;
-        if (++col >= gridColumns)
-        {
-            col = 0;
-            ++row;
         }
+        QObject::connect(tile, &QPushButton::clicked, this,
+                         [this, global, badge] {
+                             if (global)
+                             {
+                                 this->selectGlobal(badge);
+                             }
+                             else
+                             {
+                                 this->selectChannel(badge);
+                             }
+                         });
     }
 
-    if (shown == 0 && !needle.isEmpty())
-    {
-        if (!this->statusIsError_)
-        {
-            this->setStatus({});
-        }
-        this->contentLayout_->addWidget(makeEmptyListLabel(
-            uiText(QStringLiteral("No matching badges.")), this->contentWidget_));
-        return;
-    }
-
+    grid->empty = makeEmptyListLabel(
+        uiText(QStringLiteral("No matching badges.")), this->contentWidget_);
+    this->contentLayout_->addWidget(grid->empty);
+    this->contentLayout_->addWidget(grid);
+    this->badgeGrid_ = grid;
     if (!this->statusIsError_)
     {
         this->setStatus({});
     }
-
-    this->contentLayout_->addWidget(gridWidget);
+    grid->arrange(this->badgeGridColumns(), this->searchQuery_);
 }
 
 void TwitchBadgePickerDialog::rebuildChannelBadges()
 {
-    const auto &available = this->badges_.availableChannel;
-    const auto &selected = this->badges_.selectedChannelBadge;
-    const auto needle = this->searchQuery_.trimmed();
     const auto scale = this->scale();
 
     auto *toggleButton = new BadgePickerToggleSwitch(this->contentWidget_);
@@ -1466,289 +1523,7 @@ void TwitchBadgePickerDialog::rebuildChannelBadges()
                            this->contentWidget_, scale));
     }
 
-    if (available.isEmpty())
-    {
-        if (!(this->statusIsError_ && !this->statusText_.isEmpty()))
-            this->setStatus(uiText("No channel-specific badges available."));
-        return;
-    }
-
-    auto *label = new QLabel(
-        uiText(QStringLiteral("Badges for %1")).arg(this->channel_->getName()),
-        this->contentWidget_);
-    label->setObjectName("TwitchBadgePickerSectionLabel");
-    this->contentLayout_->addWidget(label);
-
-    const int gridColumns = this->badgeGridColumns();
-
-    auto *gridWidget = new QWidget(this->contentWidget_);
-    auto *grid = new QGridLayout(gridWidget);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setSpacing(BADGE_GRID_SPACING);
-
-    int row = 0;
-    int col = 0;
-    int shown = 0;
-    for (const auto &badge : available)
-    {
-        if (!badgeMatchesSearch(badge, needle))
-        {
-            continue;
-        }
-
-        auto *tile = new BadgeTileButton(badge, this->badgePreview_, gridWidget);
-        tile->setEnabled(!this->actionInFlight_ &&
-                         this->badges_.useCustomChannelBadge);
-
-        if (!selected.setID.isEmpty() && badge.setID == selected.setID &&
-            badge.version == selected.version &&
-            this->badges_.useCustomChannelBadge)
-            tile->setSelected(true);
-
-        QObject::connect(tile, &QPushButton::clicked, this, [this, badge] {
-            this->selectChannel(badge);
-        });
-        grid->addWidget(tile, row, col);
-        ++shown;
-        if (++col >= gridColumns)
-        {
-            col = 0;
-            ++row;
-        }
-    }
-
-    if (shown == 0)
-    {
-        if (needle.isEmpty())
-        {
-            this->setStatus(uiText("No channel-specific badges available."));
-        }
-        else
-        {
-            if (!this->statusIsError_)
-            {
-                this->setStatus({});
-            }
-            this->contentLayout_->addWidget(makeEmptyListLabel(
-                uiText(QStringLiteral("No matching badges.")), this->contentWidget_));
-        }
-        return;
-    }
-
-    if (!this->statusIsError_)
-    {
-        this->setStatus({});
-    }
-
-    this->contentLayout_->addWidget(gridWidget);
-}
-
-void TwitchBadgePickerDialog::loadEventBadges(bool force)
-{
-    if (this->eventBadgesLoading_)
-        return;
-
-    // cache de 10 minutos
-    if (!force && this->eventBadgesLoaded_ &&
-        this->eventBadgesCacheTime_.secsTo(QDateTime::currentDateTimeUtc()) <
-            600)
-        return;
-
-    this->eventBadgesLoading_ = true;
-    this->rebuildContent();
-
-    QPointer<TwitchBadgePickerDialog> self = this;
-
-    NetworkRequest("https://api.catquery.com/eventBadges")
-        .onSuccess([self](const NetworkResult &result) {
-            if (!self)
-                return;
-            self->eventBadgesLoading_ = false;
-            self->eventBadgesLoaded_ = true;
-            self->eventBadgesCacheTime_ = QDateTime::currentDateTimeUtc();
-            self->eventBadgesCache_.clear();
-
-            const auto arr =
-                result.parseJsonValue().toObject().value("badges").toArray();
-            for (const auto &val : arr)
-            {
-                const auto obj = val.toObject();
-                EventBadge b;
-                b.id = obj.value("id").toString();
-                b.name = obj.value("name").toString();
-                b.imageUrl = obj.value("imageUrl").toString();
-                b.streamDatabaseUrl = obj.value("streamdatabaseUrl").toString();
-                b.startAt = QDateTime::fromString(
-                    obj.value("startAt").toString(), Qt::ISODate);
-                b.endAt = QDateTime::fromString(obj.value("endAt").toString(),
-                                                Qt::ISODate);
-                if (!obj.value("free").isNull())
-                    b.free = obj.value("free").toBool();
-                self->eventBadgesCache_.push_back(b);
-            }
-            self->setStatus({});
-            self->rebuildContent();
-        })
-        .onError([self](const NetworkResult &) {
-            if (!self)
-                return;
-            self->eventBadgesLoading_ = false;
-            self->setStatus(uiText("Failed to load event badges."), true);
-            self->rebuildContent();
-        })
-        .execute();
-}
-
-void TwitchBadgePickerDialog::rebuildEventBadges()
-{
-    if (this->eventBadgesLoading_)
-    {
-        this->setStatus(uiText("Loading event badges..."));
-        return;
-    }
-
-    if (!this->eventBadgesLoaded_)
-    {
-        this->setStatus(uiText("No data loaded."));
-        return;
-    }
-
-    const auto now = QDateTime::currentDateTimeUtc();
-    const auto needle = this->searchQuery_.trimmed();
-
-    // set de IDs que o usuário já tem
-    QSet<QString> ownedIds;
-    for (const auto &b : this->badges_.availableGlobal)
-        ownedIds.insert(b.setID);
-
-    QVector<EventBadge> missing, comingSoon;
-    for (const auto &b : this->eventBadgesCache_)
-    {
-        if (!needle.isEmpty() &&
-            !b.name.contains(needle, Qt::CaseInsensitive) &&
-            !b.id.contains(needle, Qt::CaseInsensitive))
-            continue;
-
-        if (b.startAt > now)
-            comingSoon.push_back(b);
-        else if (b.endAt > now && !ownedIds.contains(b.id))
-            missing.push_back(b);
-    }
-
-    auto makeTile = [&](const EventBadge &badge, bool showPriceLabel,
-                        QWidget *parent) -> QWidget * {
-        GqlBadge gql;
-        gql.setID = badge.id;
-        gql.title = badge.name;
-        gql.image2x = badge.imageUrl;
-        BadgeTileButton *tile = nullptr;
-
-        // tooltip com info da badge
-        QString tip = badge.name;
-        if (badge.endAt.isValid())
-            tip += uiText(QStringLiteral("\nEnds: %1"))
-                       .arg(QLocale(activeUiLanguage()).toString(
-                           badge.endAt.toLocalTime(), QLocale::ShortFormat));
-        if (badge.startAt.isValid() && badge.startAt > now)
-            tip += uiText(QStringLiteral("\nStarts: %1"))
-                       .arg(QLocale(activeUiLanguage()).toString(
-                           badge.startAt.toLocalTime(), QLocale::ShortFormat));
-        if (badge.free.has_value())
-            tip += '\n' + uiText(badge.free.value() ? "Free" : "Paid");
-        if (!showPriceLabel)
-        {
-            tile = new BadgeTileButton(gql, this->badgePreview_, parent);
-            tile->setAccessibleDescription(tip);
-            if (!badge.streamDatabaseUrl.isEmpty())
-            {
-                const auto url = badge.streamDatabaseUrl;
-                QObject::connect(tile, &QPushButton::clicked, this, [url] {
-                    QDesktopServices::openUrl(QUrl(url));
-                });
-            }
-            return tile;
-        }
-
-        auto *cell = new QWidget(parent);
-        cell->setMinimumWidth(eventBadgeCellWidth(this->scale()));
-        auto *layout = new QVBoxLayout(cell);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(2);
-
-        tile = new BadgeTileButton(gql, this->badgePreview_, cell);
-        tile->setAccessibleDescription(tip);
-        if (!badge.streamDatabaseUrl.isEmpty())
-        {
-            const auto url = badge.streamDatabaseUrl;
-            QObject::connect(tile, &QPushButton::clicked, this, [url] {
-                QDesktopServices::openUrl(QUrl(url));
-            });
-        }
-        layout->addWidget(tile, 0, Qt::AlignHCenter);
-
-        auto *priceLabel = new QLabel(cell);
-        priceLabel->setObjectName("TwitchBadgePickerEventBadgePrice");
-        priceLabel->setAlignment(Qt::AlignHCenter);
-        priceLabel->setText(badge.free.has_value()
-                                ? uiText(badge.free.value() ? "Free" : "Paid")
-                                : QString());
-        priceLabel->setFont(getApp()->getFonts()->getFont(FontStyle::ChatMediumSmall, this->scale()));
-        layout->addWidget(priceLabel);
-
-        return cell;
-    };
-
-    const int gridColumns = this->badgeGridColumns();
-
-    auto makeGrid = [&](const QVector<EventBadge> &badges,
-                        bool showPriceLabel) {
-        auto *gridWidget = new QWidget(this->contentWidget_);
-        auto *grid = new QGridLayout(gridWidget);
-        grid->setContentsMargins(0, 0, 0, 0);
-        grid->setSpacing(BADGE_GRID_SPACING);
-        int row = 0;
-        int col = 0;
-        for (const auto &badge : badges)
-        {
-            auto *tile = makeTile(badge, showPriceLabel, gridWidget);
-            grid->addWidget(tile, row, col);
-            if (++col >= gridColumns)
-            {
-                col = 0;
-                ++row;
-            }
-        }
-        this->contentLayout_->addWidget(gridWidget);
-    };
-
-    if (!missing.isEmpty())
-    {
-        auto *label =
-            new QLabel(uiText("Missing (Available Now)"), this->contentWidget_);
-        label->setObjectName("TwitchBadgePickerSectionLabel");
-        this->contentLayout_->addWidget(label);
-        makeGrid(missing, true);
-    }
-
-    if (!comingSoon.isEmpty())
-    {
-        auto *label = new QLabel(uiText("Coming Soon"), this->contentWidget_);
-        label->setObjectName("TwitchBadgePickerSectionLabel");
-        this->contentLayout_->addWidget(label);
-        makeGrid(comingSoon, true);
-    }
-
-    if (missing.isEmpty() && comingSoon.isEmpty())
-    {
-        if (needle.isEmpty())
-            this->setStatus(uiText("You already have all available event badges!"));
-        else
-            this->setStatus(uiText("No event badges match your search."));
-    }
-    else if (!this->statusIsError_)
-    {
-        this->setStatus({});
-    }
+    this->buildBadgeGrid();
 }
 
 void TwitchBadgePickerDialog::switchView(View view)
@@ -1757,13 +1532,34 @@ void TwitchBadgePickerDialog::switchView(View view)
     this->view_ = view;
     this->globalTabButton_->setChecked(view == View::GlobalBadges);
     this->channelTabButton_->setChecked(view == View::ChannelBadges);
-    this->eventTabButton_->setChecked(view == View::EventBadges);
+    this->sevenTabButton_->setChecked(view == View::SevenTV);
     this->colorTabButton_->setChecked(view == View::Color);
     this->updateSearchVisibility();
 
-    if (view == View::EventBadges)
+    if (view == View::SevenTV)
     {
-        this->loadEventBadges(false);
+        if (!changed)
+            return;
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        if (!account || account->isAnon())
+        {
+            this->switchView(View::GlobalBadges);
+            return;
+        }
+        this->scrollArea_->hide();
+        this->inventory_->setIdentity(account->getUserId(),
+                                      this->resolveSelfDisplayName(*account),
+                                      getApp()->isTest());
+        this->inventory_->setMetrics(0, this->scale());
+        this->inventory_->show();
+        this->inventory_->open();
+        this->applySizeConstraints();
+        return;
+    }
+    if (!this->inventory_->isHidden())
+    {
+        this->inventory_->closeCollection();
+        this->scrollArea_->show();
     }
 
     this->rebuildContent();
@@ -1797,7 +1593,8 @@ void TwitchBadgePickerDialog::updateSearchVisibility()
 {
     if (this->searchRowWidget_ != nullptr)
     {
-        this->searchRowWidget_->setVisible(this->view_ != View::Color);
+        this->searchRowWidget_->setVisible(this->view_ == View::GlobalBadges ||
+                                           this->view_ == View::ChannelBadges);
     }
 }
 
@@ -2108,6 +1905,7 @@ void TwitchBadgePickerDialog::selectColor(const QString &color)
 
 void TwitchBadgePickerDialog::clearContent()
 {
+    this->badgeGrid_ = nullptr;
     this->statusLabel_ = nullptr;
     while (auto *item = this->contentLayout_->takeAt(0))
     {
@@ -2503,10 +2301,12 @@ void TwitchBadgePickerDialog::refreshStyle()
         chatFont);
     this->channelTabButton_->setFont(
         chatFont);
-    this->eventTabButton_->setFont(
+    this->sevenTabButton_->setFont(
         chatFont);
     this->colorTabButton_->setFont(
         chatFont);
+    this->inventory_->setFont(chatFont);
+    this->inventory_->setMetrics(0, this->scale());
     if (this->searchInput_ != nullptr)
     {
         this->searchInput_->setFont(
@@ -2555,11 +2355,8 @@ void TwitchBadgePickerDialog::refreshStyle()
     {
         const auto name = label->objectName();
         const auto style = name == "TwitchBadgePickerSectionLabel" ? FontStyle::ChatMediumBold :
-                           name == "TwitchBadgePickerEventBadgePrice" ? FontStyle::ChatMediumSmall :
                            FontStyle::ChatMedium;
         label->setFont(fonts->getFont(style, effectiveScale));
-        if (name == "TwitchBadgePickerEventBadgePrice")
-            label->parentWidget()->setMinimumWidth(eventBadgeCellWidth(effectiveScale));
     }
     for (auto *button : this->contentWidget_->findChildren<QPushButton *>(
              "TwitchBadgePickerToggleSwitch"))
@@ -2632,9 +2429,6 @@ void TwitchBadgePickerDialog::refreshStyle()
             color: %2;
             font-weight: 600;
             padding-top: 4px;
-        }
-        QLabel#TwitchBadgePickerEventBadgePrice {
-            color: %4;
         }
         QLabel#TwitchBadgePickerStatus,
         QLabel#TwitchBadgePickerEmpty {

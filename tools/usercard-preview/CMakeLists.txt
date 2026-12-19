@@ -8,6 +8,10 @@ if(WIN32)
     endif()
 endif()
 target_link_libraries(Leafyrino-usercard-preview PRIVATE chatterino-lib)
+if(TARGET gmock)
+    target_link_libraries(Leafyrino-usercard-preview PRIVATE gmock)
+    target_compile_definitions(Leafyrino-usercard-preview PRIVATE NOCTIS_EQUIP_FIXTURE)
+endif()
 target_include_directories(Leafyrino-usercard-preview PRIVATE
     "${CMAKE_SOURCE_DIR}/mocks/include")
 set_target_properties(Leafyrino-usercard-preview PROPERTIES

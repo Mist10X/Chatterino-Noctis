@@ -9,7 +9,6 @@
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "widgets/DraggablePopup.hpp"
 
-#include <QDateTime>
 #include <memory>
 #include <QPointer>
 #include <QString>
@@ -35,16 +34,7 @@ class Button;
 class TwitchAccount;
 class TwitchChannel;
 class UsercardResizeGrip;
-
-struct EventBadge {
-    QString id;
-    QString name;
-    QString imageUrl;
-    QString streamDatabaseUrl;
-    QDateTime startAt;
-    QDateTime endAt;
-    std::optional<bool> free;
-};
+class UsercardInventory;
 
 class TwitchBadgePickerDialog : public DraggablePopup
 {
@@ -65,18 +55,18 @@ private:
     enum class View {
         GlobalBadges,
         ChannelBadges,
-        EventBadges,
+        SevenTV,
         Color,
     };
 
     void loadBadges(bool force = false);
-    void loadEventBadges(bool force = false);
     void switchView(View view);
     void animateBadgeApplied(const GqlBadge &badge, View view);
     void rebuildContent();
-    void rebuildGlobalBadges();
+    class BadgeGrid;
+    void buildBadgeGrid();
+    void refreshBadgeLayout();
     void rebuildChannelBadges();
-    void rebuildEventBadges();
     void rebuildColors();
     void clearContent();
     void deselectGlobal();
@@ -105,8 +95,9 @@ private:
     QLabel *headerTitleLabel_{};
     QPushButton *globalTabButton_{};
     QPushButton *channelTabButton_{};
-    QPushButton *eventTabButton_{};
     QPushButton *colorTabButton_{};
+    QPushButton *sevenTabButton_{};
+    UsercardInventory *inventory_{};
     QWidget *searchRowWidget_{};
     QLineEdit *searchInput_{};
     Button *pinButton_{};
@@ -131,11 +122,7 @@ private:
     bool statusIsError_ = false;
     QString searchQuery_;
     int lastBadgeGridColumns_ = -1;
-
-    QVector<EventBadge> eventBadgesCache_;
-    bool eventBadgesLoading_ = false;
-    bool eventBadgesLoaded_ = false;
-    QDateTime eventBadgesCacheTime_;
+    BadgeGrid *badgeGrid_ = nullptr;
 
     static std::vector<QPointer<TwitchBadgePickerDialog>> activeDialogs_;
 };

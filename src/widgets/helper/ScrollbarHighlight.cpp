@@ -11,8 +11,7 @@
 namespace chatterino {
 
 ScrollbarHighlight::ScrollbarHighlight()
-    : color_(std::make_shared<QColor>())
-    , style_(Style::None)
+    : style_(Style::None)
 {
 }
 
@@ -28,8 +27,7 @@ ScrollbarHighlight::ScrollbarHighlight(const std::shared_ptr<QColor> color,
 
 QColor ScrollbarHighlight::getColor() const
 {
-    assert(this->color_);
-    return *this->color_;
+    return this->color_ ? *this->color_ : QColor{};
 }
 
 ScrollbarHighlight::Style ScrollbarHighlight::getStyle() const

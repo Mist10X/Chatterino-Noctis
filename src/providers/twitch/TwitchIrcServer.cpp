@@ -1472,7 +1472,7 @@ bool TwitchIrcServer::prepareToSend(
         maxMessageCount = 7499;
     }
     auto minMessageOffset = channel->hasHighRateLimit()
-        ? std::chrono::milliseconds(repeatcommand::PrivilegedSendSpacingMs) : 1100ms;
+        ? std::chrono::milliseconds(repeatcommand::privilegedSpacing(channel.get())) : 1100ms;
 
     auto now = std::chrono::steady_clock::now();
 

@@ -1,6 +1,7 @@
 #include "Test.hpp"
 #include "common/UiLanguage.hpp"
 #include "messages/Message.hpp"
+#include "providers/twitch/TwitchBadge.hpp"
 #include "../../tools/usercard-preview/PublicLogsChecks.hpp"
 
 using namespace chatterino;
@@ -29,6 +30,106 @@ std::optional<QJsonObject> countedPage()
 }
 }
 
+TEST(PublicLogCount, RecentTagsBelongToOneExactMessage)
+{
+    Message row;
+    row.id = "live-1";
+    row.userID = "1001";
+    row.channelName = "chan";
+    row.twitchBadges.emplace_back("subscriber", "18");
+    row.twitchBadges.emplace_back("campaign-example", "1");
+    row.twitchBadgeInfos.emplace("subscriber", "23");
+    publiclogs::rememberChatBadges(row, "chan");
+    const auto hit = publiclogs::cachedChatBadges("1001", "CHAN", "live-1");
+    EXPECT_EQ(hit.value("badges").toString(), "subscriber/18,campaign-example/1");
+    EXPECT_EQ(hit.value("badge_info").toString(), "subscriber/23");
+    EXPECT_TRUE(publiclogs::cachedChatBadges("1002", "chan", "live-1").isEmpty());
+    EXPECT_TRUE(publiclogs::cachedChatBadges("1001", "other", "live-1").isEmpty());
+    EXPECT_TRUE(publiclogs::cachedChatBadges("1001", "chan", "live-2").isEmpty());
+    row.id = "live-2";
+    row.flags.set(MessageFlag::SharedMessage);
+    publiclogs::rememberChatBadges(row, "chan");
+    EXPECT_TRUE(publiclogs::cachedChatBadges("1001", "chan", "live-2").isEmpty());
+}
+
+TEST(PublicLogCount, StaleMirrorDoesNotSuppressLateExactTags)
+{
+    FakeMirrors server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+    publiclogs::setMirrorsForTesting(server.bases(), 0);
+    add(server, 0, 0, 102);
+    add(server, 1, 200, 211);
+    add(server, 2, 200, 201);
+    server.lines[2].front().raw.replace("badges=subscriber/12", "badges=");
+    server.delayMs[1] = 1200;
+    QObject holder;
+    QSet<QString> wanted;
+    for (int i = 200; i < 211; ++i)
+        wanted.insert(QString::number(i));
+    int received = 0;
+    QSet<QString> seen;
+    publiclogs::requestDecorations("1001", "viewer", "chan", {}, wanted, &holder,
+        [&](const QJsonObject &page) {
+            for (const auto &value : page.value("rows").toArray())
+            {
+                if (!value.toObject().value("badges").toString().isEmpty())
+                {
+                    ++received;
+                    seen.insert(value.toObject().value("id").toString());
+                }
+            }
+        });
+    waitUntil([&] { return received >= 11; }, 3500);
+    EXPECT_EQ(received, 11);
+    EXPECT_EQ(seen, wanted);
+    EXPECT_EQ(server.requests(), 3);
+}
+
+// Explicit integration check: uses the real 30 second per-host cooldown.
+TEST(PublicLogCount, DISABLED_BadgesAfterRealMirrorCooldown)
+{
+    FakeMirrors server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+    publiclogs::setMirrorsForTesting(server.bases(), 0);
+    add(server, 0, 0, 102);
+    add(server, 1, 200, 201);
+    server.status[1] = 429;
+    ASSERT_TRUE(countedPage().has_value());
+    server.status[1] = 0;
+    QObject holder;
+    QJsonArray rows;
+    publiclogs::requestDecorations("1001", "viewer", "chan", {}, {"200"}, &holder,
+        [&](const QJsonObject &page) { rows = page.value("rows").toArray(); });
+    waitUntil([&] { return !rows.isEmpty(); }, 35000);
+    ASSERT_EQ(rows.size(), 1);
+    EXPECT_EQ(rows.first().toObject().value("badges").toString(), "subscriber/12");
+    ASSERT_EQ(server.arrivals[1].size(), 2);
+    EXPECT_GE(server.arrivals[1].back() - server.arrivals[1].front(), 29900);
+}
+
+TEST(PublicLogCount, BadgesAvailableBeforeOlderCountProbe)
+{
+    FakeMirrors server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+    publiclogs::setMirrorsForTesting(server.bases(), 250);
+    add(server, 0, 0, 998);
+    QObject holder;
+    publiclogs::prefetch("1001", "viewer", "chan");
+    bool counted = false;
+    bool gotTags = false;
+    publiclogs::requestPage("1001", "viewer", "chan", {}, &holder,
+        [&](const QJsonObject &) { counted = true; }, true);
+    publiclogs::requestDecorations("1001", "viewer", "chan", {}, {"997"}, &holder,
+        [&](const QJsonObject &page) {
+            EXPECT_FALSE(counted);
+            gotTags = page.value("rows").toArray().size() == 1;
+        });
+    waitUntil([&] { return counted; }, 5000);
+    EXPECT_TRUE(counted);
+    EXPECT_TRUE(gotTags);
+    EXPECT_EQ(server.requests(), 6);
+}
+
 TEST(PublicLogCount, DisplaysTheExactBoundaryAndUnknownStates)
 {
     EXPECT_EQ(publiclogs::countDisplay(998), "998");
@@ -42,6 +143,43 @@ TEST(PublicLogCount, DisplaysTheExactBoundaryAndUnknownStates)
     EXPECT_EQ(uiText("Messages found in channel: %1").arg(publiclogs::countDisplay(999)),
               QStringLiteral("Найдено сообщений на канале: 999+"));
     initializeUiLanguage(previousLanguage);
+}
+
+TEST(PublicLogCount, HistoryBadgeLookupSharesCountAndHonorsRoomAndLifetime)
+{
+    FakeMirrors server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+    publiclogs::setMirrorsForTesting(server.bases(), 0);
+    add(server, 0, 0, 140);
+    QObject holder;
+    publiclogs::prefetch("1001", "viewer", "chan");
+    QJsonArray rows;
+    auto lookup = [&](const QString &room, QObject *context) {
+        publiclogs::requestDecorations("1001", "viewer", room, {}, {"0", "139"}, context,
+            [&](const QJsonObject &page) { rows = page.value("rows").toArray(); });
+    };
+    lookup("chan", &holder);
+    waitUntil([&] { return rows.size() == 2; }, 5000);
+    ASSERT_EQ(rows.size(), 2);
+    EXPECT_EQ(server.requests(), 3);
+    for (const auto &row : rows)
+        EXPECT_EQ(row.toObject().value("badges").toString(), "subscriber/12");
+    rows = {};
+    lookup("chan", &holder);
+    waitUntil([&] { return rows.size() == 2; }, 500);
+    EXPECT_EQ(rows.size(), 2);
+    EXPECT_EQ(server.requests(), 3);
+    rows = {};
+    {
+        QObject closed;
+        lookup("chan", &closed);
+    }
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(rows.isEmpty());
+    lookup("other", &holder);
+    waitUntil([&] { return server.requests() >= 6; }, 2500);
+    EXPECT_EQ(server.requests(), 6);
+    EXPECT_TRUE(rows.isEmpty());
 }
 
 TEST(PublicLogCount, UnionAcrossMirrorsIsCappedAndReusesHistoryPrefetch)

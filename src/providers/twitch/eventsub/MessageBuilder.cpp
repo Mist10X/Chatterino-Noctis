@@ -778,6 +778,10 @@ std::pair<MessagePtr, HighlightAlert> makeAutomodHoldMessage(
     builder.emplace<TimestampElement>(time.time());
     builder.emplace<TwitchModerationElement>();
     builder->loginName = event.userLogin.qt();
+    // A held message is a moderation event about this user, not a
+    // published chat line. Keep it out of author-only history and counts.
+    builder->timeoutUser = builder->loginName;
+    builder->timeoutUserID = event.userID.qt();
 
     auto displayName = localizedDisplayName(event);
     // sender username

@@ -222,7 +222,7 @@ public:
         painter.drawText(rect, this->right_, rightOption);
     }
 
-    QRegion paintAnimated(QPainter &, qreal) override
+    PaintedAnimation paintAnimated(QPainter &, qreal) override
     {
         return {};
     }

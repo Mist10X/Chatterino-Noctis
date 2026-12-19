@@ -908,7 +908,8 @@ private:
     QSet<QString> historyBadgeRefreshUsersPending_;
     QSet<QString> historyBadgeRefreshUsers_;
     size_t historyBadgeRefreshCursor_ = 0;
-    std::vector<MessagePtr> historyBadgeRefreshSnapshot_;
+    std::vector<IndexedMessage> historyBadgeRefreshSnapshot_;
+    QSet<QString> historyBadgeRefreshAuthors_;
     QHash<QString, MessagePtr> historyBadgeRefreshCache_;
     std::unordered_map<QString, std::weak_ptr<MessageThread>> threads_;
 

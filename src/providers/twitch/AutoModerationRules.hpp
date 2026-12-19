@@ -1,5 +1,6 @@
 #pragma once
 
+#include "providers/twitch/AntiSpam.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
 #include <QDateTime>
 #include <QHash>
@@ -35,6 +36,7 @@ struct Config {
     QStringList exceptions;
     QList<Rule> rules;
     QStringList groups;
+    AntiSpamConfig spam;
 };
 
 // Preserve the existing preset format for older hosts, which must not
@@ -246,7 +248,7 @@ inline QString groupKey(const QString &name)
 
 inline bool validate(const Config &c)
 {
-    if (!validId(c.roomId) || c.exceptions.size() > 100) return false;
+    if (!validId(c.roomId) || c.exceptions.size() > 100 || !c.spam.valid()) return false;
     QSet<QString> groups;
     groups.reserve(c.groups.size());
     for (const auto &name : c.groups)
@@ -311,6 +313,8 @@ inline QJsonObject encode(const Config &c)
     }
     QJsonObject result{{"roomId",c.roomId},{"enabled",c.enabled},{"dryRun",c.dryRun},
             {"exceptions",QJsonArray::fromStringList(c.exceptions)},{"rules",rules}};
+    if (c.spam != AntiSpamConfig{})
+        result["antiSpam"] = c.spam.encode();
     if (!c.groups.isEmpty())
         result["groups"] = QJsonArray::fromStringList(c.groups);
     return result;
@@ -319,6 +323,13 @@ inline std::optional<Config> decode(const QJsonObject &obj)
 {
     Config c{obj.value("roomId").toString(), obj.value("enabled").toBool(false),
              obj.value("dryRun").toBool(true)};
+    if (obj.contains("antiSpam"))
+    {
+        auto spam = AntiSpamConfig::decode(obj.value("antiSpam").toObject());
+        if (!spam)
+            return {};
+        c.spam = std::move(*spam);
+    }
     QHash<QString, QString> groupNames;
     if (const auto groups = obj.value("groups"); !groups.isUndefined())
     {

@@ -34,8 +34,8 @@
 #include <QDebug>
 #include <QFile>
 #include <QFormLayout>
-#include <QGraphicsOpacityEffect>
-#include <QPropertyAnimation>
+#include <QPainter>
+#include <QVariantAnimation>
 #include <QLayout>
 #include <QList>
 #include <QStandardPaths>
@@ -50,6 +50,52 @@
 #include <utility>
 
 namespace chatterino {
+
+namespace {
+
+// The transition is a single translucent fill. A graphics effect would
+// allocate and composite a page-sized intermediate surface on every frame.
+class TabTransition final : public QWidget
+{
+public:
+    explicit TabTransition(QWidget *page)
+        : QWidget(page)
+        , color_(getApp()->getThemes()->window.background)
+    {
+        this->setAttribute(Qt::WA_TransparentForMouseEvents);
+        this->setFocusPolicy(Qt::NoFocus);
+        this->setGeometry(page->rect());
+        this->fade_.setDuration(95);
+        this->fade_.setStartValue(0.20);
+        this->fade_.setEndValue(0.0);
+        this->fade_.setEasingCurve(QEasingCurve::OutCubic);
+        QObject::connect(&this->fade_, &QVariantAnimation::valueChanged, this,
+                         [this] {
+                             this->update();
+                         });
+        QObject::connect(&this->fade_, &QVariantAnimation::finished, this,
+                         &QWidget::deleteLater);
+    }
+
+    void start()
+    {
+        this->fade_.start();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setOpacity(this->fade_.currentValue().toReal());
+        painter.fillRect(this->rect(), this->color_);
+    }
+
+private:
+    const QColor color_;
+    QVariantAnimation fade_;
+};
+
+}  // namespace
 
 Notebook::Notebook(QWidget *parent)
     : BaseWidget(parent)
@@ -446,28 +492,11 @@ void Notebook::select(QWidget *page, bool focusPage, bool recordInHistory)
         {
             delete previous;
         }
-        auto *overlay = new QWidget(page);
+        auto *overlay = new TabTransition(page);
         overlay->setObjectName(overlayName);
-        overlay->setAttribute(Qt::WA_TransparentForMouseEvents);
-        overlay->setFocusPolicy(Qt::NoFocus);
-        overlay->setGeometry(page->rect());
-        auto palette = overlay->palette();
-        palette.setColor(QPalette::Window, getApp()->getThemes()->window.background);
-        overlay->setPalette(palette);
-        overlay->setAutoFillBackground(true);
-        auto *opacity = new QGraphicsOpacityEffect(overlay);
-        opacity->setOpacity(0.20);
-        overlay->setGraphicsEffect(opacity);
-        auto *animation = new QPropertyAnimation(opacity, "opacity", overlay);
-        animation->setDuration(95);
-        animation->setStartValue(0.20);
-        animation->setEndValue(0.0);
-        animation->setEasingCurve(QEasingCurve::OutCubic);
-        QObject::connect(animation, &QPropertyAnimation::finished,
-                         overlay, &QWidget::deleteLater);
         overlay->show();
         overlay->raise();
-        animation->start();
+        overlay->start();
     }
 }
 

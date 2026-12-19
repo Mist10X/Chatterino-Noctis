@@ -15,12 +15,14 @@
 #include <pajlada/signals/signalholder.hpp>
 #include <functional>
 #include <QDate>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace chatterino {
 
@@ -97,6 +99,22 @@ public:
 
     std::vector<MessagePtr> getMessageSnapshot() const;
     std::vector<MessagePtr> getMessageSnapshot(size_t nItems) const;
+    std::vector<MessagePtr> getModerationSnapshot() const;
+    enum class HistorySelection {
+        Author,
+        // Also include potential notices about this user. The card still
+        // checks the target login, source channel, flags and privacy rules.
+        UserCard,
+    };
+    // Empty IDs fall back to the full snapshot for legacy login matching.
+    std::vector<MessagePtr> getUserHistory(const QString &userId,
+                                           HistorySelection selection) const;
+
+    struct HistoryPage {
+        std::vector<MessagePtr> unseen;
+        bool hasChat = false;
+    };
+    HistoryPage filterHistoryPage(std::span<const MessagePtr> messages) const;
 
     /// Essentially the same as #getMessageSnapshot(size_t), but the returned
     /// vector holds `std::shared_ptr<Message>`. This should only be used in
@@ -182,6 +200,12 @@ public:
     QDate lastDate_;
 
 protected:
+    // Preserve positions for replaceMessage. This prefilter can return hash
+    // collisions, so consumers must compare the original IDs before use.
+    using IndexedMessage = std::pair<size_t, MessagePtr>;
+    std::vector<IndexedMessage> userMessageCandidates(
+        const QSet<QString> &users) const;
+
     void resetAutoModHeldNotices();
     virtual void onConnected();
     virtual void messageRemovedFromStart(const MessagePtr &msg);
@@ -191,7 +215,28 @@ private:
     bool canRecurse() const noexcept;
 
     const QString name_;
-    LimitedQueue<MessagePtr> messages_;
+    // The fields used for these shortcuts are frozen before insertion.
+    // Always compare the original strings on hash hits.
+    struct HistoryRow {
+        HistoryRow(
+            const MessagePtr &msg);  // NOLINT(google-explicit-constructor)
+        operator const MessagePtr &() const
+        {
+            return this->message;
+        }
+        bool operator==(const MessagePtr &other) const
+        {
+            return this->message == other;
+        }
+
+        MessagePtr message;
+        uint32_t idHash;
+        uint16_t authorHash;
+        uint16_t userTag : 15;
+        uint16_t moderationCandidate : 1;
+        qint64 timeMs;
+    };
+    LimitedQueue<MessagePtr, HistoryRow> messages_;
     Type type_;
     bool anythingLogged_ = false;
     std::unique_ptr<AutoModHeldDeduper> autoModHeldNotices_;

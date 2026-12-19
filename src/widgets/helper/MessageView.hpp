@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "messages/layouts/AnimationRegions.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/Link.hpp"
 #include "messages/Message.hpp"
@@ -83,7 +84,7 @@ private:
     void selectWholeMessage();
 
     bool layoutUsesChatWordFlags_{false};
-    QRegion animationRegion_;
+    AnimationRegions animations_;
     MessagePtr message_;
     std::unique_ptr<MessageLayout> messageLayout_;
 

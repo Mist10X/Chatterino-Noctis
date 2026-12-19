@@ -6,6 +6,7 @@
 
 #include "common/Common.hpp"
 #include "common/FlagsEnum.hpp"
+#include "messages/layouts/AnimationRegions.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/MessageFlag.hpp"
 #include "messages/Selection.hpp"
@@ -423,7 +424,7 @@ private:
 
     /// Rectangles of animated elements painted in the view.
     /// Empty when nothing animated is on screen.
-    QRegion animationRegion_;
+    AnimationRegions animations_;
 
     bool pausable_ = false;
     QTimer pauseTimer_;

@@ -7,13 +7,14 @@
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
 #include "controllers/emotes/EmoteController.hpp"
+#include "messages/AnimationDeadline.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
 #include "providers/twitch/ChannelStats.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/Settings.hpp"
 #include "singletons/Theme.hpp"
-#include "singletons/helper/GifTimer.hpp"
+#include "singletons/WindowManager.hpp"
 #include "util/WidgetHelpers.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
 
@@ -202,8 +203,9 @@ public:
             picture_ = picture;
             ready_ = ready;
             if (ready && picture_->animated())
-                gifConnection_ = getApp()->getEmotes()->getGIFTimer()->signal.connect([this] {
-                    if (isVisible() && !window()->isMinimized())
+                gifConnection_ = getApp()->getWindows()->gifRepaintRequested.connect([this] {
+                    if (isVisible() && !window()->isMinimized() &&
+                        this->nextFrame_.advance())
                         update();
                 });
         }
@@ -247,6 +249,12 @@ protected:
                                               : std::nullopt;
             if (frame && !frame->isNull())
             {
+                this->nextFrame_.reset();
+                if (this->picture_->animated())
+                {
+                    this->nextFrame_.include(
+                        this->picture_->ticksUntilFrameChange());
+                }
                 auto scaled = frame->scaled(
                     EMOTE_SIZE * 2, EMOTE_SIZE, Qt::KeepAspectRatio,
                     Qt::SmoothTransformation);
@@ -302,6 +310,7 @@ private:
     double share_ = 0.;
     bool ready_ = false;
     ImagePtr picture_;
+    AnimationDeadline nextFrame_;
     pajlada::Signals::ScopedConnection gifConnection_;
 };
 

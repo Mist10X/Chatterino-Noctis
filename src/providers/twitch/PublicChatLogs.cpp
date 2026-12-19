@@ -7,8 +7,10 @@
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "messages/Message.hpp"
+#include "providers/twitch/TwitchBadge.hpp"
 
 #include <IrcMessage>
+#include <QCache>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QHash>
@@ -165,6 +167,9 @@ struct Page {
     std::vector<bool> waitingOn;
     bool finished = false;
     bool graceArmed = false;
+    bool tagsOnly = false;
+    QSet<QString> wanted;
+    QSet<QString> emotesDelivered;
     size_t answered = 0;
     size_t failures = 0;
     bool refused = false;
@@ -211,6 +216,95 @@ void deliver(const PagePtr &page, QJsonObject result)
     }
 }
 
+// Only keep a short, bounded window of IRC metadata already received for
+// counts or history. Never use a user's present-day roles for an older row.
+struct Decoration
+{
+    qint64 at;
+    QJsonObject row;
+};
+QCache<QString, Decoration> decorations(4096);
+
+struct LiveTags
+{
+    QString uid, room, badges, info;
+};
+QCache<QString, LiveTags> liveTags(32768);
+
+QString decorationKey(const QString &uid, const QString &channel, const QString &id)
+{
+    return uid + u'#' + channel.toLower() + u'#' + id;
+}
+
+// Pagination can discard an older mirror's rows, but their exact IDs are
+// still useful for restoring messages already present in the card.
+void cacheRows(const PagePtr &page)
+{
+    const auto now = nowMs();
+    for (const auto &row : page->rows)
+    {
+        const auto id = row.value("id").toString();
+        QJsonObject data{{"user_id", page->userId}, {"channel", page->channel},
+                         {"id", id}, {"badges", row.value("badges")},
+                         {"badge_info", row.value("badge_info")}};
+        if (!row.value("emotes").toString().isEmpty())
+        {
+            data.insert("emotes", row.value("emotes"));
+            data.insert("text", row.value("text"));
+        }
+        const auto key = decorationKey(page->userId, page->channel, id);
+        if (const auto *old = decorations.object(key))
+        {
+            if (data.value("badges").toString().isEmpty())
+            {
+                data.insert("badges", old->row.value("badges"));
+                data.insert("badge_info", old->row.value("badge_info"));
+            }
+            if (!data.contains("emotes") && old->row.contains("emotes"))
+            {
+                data.insert("emotes", old->row.value("emotes"));
+                data.insert("text", old->row.value("text"));
+            }
+        }
+        decorations.insert(key, new Decoration{now, std::move(data)});
+    }
+}
+
+// A text page and a badge lookup have different completion conditions.
+// Stream exact matches without waiting for unrelated or throttled mirrors.
+void sendTags(const PagePtr &page)
+{
+    if (!page->tagsOnly || !page->callback || page->caller.isNull() || page->refused ||
+        isRefused(page->userId, page->channel))
+        return;
+    QJsonArray hits;
+    for (auto it = page->wanted.begin(); it != page->wanted.end();)
+    {
+        const auto *item = decorations.object(decorationKey(page->userId, page->channel, *it));
+        if (!item || nowMs() - item->at > PREFETCH_FRESH_MS ||
+            (item->row.value("badges").toString().isEmpty() && !item->row.contains("emotes")))
+        {
+            ++it;
+            continue;
+        }
+        if (item->row.value("badges").toString().isEmpty())
+        {
+            // An emote-only mirror must not mask a later badge result.
+            if (!page->emotesDelivered.contains(*it))
+            {
+                hits.append(item->row);
+                page->emotesDelivered.insert(*it);
+            }
+            ++it;
+            continue;
+        }
+        hits.append(item->row);
+        it = page->wanted.erase(it);
+    }
+    if (!hits.isEmpty())
+        page->callback(QJsonObject{{"status", "found"}, {"rows", hits}});
+}
+
 void finish(const PagePtr &page)
 {
     auto result = emptyResult(*page);
@@ -229,6 +323,7 @@ void finish(const PagePtr &page)
         return;
     }
 
+    cacheRows(page);
     std::vector<QJsonObject> rows;
     rows.reserve(size_t(page->rows.size()));
     for (const auto &row : page->rows)
@@ -321,9 +416,22 @@ void read(Page &page, const QByteArray &body)
         const auto at = qint64(row->value("at_ms").toDouble());
         oldest = oldest ? std::min(*oldest, at) : at;
         const auto id = row->value("id").toString();
-        if (at > page.untilMs || !beforeCursor(page, at, id) ||
-            page.rows.contains(id))
+        if (at > page.untilMs || !beforeCursor(page, at, id))
         {
+            continue;
+        }
+        if (auto existing = page.rows.find(id); existing != page.rows.end())
+        {
+            // The fastest mirror may have stripped IRC tags.
+            if (existing->value("badges").toString().isEmpty() &&
+                !row->value("badges").toString().isEmpty())
+            {
+                existing->insert("badges", row->value("badges"));
+                existing->insert("badge_info", row->value("badge_info"));
+            }
+            if (existing->value("emotes").toString().isEmpty() &&
+                existing->value("text") == row->value("text"))
+                existing->insert("emotes", row->value("emotes"));
             continue;
         }
         page.rows.insert(id, *row);
@@ -355,6 +463,13 @@ void answered(const PagePtr &page, size_t index)
         return;  // a late mirror: the page was already delivered
     }
     page->waitingOn[index] = false;
+    if (page->tagsOnly)
+    {
+        sendTags(page);
+        page->finished = --page->pending == 0 || page->wanted.isEmpty() ||
+                         page->caller.isNull() || page->refused;
+        return;
+    }
     if (--page->pending == 0)
     {
         page->finished = true;
@@ -373,7 +488,10 @@ void answered(const PagePtr &page, size_t index)
             {
                 if (page->waitingOn[i])
                 {
-                    host(i).coldUntil = nowMs() + COLD_MS;
+                    // A request still queued behind a cooldown is not a
+                    // failed response. Keep it eligible for the badge lookup.
+                    if (host(i).busy)
+                        host(i).coldUntil = nowMs() + COLD_MS;
                     ++page->failures;
                 }
             }
@@ -387,6 +505,12 @@ void answered(const PagePtr &page, size_t index)
 void ask(const PagePtr &page, size_t index)
 {
     host(index).queue.push_back([page, index] {
+        // A slow count request may have populated the cache while queued.
+        if (page->tagsOnly && !page->finished)
+        {
+            sendTags(page);
+            page->finished = page->wanted.isEmpty();
+        }
         if (page->finished)
         {
             host(index).nextAt = nowMs();
@@ -425,10 +549,19 @@ void ask(const PagePtr &page, size_t index)
                     *failed = true;  // not rustlog's raw format
                     return;
                 }
-                if (!page->finished)
+                if (page->refused || isRefused(page->userId, page->channel) ||
+                    (page->hasCaller && page->caller.isNull()))
+                    return;
+                if (!page->finished || !page->tagsOnly)
                 {
                     ++page->answered;
                     read(*page, data);
+                    if (page->finished || page->tagsOnly)
+                    {
+                        // Do not reopen an already delivered history page.
+                        cacheRows(page);
+                        page->rows.clear();
+                    }
                 }
             })
             .onError([page, throttled, failed](const NetworkResult &result) {
@@ -488,6 +621,42 @@ void ask(const PagePtr &page, size_t index)
 }
 
 }  // namespace
+
+void rememberChatBadges(const Message &message, const QString &channel)
+{
+    if (message.twitchBadges.empty() || message.id.isEmpty() || channel.isEmpty() ||
+        message.userID.isEmpty() || message.platform != MessagePlatform::AnyOrTwitch ||
+        message.flags.hasAny(MessageFlag::System, MessageFlag::Whisper,
+                             MessageFlag::SharedMessage) ||
+        (!message.channelName.isEmpty() &&
+         message.channelName.compare(channel, Qt::CaseInsensitive) != 0))
+        return;
+
+    QString badges, info;
+    for (const auto &badge : message.twitchBadges)
+    {
+        if (!badges.isEmpty())
+            badges += u',';
+        badges += badge.key_ + u'/' + badge.value_;
+    }
+    for (const auto &[key, value] : message.twitchBadgeInfos)
+    {
+        if (!info.isEmpty())
+            info += u',';
+        info += key + u'/' + value;
+    }
+    liveTags.insert(message.id, new LiveTags{message.userID, channel,
+                                              std::move(badges), std::move(info)});
+}
+
+QJsonObject cachedChatBadges(const QString &uid, const QString &channel,
+                             const QString &id)
+{
+    const auto *item = liveTags.object(id);
+    if (!item || item->uid != uid || item->room.compare(channel, Qt::CaseInsensitive) != 0)
+        return {};
+    return {{"badges", item->badges}, {"badge_info", item->info}};
+}
 
 QString refusalKind(const QByteArray &body)
 {
@@ -685,6 +854,8 @@ namespace {
 struct Prefetched {
     qint64 at = 0;
     bool done = false;
+    bool tagsReady = false;
+    std::vector<std::function<void()>> tagWaiters;
     QJsonObject result;
     std::vector<std::pair<QPointer<QObject>, PageCallback>> waiting;
 };
@@ -768,6 +939,9 @@ void prefetch(const QString &userId, const QString &login,
     prefetched().insert(key, entry);
     requestPage(userId, login, channel, {}, nullptr,
                 [key, entry, userId, login, channel](const QJsonObject &page) {
+                    entry->tagsReady = true;
+                    for (auto &resume : std::exchange(entry->tagWaiters, {}))
+                        resume();
                     const auto probe = page.value("count_probe_cursor").toObject();
                     if (probe.isEmpty())
                     {
@@ -793,6 +967,81 @@ void prefetch(const QString &userId, const QString &login,
                             completePrefetch(key, entry, combined);
                         });
                 }, true);
+}
+
+static void startPage(const PagePtr &page, const QJsonObject &before)
+{
+    const auto &userId = page->userId;
+    page->fetchLimit = page->sampleCount ? COUNT_FETCH_LIMIT : PAGE_SIZE + 2;
+    // A throttled host waits 30 s, longer than the ordinary page deadline.
+    // Allow one queued lookup to survive that wait while its card is open.
+    page->deadline = nowMs() + PAGE_DEADLINE_MS + (page->tagsOnly ? COOLDOWN_MS : 0);
+    page->untilMs = QDateTime::currentMSecsSinceEpoch();
+
+    const auto digits = !userId.isEmpty() && userId.size() <= 20 &&
+                        std::all_of(userId.begin(), userId.end(),
+                                    [](QChar c) { return c.isDigit(); });
+    if (!digits || page->channel.isEmpty())
+    {
+        auto result = emptyResult(*page);
+        result.insert("status", "error");
+        result.insert("error", "invalid_request");
+        deliver(page, result);
+        return;
+    }
+    if (!before.isEmpty())
+    {
+        const auto stamp = QDateTime::fromString(
+            before.value("time_utc").toString(), Qt::ISODateWithMs);
+        if (!stamp.isValid() || before.value("id").toString().isEmpty())
+        {
+            auto result = emptyResult(*page);
+            result.insert("status", "error");
+            result.insert("error", "invalid_cursor");
+            deliver(page, result);
+            return;
+        }
+        page->hasCursor = true;
+        page->beforeMs = stamp.toMSecsSinceEpoch();
+        page->beforeId = before.value("id").toString();
+        page->untilMs = page->beforeMs;
+    }
+    if (isRefused(page->userId, page->channel))
+    {
+        page->refused = true;
+        finish(page);
+        return;
+    }
+
+    // Mirrors that recently failed are skipped, unless all of them did.
+    const auto count = size_t(mirrors().size());
+    std::vector<size_t> asked;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (host(i).coldUntil <= nowMs() || (page->tagsOnly && host(i).busy))
+        {
+            asked.push_back(i);
+        }
+    }
+    if (asked.empty())
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            asked.push_back(i);
+        }
+    }
+    // a mirror left out may hold rows here: the page is not the end
+    page->failures += count - asked.size();
+    page->waitingOn.assign(count, false);
+    page->pending = asked.size();
+    for (auto i : asked)
+    {
+        page->waitingOn[i] = true;
+    }
+    for (auto i : asked)
+    {
+        ask(page, i);
+    }
 }
 
 void requestPage(const QString &userId, const QString &login,
@@ -838,74 +1087,46 @@ void requestPage(const QString &userId, const QString &login,
     page->hasCaller = caller != nullptr;
     page->callback = std::move(callback);
     page->sampleCount = sampleCount && before.isEmpty();
-    page->fetchLimit = page->sampleCount ? COUNT_FETCH_LIMIT : PAGE_SIZE + 2;
-    page->deadline = nowMs() + PAGE_DEADLINE_MS;
-    page->untilMs = QDateTime::currentMSecsSinceEpoch();
+    startPage(page, before);
+}
 
-    const auto digits = !userId.isEmpty() && userId.size() <= 20 &&
-                        std::all_of(userId.begin(), userId.end(),
-                                    [](QChar c) { return c.isDigit(); });
-    if (!digits || page->channel.isEmpty())
-    {
-        auto result = emptyResult(*page);
-        result.insert("status", "error");
-        result.insert("error", "invalid_request");
-        deliver(page, result);
+void requestDecorations(const QString &uid, const QString &login, const QString &room,
+                        const QJsonObject &before, const QSet<QString> &ids,
+                        const QObject *caller, PageCallback callback)
+{
+    if (!caller || ids.isEmpty() || isRefused(uid, room.toLower()))
         return;
-    }
-    if (!before.isEmpty())
-    {
-        const auto stamp = QDateTime::fromString(
-            before.value("time_utc").toString(), Qt::ISODateWithMs);
-        if (!stamp.isValid() || before.value("id").toString().isEmpty())
-        {
-            auto result = emptyResult(*page);
-            result.insert("status", "error");
-            result.insert("error", "invalid_cursor");
-            deliver(page, result);
+    QTimer::singleShot(0, caller, [uid, login, room, before, ids,
+        guard = QPointer<const QObject>(caller), callback = std::move(callback)] {
+        if (!guard || isRefused(uid, room.toLower()))
             return;
-        }
-        page->hasCursor = true;
-        page->beforeMs = stamp.toMSecsSinceEpoch();
-        page->beforeId = before.value("id").toString();
-        page->untilMs = page->beforeMs;
-    }
-    if (isRefused(page->userId, page->channel))
-    {
-        page->refused = true;
-        finish(page);
-        return;
-    }
 
-    // Mirrors that recently failed are skipped, unless all of them did.
-    const auto count = size_t(mirrors().size());
-    std::vector<size_t> asked;
-    for (size_t i = 0; i < count; ++i)
-    {
-        if (host(i).coldUntil <= nowMs())
-        {
-            asked.push_back(i);
-        }
-    }
-    if (asked.empty())
-    {
-        for (size_t i = 0; i < count; ++i)
-        {
-            asked.push_back(i);
-        }
-    }
-    // a mirror left out may hold rows here: the page is not the end
-    page->failures += count - asked.size();
-    page->waitingOn.assign(count, false);
-    page->pending = asked.size();
-    for (auto i : asked)
-    {
-        page->waitingOn[i] = true;
-    }
-    for (auto i : asked)
-    {
-        ask(page, i);
-    }
+        auto pending = std::make_shared<Page>();
+        pending->userId = uid;
+        pending->channel = room.toLower();
+        pending->caller = const_cast<QObject *>(guard.data());
+        pending->hasCaller = true;
+        pending->login = login.toLower();
+        pending->callback = callback;
+        pending->tagsOnly = true;
+        pending->wanted = ids;
+        sendTags(pending);
+        if (!guard || pending->wanted.isEmpty())
+            return;
+
+        auto resume = [pending, before] {
+            if (!pending->caller || isRefused(pending->userId, pending->channel))
+                return;
+            sendTags(pending);
+            if (pending->caller && !pending->wanted.isEmpty())
+                startPage(pending, before);
+        };
+        auto entry = livePrefetch(prefetchKey(uid, room));
+        if (entry && !entry->tagsReady)
+            entry->tagWaiters.emplace_back(std::move(resume));
+        else
+            startPage(pending, before);
+    });
 }
 
 void setMirrorsForTesting(const QStringList &list, int spacingMs)
@@ -913,6 +1134,8 @@ void setMirrorsForTesting(const QStringList &list, int spacingMs)
     mirrors() = list;
     hosts().clear();
     hosts().resize(size_t(list.size()));
+    decorations.clear();
+    liveTags.clear();
     refusedUsers().clear();
     refusedChannels().clear();
     prefetched().clear();

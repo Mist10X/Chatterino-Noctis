@@ -67,7 +67,7 @@ void alignRectBottomCenter(QRectF &rect, const QRectF &reference)
     rect.moveCenter(newCenter);
 }
 
-void drawPixmapWithOptionalSmoothing(
+QRectF drawPixmapWithOptionalSmoothing(
     QPainter &painter, const QRectF &target, const QPixmap &pixmap,
     chatterino::FlagsEnum<chatterino::MessageElementFlag> flags)
 {
@@ -82,13 +82,14 @@ void drawPixmapWithOptionalSmoothing(
         painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     }
 
-    painter.drawPixmap(snapRectToDevicePixels(target, painter), pixmap,
-                       QRectF());
+    const auto snapped = snapRectToDevicePixels(target, painter);
+    painter.drawPixmap(snapped, pixmap, QRectF());
 
     if (smooth && !wasSmooth)
     {
         painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
     }
+    return snapped;
 }
 
 constexpr int MODIFIER_FILTER_CACHE_KIB = 8 * 1024;
@@ -563,7 +564,7 @@ void ImageLayoutElement::paint(QPainter &painter,
     }
 }
 
-QRegion ImageLayoutElement::paintAnimated(QPainter &painter, qreal yOffset)
+PaintedAnimation ImageLayoutElement::paintAnimated(QPainter &painter, qreal yOffset)
 {
     if (this->image_ == nullptr)
     {
@@ -576,12 +577,16 @@ QRegion ImageLayoutElement::paintAnimated(QPainter &painter, qreal yOffset)
         {
             auto rect = this->getRect();
             rect.moveTop(rect.y() + yOffset);
-            const auto drawRect = QRectF(rect);
-            drawPixmapWithOptionalSmoothing(painter, drawRect, *pixmap,
-                                            this->getFlags());
-            return QRegion(rect.toAlignedRect()) |
-                   QRegion(snapRectToDevicePixels(drawRect, painter)
-                               .toAlignedRect());
+            const auto painted = drawPixmapWithOptionalSmoothing(
+                                     painter, rect, *pixmap, this->getFlags())
+                                     .toAlignedRect();
+            const auto layout = rect.toAlignedRect();
+            QRegion dirty(layout);
+            if (!layout.contains(painted))
+            {
+                dirty += painted;
+            }
+            return {std::move(dirty), this->image_->ticksUntilFrameChange()};
         }
     }
     return {};
@@ -708,14 +713,14 @@ void LayeredImageLayoutElement::paint(QPainter &painter,
     }
 }
 
-QRegion LayeredImageLayoutElement::paintAnimated(QPainter &painter,
+PaintedAnimation LayeredImageLayoutElement::paintAnimated(QPainter &painter,
                                                  qreal yOffset)
 {
     if (this->modifierFlags_ != 0)
     {
         if (this->needsAnimatedPaint())
         {
-            return this->paintModified(painter, yOffset);
+            return {this->paintModified(painter, yOffset)};
         }
         return {};
     }
@@ -723,6 +728,7 @@ QRegion LayeredImageLayoutElement::paintAnimated(QPainter &painter,
     auto fullRect = QRectF(this->getRect());
     fullRect.moveTop(fullRect.y() + yOffset);
     bool animatedFlag = false;
+    unsigned nextChange = UINT_MAX;
 
     for (size_t i = 0; i < this->images_.size(); ++i)
     {
@@ -734,7 +740,11 @@ QRegion LayeredImageLayoutElement::paintAnimated(QPainter &painter,
 
         // If we have a static emote layered on top of an animated emote, we need
         // to render the static emote again after animating anything below it.
-        if (img->animated() || animatedFlag)
+        if (img->animated())
+        {
+            nextChange = std::min(nextChange, img->ticksUntilFrameChange());
+        }
+        if (nextChange != UINT_MAX)
         {
             if (auto pixmap = img->pixmapOrLoad())
             {
@@ -755,7 +765,7 @@ QRegion LayeredImageLayoutElement::paintAnimated(QPainter &painter,
     {
         return {};
     }
-    return QRegion(fullRect.toAlignedRect());
+    return {QRegion(fullRect.toAlignedRect()), nextChange};
 }
 
 bool LayeredImageLayoutElement::needsAnimatedPaint() const
@@ -1178,14 +1188,12 @@ void TextLayoutElement::paint(QPainter &painter,
     }
 }
 
-QRegion TextLayoutElement::paintAnimated(QPainter &painter, const qreal yOffset)
+PaintedAnimation TextLayoutElement::paintAnimated(QPainter &painter, const qreal yOffset)
 {
     if (this->getRect().isEmpty())
     {
         return {};
     }
-
-    const auto font = getApp()->getFonts()->getFont(this->style_, this->scale_);
 
     const bool isNametag =
         this->getLink().type == chatterino::Link::UserInfo ||
@@ -1203,6 +1211,7 @@ QRegion TextLayoutElement::paintAnimated(QPainter &painter, const qreal yOffset)
         return {};
     }
 
+    const auto font = getApp()->getFonts()->getFont(this->style_, this->scale_);
     qreal margin = 0;
     const auto paintPixmap = paint->getPixmap(
         this->getText(), font, this->color_, this->getRect().size(),
@@ -1210,8 +1219,13 @@ QRegion TextLayoutElement::paintAnimated(QPainter &painter, const qreal yOffset)
 
     auto rect = this->getRect().adjusted(-margin, -margin, margin, margin);
     rect.moveTop(rect.y() + yOffset);
-    painter.drawPixmap(rect, paintPixmap, QRectF());
-    return QRegion(rect.toAlignedRect());
+    // Keep the cached glyph mask at its native resolution. Resampling to
+    // fractional bounds can shift a row of pixels on a partial repaint.
+    const auto origin = snapRectToDevicePixels(rect, painter).topLeft();
+    painter.drawPixmap(origin, paintPixmap);
+    return {QRegion(QRectF(origin, paintPixmap.deviceIndependentSize())
+                        .toAlignedRect()),
+            paint->ticksUntilFrameChange()};
 }
 
 int TextLayoutElement::getMouseOverIndex(QPointF abs) const
@@ -1336,7 +1350,7 @@ void TextIconLayoutElement::paint(QPainter &painter,
     }
 }
 
-QRegion TextIconLayoutElement::paintAnimated(QPainter & /*painter*/,
+PaintedAnimation TextIconLayoutElement::paintAnimated(QPainter & /*painter*/,
                                              qreal /*yOffset*/)
 {
     return {};
@@ -1496,7 +1510,7 @@ void ClipCardLayoutElement::paint(QPainter &painter,
     painter.restore();
 }
 
-QRegion ClipCardLayoutElement::paintAnimated(QPainter & /*painter*/,
+PaintedAnimation ClipCardLayoutElement::paintAnimated(QPainter & /*painter*/,
                                              qreal /*yOffset*/)
 {
     return {};
@@ -1822,7 +1836,7 @@ void NoticeIconLayoutElement::paintIcon(QPainter &painter, Icon icon,
     painter.restore();
 }
 
-QRegion NoticeIconLayoutElement::paintAnimated(QPainter & /*painter*/,
+PaintedAnimation NoticeIconLayoutElement::paintAnimated(QPainter & /*painter*/,
                                                qreal /*yOffset*/)
 {
     return {};
@@ -1886,7 +1900,7 @@ void WhisperReplyLayoutElement::paint(QPainter &painter,
     painter.restore();
 }
 
-QRegion WhisperReplyLayoutElement::paintAnimated(QPainter & /*painter*/,
+PaintedAnimation WhisperReplyLayoutElement::paintAnimated(QPainter & /*painter*/,
                                                  qreal /*yOffset*/)
 {
     return {};
@@ -1975,7 +1989,7 @@ void ImagePreviewLayoutElement::paint(QPainter &painter,
     painter.restore();
 }
 
-QRegion ImagePreviewLayoutElement::paintAnimated(QPainter & /*painter*/,
+PaintedAnimation ImagePreviewLayoutElement::paintAnimated(QPainter & /*painter*/,
                                                  qreal /*yOffset*/)
 {
     return {};
@@ -2050,7 +2064,7 @@ void ReplyCurveLayoutElement::paint(QPainter &painter,
     painter.drawPath(path);
 }
 
-QRegion ReplyCurveLayoutElement::paintAnimated(QPainter & /*painter*/,
+PaintedAnimation ReplyCurveLayoutElement::paintAnimated(QPainter & /*painter*/,
                                                qreal /*yOffset*/)
 {
     return {};

@@ -14,6 +14,7 @@
 #include <QPainter>
 #include <QTimer>
 
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -36,7 +37,6 @@ namespace chatterino {
 Scrollbar::Scrollbar(size_t messagesLimit, ChannelView *parent)
     : BaseWidget(parent)
     , currentValueAnimation_(this, "currentValue_")
-    , highlights_(messagesLimit)
     , messageLimit_(messagesLimit)
 {
     this->resize(static_cast<int>(16 * this->scale()), 100);
@@ -78,58 +78,154 @@ Scrollbar::Scrollbar(size_t messagesLimit, ChannelView *parent)
 
 boost::circular_buffer<ScrollbarHighlight> Scrollbar::getHighlights() const
 {
-    return this->highlights_;
+    const auto capacity = this->messageLimit_ == 0
+                              ? std::max(size_t(1000), this->highlightRows_)
+                              : this->messageLimit_;
+    boost::circular_buffer<ScrollbarHighlight> rows(capacity);
+    rows.resize(this->highlightRows_);
+    for (const auto &mark : this->highlights_)
+    {
+        rows[static_cast<size_t>(mark.row - this->firstRow_)] = mark.value;
+    }
+    return rows;
 }
 
 void Scrollbar::setMessageLimit(size_t limit)
 {
     this->messageLimit_ = limit;
-    this->highlights_.rset_capacity(limit == 0 ? std::max(size_t(1000), this->highlights_.size()) : limit);
+    this->trimHighlights();
 }
 
-void Scrollbar::reserveHighlights(size_t count)
+void Scrollbar::trimHighlights()
 {
-    if (this->messageLimit_ == 0 && this->highlights_.size() + count > this->highlights_.capacity())
-        this->highlights_.set_capacity(std::max(this->highlights_.size() + count, this->highlights_.capacity() * 2));
+    if (this->messageLimit_ == 0 || this->highlightRows_ <= this->messageLimit_)
+    {
+        return;
+    }
+    this->firstRow_ +=
+        static_cast<qint64>(this->highlightRows_ - this->messageLimit_);
+    this->highlightRows_ = this->messageLimit_;
+    while (!this->highlights_.empty() &&
+           this->highlights_.front().row < this->firstRow_)
+    {
+        this->highlights_.removeFirst();
+    }
 }
 
 void Scrollbar::addHighlight(ScrollbarHighlight highlight)
 {
-    this->reserveHighlights(1);
-    this->highlights_.push_back(std::move(highlight));
+    if (!highlight.isNull())
+    {
+        const auto row =
+            this->firstRow_ + static_cast<qint64>(this->highlightRows_);
+        this->highlights_.push_back({row, std::move(highlight)});
+    }
+    ++this->highlightRows_;
+    this->trimHighlights();
 }
 
 void Scrollbar::addHighlightsAtStart(
     const std::vector<ScrollbarHighlight> &highlights)
 {
-    this->reserveHighlights(highlights.size());
-    size_t nItems = std::min(highlights.size(), this->highlights_.capacity() -
-                                                    this->highlights_.size());
-
-    if (nItems == 0)
+    const auto count =
+        this->messageLimit_ == 0
+            ? highlights.size()
+            : std::min(highlights.size(),
+                       this->messageLimit_ - this->highlightRows_);
+    for (size_t i = 0; i < count; ++i)
     {
-        return;
+        --this->firstRow_;
+        const auto &highlight = highlights[highlights.size() - 1 - i];
+        if (!highlight.isNull())
+        {
+            this->highlights_.push_front({this->firstRow_, highlight});
+        }
     }
-
-    for (size_t i = 0; i < nItems; i++)
-    {
-        this->highlights_.push_front(highlights[highlights.size() - 1 - i]);
-    }
+    this->highlightRows_ += count;
 }
 
 void Scrollbar::replaceHighlight(size_t index, ScrollbarHighlight replacement)
 {
-    if (this->highlights_.size() <= index)
+    if (index >= this->highlightRows_)
     {
         return;
     }
 
-    this->highlights_[index] = std::move(replacement);
+    const auto row = this->firstRow_ + static_cast<qint64>(index);
+    const auto it =
+        std::lower_bound(this->highlights_.begin(), this->highlights_.end(),
+                         row, [](const MarkedRow &mark, qint64 target) {
+                             return mark.row < target;
+                         });
+    if (it != this->highlights_.end() && it->row == row)
+    {
+        if (replacement.isNull())
+        {
+            this->highlights_.erase(it);
+        }
+        else
+        {
+            it->value = std::move(replacement);
+        }
+    }
+    else if (!replacement.isNull())
+    {
+        this->highlights_.insert(it, MarkedRow{row, std::move(replacement)});
+    }
+}
+
+bool Scrollbar::mergeHighlights(size_t previousSize, size_t newSize,
+                                const std::vector<InsertedMark> &inserted)
+{
+    if (previousSize != this->highlightRows_ || newSize < inserted.size() ||
+        newSize - inserted.size() > previousSize ||
+        (this->messageLimit_ && newSize > this->messageLimit_))
+    {
+        return false;
+    }
+
+    // The layout merge keeps a suffix of the old rows. Shift only the
+    // stored marks, in one pass, and weave in the newly inserted rows.
+    const auto trimmed = previousSize - (newSize - inserted.size());
+    const auto first = this->firstRow_ + static_cast<qint64>(trimmed);
+    QList<MarkedRow> merged;
+    merged.reserve(this->highlights_.size());
+    auto old = this->highlights_.cbegin();
+    qint64 shift = 0;
+    const auto copyUntil = [&](qint64 end) {
+        while (old != this->highlights_.cend() && old->row + shift < end)
+        {
+            if (old->row >= first)
+            {
+                merged.push_back({old->row + shift, old->value});
+            }
+            ++old;
+        }
+    };
+    // ChannelView builds the layout from the end of the page backwards.
+    for (auto it = inserted.crbegin(); it != inserted.crend(); ++it)
+    {
+        const auto row = first + static_cast<qint64>(it->index);
+        copyUntil(row);
+        if (!it->value.isNull())
+        {
+            merged.push_back({row, it->value});
+        }
+        ++shift;
+    }
+    copyUntil(first + static_cast<qint64>(newSize));
+    this->firstRow_ = first;
+    this->highlightRows_ = newSize;
+    this->highlights_.swap(merged);
+    this->update();
+    return true;
 }
 
 void Scrollbar::clearHighlights()
 {
     this->highlights_.clear();
+    this->firstRow_ = 0;
+    this->highlightRows_ = 0;
 }
 
 void Scrollbar::scrollToBottom(bool animate)
@@ -400,30 +496,16 @@ void Scrollbar::paintHighlights(QPainter &painter, const QRect &area,
 
     const bool enableRedeemedHighlights = getSettings()->enableRedeemedHighlight;
     const bool enableFirstMessageHighlights = getSettings()->enableFirstMessageHighlight;
-    const auto count = this->highlights_.size();
+    const auto count = this->highlightRows_;
     const float step = float(area.height()) / float(count);
     const int markerHeight = compact
         ? std::max(1, qRound(std::min(step, 8.0F * this->scale())))
         : static_cast<int>(std::ceil(std::max(this->scale() * 2.0F, step)));
     const int markerWidth = std::max(1, area.width() / 4);
 
-    for (size_t i = 0; i < count; ++i)
-    {
-        const auto &highlight = this->highlights_[i];
-        if (highlight.isNull() ||
-            (highlight.isRedeemedHighlight() && !enableRedeemedHighlights) ||
-            (highlight.isFirstMessageHighlight() && !enableFirstMessageHighlights))
-        {
-            continue;
-        }
-
+    const auto draw = [&](const ScrollbarHighlight &highlight, int y) {
         auto color = highlight.getColor();
         color.setAlpha(255);
-        const int offset = compact
-            ? qRound(step * (float(i) + 0.5F) - float(markerHeight) / 2.0F)
-            : static_cast<int>(step * float(i));
-        const int y = area.top() + offset;
-
         switch (highlight.getStyle())
         {
             case ScrollbarHighlight::Default: {
@@ -438,6 +520,44 @@ void Scrollbar::paintHighlights(QPainter &painter, const QRect &area,
             case ScrollbarHighlight::None:
                 break;
         }
+    };
+    // Opaque rectangles of the same style at the same position overwrite
+    // one another. Keep the last of each run, preserving order across styles.
+    const bool combine =
+        painter.opacity() == 1.0 &&
+        painter.compositionMode() == QPainter::CompositionMode_SourceOver &&
+        !painter.testRenderHint(QPainter::Antialiasing) &&
+        painter.deviceTransform().type() <= QTransform::TxScale;
+    const ScrollbarHighlight *pending = nullptr;
+    int pendingY = 0;
+    for (const auto &mark : this->highlights_)
+    {
+        const auto i = mark.row - this->firstRow_;
+        const auto &highlight = mark.value;
+        if ((highlight.isRedeemedHighlight() && !enableRedeemedHighlights) ||
+            (highlight.isFirstMessageHighlight() &&
+             !enableFirstMessageHighlights))
+        {
+            continue;
+        }
+
+        const int offset =
+            compact
+                ? qRound(step * (float(i) + 0.5F) - float(markerHeight) / 2.0F)
+                : static_cast<int>(step * float(i));
+        const int y = area.top() + offset;
+
+        if (pending && (!combine || y != pendingY ||
+                        pending->getStyle() != highlight.getStyle()))
+        {
+            draw(*pending, pendingY);
+        }
+        pending = &highlight;
+        pendingY = y;
+    }
+    if (pending)
+    {
+        draw(*pending, pendingY);
     }
 }
 

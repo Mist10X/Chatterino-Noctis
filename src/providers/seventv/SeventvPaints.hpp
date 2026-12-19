@@ -65,6 +65,7 @@ public:
     /// Reads what was saved on disk (once). Message builders call it before
     /// asking for 7TV badges.
     void ensureLoaded() const;
+    void refreshEquipped();
 
 private:
     void load();

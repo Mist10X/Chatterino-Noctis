@@ -15,6 +15,10 @@ public:
     virtual QBrush asBrush(QColor userColor, QRectF drawingRect) const = 0;
     virtual const std::vector<PaintDropShadow> &getDropShadows() const = 0;
     virtual bool animated() const = 0;
+    virtual unsigned ticksUntilFrameChange() const
+    {
+        return 1;
+    }
 
     /// With `margin`, the picture has room around the text for the shadow
     /// (a glow cut at the edges shows as a box): it is `*margin` bigger on

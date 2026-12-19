@@ -4,6 +4,8 @@
 
 #include "common/UiLanguage.hpp"
 #include "widgets/dialogs/UserInfoPopup.hpp"
+#include "widgets/dialogs/UsercardAutoMod.hpp"
+#include "widgets/dialogs/UsercardInventory.hpp"
 
 #ifdef Q_OS_WIN
 #    include <Windows.h>
@@ -50,6 +52,7 @@
 #include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "widgets/dialogs/ModerationWorkspaceDialog.hpp"
+#include "providers/twitch/TwitchIrc.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/TwitchNameHistory.hpp"
@@ -156,6 +159,7 @@
 #include <QUrlQuery>
 #include <QVBoxLayout>
 #include <QWheelEvent>
+#include <QScopedValueRollback>
 #include <QWidgetAction>
 
 #include <algorithm>
@@ -210,7 +214,6 @@ constexpr QStringView SEVENTV_TWITCH_USER_API =
 constexpr QStringView SEVENTV_KICK_USER_API =
     u"https://7tv.io/v3/users/kick/%1";
 constexpr QStringView SEVENTV_USER_PAGE = u"https://7tv.app/users/";
-constexpr QStringView SEVENTV_PAINT_PAGE = u"https://7database.com/paint/";
 
 using namespace chatterino;
 
@@ -363,6 +366,12 @@ public:
 
     void setPaint(std::shared_ptr<Paint> paint, QColor color)
     {
+        if (this->paint_ == paint && this->color_ == color &&
+            this->palette().color(QPalette::WindowText) == color)
+        {
+            this->update();
+            return;
+        }
         this->paint_ = std::move(paint);
         this->color_ = color;
         auto palette = this->palette();
@@ -588,6 +597,25 @@ public:
             delete this->badgePreview_.data();
     }
 
+    int collectionGap() const
+    {
+        // Keep the content and scrollbar range stationary as the viewport
+        // closes. Only the viewport clips the header and the grid.
+        return this->collectionAvailable_ && this->progress_ > 0
+                   ? UsercardInventory::headerHeightFor(this->scale_) : 0;
+    }
+
+    void setCollectionAvailable(bool available)
+    {
+        if (this->collectionAvailable_ != available)
+        {
+            this->collectionAvailable_ = available;
+            this->layoutCache_.reset();
+            this->updateHeight();
+            this->update();
+        }
+    }
+
     void setBadges(std::vector<EmotePtr> badges, float scale)
     {
         if (this->frozenLayout_ && this->motionTimer_.isActive())
@@ -630,6 +658,7 @@ public:
             badges = std::move(ordered);
         }
         this->preserveOrder_ = true;
+        this->setVisible(!badges.empty() || this->collectionAvailable_);
         if (this->badges_ == badges && this->scale_ == scale)
             return;
         this->hideBadgePreview();
@@ -638,7 +667,6 @@ public:
         this->layoutCache_.reset();
         this->frameCache_.clear();
         this->frameCache_.resize(this->badges_.size());
-        this->setVisible(!this->badges_.empty());
         this->setProperty("badgeCount", int(this->badges_.size()));
         this->updateHeight();
         this->update();
@@ -656,7 +684,7 @@ public:
 
     int collapsedHeight() const
     {
-        return this->badges_.empty() ? 0 : this->stride();
+        return this->badges_.empty() && !this->collectionAvailable_ ? 0 : this->stride();
     }
 
     void setBadgeScale(float scale)
@@ -697,7 +725,7 @@ public:
 
     bool hasOverflow() const
     {
-        return this->firstRowCount() < this->badges_.size();
+        return this->collectionAvailable_ || this->firstRowCount() < this->badges_.size();
     }
 
     void toggleExpansion()
@@ -716,14 +744,28 @@ public:
             this->frozenLayout_ = this->layoutPlan();
         const int duration = this->expanded_ ? this->timelineMs() : std::max(1300, this->timelineMs());
         this->motionDuration_ = std::max(60, int(duration * std::abs(destination - from)));
+        this->heightStart_ = this->heightFraction();
         this->motionStart_ = from;
         this->motionEnd_ = destination;
         if (this->onStarted)
             this->onStarted(this->expanded_, this->stride() * (1 + this->extraRows()));
         this->progress_ = from;
         this->lastMotionFrame_ = 0;
+        this->motionPosition_ = 0;
         this->motionElapsed_.start();
         this->motionTimer_.start();
+    }
+
+    int fullGridHeight() const
+    {
+        return this->stride() * this->extraRows();
+    }
+
+    // The strip is the real scroll content. Paint and hit-test the first
+    // row at the top of the viewport, regardless of the grid offset.
+    int summaryTop() const
+    {
+        return std::max(0, -this->y());
     }
 
     QRectF chipRect() const
@@ -731,7 +773,7 @@ public:
         if (!this->hasOverflow())
             return {};
         return QRectF(int(this->firstRowCount()) * this->stride() + 0.5,
-                      (this->stride() - this->iconSize()) / 2.0 + 0.5,
+                      this->summaryTop() + (this->stride() - this->iconSize()) / 2.0 + 0.5,
                       this->chipWidth() - 1, this->iconSize() - 1);
     }
 
@@ -813,6 +855,8 @@ protected:
         }
         if (event->type() == QEvent::Hide || event->type() == QEvent::Move)
             this->hideBadgePreview();
+        if (event->type() == QEvent::Move)
+            this->update();
         return QWidget::event(event);
     }
 
@@ -827,7 +871,7 @@ protected:
         const auto shown = this->firstRowCount();
         const auto columns = this->columns();
         auto font = this->chipFont();
-        const auto countText = QString::number(total);
+        const auto countText = this->badges_.empty() ? QStringLiteral("7TV") : QString::number(total);
         auto drawBadge = [&](size_t i, int row, int col, qreal reveal = 1.0)
         {
             const auto &pixmap = this->badgePixmap(i);
@@ -843,14 +887,28 @@ protected:
                     pixmap, QRectF(pixmap.rect()));
             }
         };
+        const int pinned = this->summaryTop();
+        if (this->progress_ == 1 && !this->motionTimer_.isActive())
+        {
+            const int rows = std::max(0, this->parentWidget()->height() -
+                                             this->collectionGap() - stride);
+            const int first = int(shown) + (pinned / stride) * int(columns);
+            const int end = int(shown) + ((pinned + rows) / stride) * int(columns);
+            this->columnsFade_.observe(int(columns), first, std::min(end, int(total)));
+        }
+        else
+            this->columnsFade_.observe(0, 0, 0);
+        painter.save();
+        painter.translate(0, pinned);
         for (size_t i = 0; i < shown; ++i)
         {
-            if (event->region().intersects(QRect(int(i) * stride, 0, stride, stride)))
+            if (event->region().intersects(QRect(int(i) * stride, pinned, stride, stride)))
                 drawBadge(i, 0, int(i));
         }
+        painter.restore();
         // The first row never changes during the animation. The remaining
         // distinct badges reveal and fade into rows immediately below it.
-        if (shown < total)
+        if (this->hasOverflow())
         {
             const auto chip = this->chipRect();
             const bool light = getTheme()->isLightTheme();
@@ -869,8 +927,14 @@ protected:
                                             center + QPointF(2.5 * this->scale_, -h / 2)});
             // Traverse only rows intersecting the repaint, even when the
             // scroll area contains several hundred badges.
-            const auto firstRow = std::max(1, event->rect().top() / stride);
-            const auto lastRow = std::max(0, event->rect().bottom() / stride);
+            const int gap = this->collectionGap();
+            const int gridTop = pinned + stride + gap;
+            if (event->rect().bottom() < gridTop)
+                return;
+            painter.setClipRect(0, gridTop, this->width(), this->height() - gridTop);
+            painter.translate(0, gap);
+            const auto firstRow = (std::max(gridTop, event->rect().top()) - gap) / stride;
+            const auto lastRow = std::max(0, (event->rect().bottom() - gap) / stride);
             const auto firstBadge = shown + size_t(firstRow - 1) * columns;
             const auto endBadge = std::min(total, shown + size_t(lastRow) * columns);
             for (size_t i = firstBadge; i < endBadge && this->progress_ > 0; ++i)
@@ -881,8 +945,13 @@ protected:
                 if (reveal <= 0)
                     break;
                 const auto col = int(offset % columns);
-                if (event->region().intersects(QRect(col * stride, (row+1) * stride, stride, stride)))
-                    drawBadge(i, row + 1, col, reveal);
+                if (event->region().intersects(QRect(col * stride, (row+1) * stride + gap, stride, stride)))
+                {
+                    const auto exposure = InventoryScroll::rowExposure(
+                        this, (row + 1) * stride + gap, stride, stride + gap);
+                    drawBadge(i, row + 1, col,
+                              reveal * exposure * this->columnsFade_.opacity(int(i)));
+                }
             }
         }
     }
@@ -953,7 +1022,15 @@ private:
 
         const auto stride = this->stride();
         const auto size = this->iconSize();
-        const int row = int(position.y() / stride);
+        const int top = this->summaryTop();
+        const bool summary = position.y() < top + stride;
+        const int gap = summary ? top : this->collectionGap();
+        if (!summary && position.y() < top + stride + gap)
+        {
+            this->hideBadgePreview();
+            return;
+        }
+        const int row = int((position.y() - gap) / stride);
         const int col = int(position.x() / stride);
         const auto prefix = this->firstRowCount();
         if ((row == 0 && size_t(col) >= prefix) ||
@@ -964,7 +1041,7 @@ private:
         }
         const auto index = row == 0 ? size_t(col) :
             prefix + size_t(row - 1) * this->columns() + size_t(col);
-        const QRectF iconRect(col * stride, row * stride + (stride - size) / 2., size, size);
+        const QRectF iconRect(col * stride, gap + row * stride + (stride - size) / 2., size, size);
         if (index >= this->badges_.size() || !iconRect.contains(position))
         {
             this->hideBadgePreview();
@@ -1031,10 +1108,8 @@ private:
         }
         // Match ChannelView's placement. Movement within the same icon only
         // moves the window: its image, caption and layout are unchanged.
-        this->badgePreview_->moveTo(globalPosition + QPoint(16, 16),
-                                   widgets::BoundsChecking::CursorPosition);
         this->hoveredBadge_ = index;
-        this->badgePreview_->show();
+        this->badgePreview_->showNearCursor(globalPosition);
     }
 
     int stride() const { return std::max(1, int(24 * this->scale_)); }
@@ -1069,10 +1144,11 @@ private:
         {
             BadgeLayout layout;
             layout.width = width;
-            layout.chipWidth = QFontMetrics(this->chipFont()).horizontalAdvance(QString::number(this->badges_.size())) + int(20 * this->scale_);
+            layout.chipWidth = QFontMetrics(this->chipFont()).horizontalAdvance(this->badges_.empty() ? QStringLiteral("7TV") : QString::number(this->badges_.size())) + int(20 * this->scale_);
             layout.columns = size_t(std::max(1, width / this->stride()));
-            layout.firstRow = layout.columns >= this->badges_.size() ? this->badges_.size() :
-                size_t(std::max(0, (width - layout.chipWidth) / this->stride()));
+            layout.firstRow = !this->collectionAvailable_ && layout.columns >= this->badges_.size()
+                                  ? this->badges_.size()
+                                  : std::min(this->badges_.size(), size_t(std::max(0, (width - layout.chipWidth) / this->stride())));
             const auto extra = this->badges_.size() - layout.firstRow;
             layout.extraRows = int((extra + layout.columns - 1) / layout.columns);
             this->layoutCache_ = layout;
@@ -1100,13 +1176,22 @@ private:
     }
     int currentHeight() const
     {
-        if (this->badges_.empty())
+        if (!this->collapsedHeight())
             return 0;
-        return this->stride() + qRound(this->heightFraction() * this->extraRows() * this->stride());
+        // The viewport animates, not the scroll range. A moving end of
+        // range would pull rows back through the header during collapse.
+        return this->stride() + this->collectionGap() +
+               (this->progress_ > 0 ? this->fullGridHeight() : 0);
+    }
+    static int revealDuration(size_t extra)
+    {
+        // A short set used to finish the entire layout change in 230 ms.
+        // Leave enough frames for the tabs and even a single extra row.
+        return std::clamp(290 + 38 * int(extra), 920, 1850);
     }
     int timelineMs() const
     {
-        return std::clamp(290 + 38 * int(this->badges_.size() - this->firstRowCount()), 460, 1850);
+        return revealDuration(this->badges_.size() - this->firstRowCount());
     }
     static qreal smoothStep(qreal value)
     {
@@ -1119,7 +1204,7 @@ private:
     }
     qreal badgeProgress(size_t offset, size_t extra) const
     {
-        const auto duration = std::clamp(290 + 38 * int(extra), 460, 1850);
+        const auto duration = revealDuration(extra);
         // Make room for the rows before the first badge becomes visible;
         // when reversing the same timeline, fade badges before closing.
         const qreal lead = duration * 0.40;
@@ -1129,7 +1214,22 @@ private:
     }
     qreal heightFraction() const
     {
-        return smoothStep(this->progress_ / 0.45);
+        if (this->progress_ <= 0 || this->progress_ >= 1)
+            return this->progress_;
+        // Use the entire closing timeline. Reversing the opening sequence
+        // used to hold the full height for half the time, then rush the grid
+        // and the profile through all remaining pixels.
+        if (this->motionEnd_ == 0 && this->motionStart_ > 0)
+        {
+            const auto t = this->progress_ / this->motionStart_;
+            return this->heightStart_ * t * t * (3 - 2 * t);
+        }
+        // Preserve the established timing on large collections. The minimum
+        // applies to a full opening, so reversing mid-motion stays responsive.
+        const auto openingShare = std::max(0.5, 650.0 / this->timelineMs());
+        const auto t = std::clamp((this->progress_ - this->motionStart_) /
+                                     ((1 - this->motionStart_) * openingShare), 0.0, 1.0);
+        return this->heightStart_ + (1 - this->heightStart_) * t * t * (3 - 2 * t);
     }
     void updateAccessibility()
     {
@@ -1141,17 +1241,22 @@ private:
     void motionTick()
     {
         const auto elapsed = this->motionElapsed_.nsecsElapsed();
-        const auto fraction = std::min(1.0, elapsed / (this->motionDuration_ * 1e6));
-        if (fraction < 1.0 && elapsed - this->lastMotionFrame_ < 11'000'000)
+        // A busy event loop can miss several ticks. Continue from the
+        // displayed frame instead of jumping through several rows at once.
+        const auto step = std::min<qint64>(elapsed - this->lastMotionFrame_, 33'000'000);
+        const auto duration = this->motionDuration_ * 1e6;
+        if (step < 11'000'000 && this->motionPosition_ + step < duration)
             return;
         this->lastMotionFrame_ = elapsed;
+        this->motionPosition_ += step;
+        const auto fraction = std::min(1.0, this->motionPosition_ / duration);
         this->progress_ = fraction >= 1.0 ? this->motionEnd_
             : this->motionStart_ + (this->motionEnd_ - this->motionStart_) * fraction;
         this->updateHeight();
         // Only repaint the moving rows and chip, not the stable first row.
         this->update(this->chipRect().toAlignedRect());
         if (this->height() > this->stride())
-            this->update(QRect(0, this->stride(), this->width(), this->height() - this->stride()));
+            this->update(this->visibleRegion());
         if (fraction < 1.0 || !this->motionTimer_.isActive())
             return;
         this->motionTimer_.stop();
@@ -1209,6 +1314,7 @@ private:
             this->onFinished(false);
     }
 
+    bool collectionAvailable_ = false;
     std::vector<EmotePtr> badges_;
     std::vector<BadgeFrame> frameCache_;
     mutable std::optional<BadgeLayout> layoutCache_;
@@ -1222,20 +1328,50 @@ private:
     std::optional<size_t> hoveredBadge_;
     QPointer<BaseWidget> badgePreviewOwner_;
     QPointer<TooltipWidget> badgePreview_;
+    InventoryColumnFade columnsFade_{this};
     QTimer motionTimer_;
     QElapsedTimer motionElapsed_;
     qint64 lastMotionFrame_ = 0;
+    qint64 motionPosition_ = 0;
+    qreal heightStart_ = 0;
     qreal motionStart_ = 0;
     qreal motionEnd_ = 0;
     int motionDuration_ = 1;
     pajlada::Signals::SignalHolder connections_;
 };
 
-class UsercardBadgeScroll final : public QScrollArea
+class UsercardBadgeScroll final : public InventoryScroll
 {
 public:
-    explicit UsercardBadgeScroll(QWidget *parent) : QScrollArea(parent)
+    explicit UsercardBadgeScroll(QWidget *parent) : InventoryScroll(parent)
     {
+        // The global animation driver can skip ticks during native resizing.
+        // Keep this clock local to an active resize, like the opening motion.
+        // During a drag, let the pointer set the exact clip edge. Snap to
+        // whole rows only once, after it stops, instead of racing it by
+        // animating to the next row on every single-pixel resize.
+        this->alignRows_.setSingleShot(true);
+        this->alignRows_.setInterval(90);
+        QObject::connect(&this->alignRows_, &QTimer::timeout, this, [this] {
+            this->growthClock_.start();
+            this->growth_.start();
+        });
+        this->growth_.setTimerType(Qt::PreciseTimer);
+        this->growth_.setInterval(8);
+        QObject::connect(&this->growth_, &QTimer::timeout, this, [this] {
+            const auto dt = std::min<qint64>(20, this->growthClock_.restart());
+            this->growthMs_ += int(dt);
+            const bool shrinking = this->growthTo_ < this->growthFrom_;
+            const qreal t = std::min(1.0, this->growthMs_ / (shrinking ? 170.0 : 210.0));
+            const qreal eased = shrinking ? t * t * (3 - 2 * t) : t * (1 + t - t * t);
+            const int h = this->growthFrom_ +
+                qRound((this->growthTo_ - this->growthFrom_) * eased);
+            this->applyHeight(h);
+            if (t >= 1)
+                this->growth_.stop();
+        });
+        this->inventory = new UsercardInventory(this);
+        this->inventory->setCollapseButtonVisible(false);
         this->setObjectName("UsercardBadgeScroll");
         this->viewport()->setObjectName("UsercardBadgeViewport");
         this->viewport()->setAutoFillBackground(false);
@@ -1251,10 +1387,77 @@ public:
         return {0, this->minimumHeight()};
     }
 
+    UsercardInventory *inventory = nullptr;
+
+    int expansionBudget(int twitchHeight) const
+    {
+        if (!this->inventory->enabledForUser())
+            return twitchHeight;
+        // Only compact cards need automatic growth. Larger cards use all
+        // existing space, without resizing the window as tabs change.
+        const auto *strip = static_cast<UsercardBadgeStrip *>(this->widget());
+        const int comfortableHeight = strip->collapsedHeight() * 7;
+        return this->inventory->headerHeight() + std::min(twitchHeight > strip->collapsedHeight()
+            ? twitchHeight : comfortableHeight, comfortableHeight);
+    }
+
+    void beginReveal(int available)
+    {
+        this->motionBudget_ = available;
+    }
+
+    void startMotion(bool expanding)
+    {
+        this->growth_.stop();
+        this->alignRows_.stop();
+        this->closingHeight_.reset();
+        if (!expanding && this->fraction_ == 1)
+        {
+            // A manual resize or a 7TV page switch may have changed the
+            // actual extent since the popup was opened. Close from it.
+            this->closingHeight_ = this->height();
+            this->motionBudget_ = this->heightBudget_;
+        }
+    }
+
+    void endReveal(bool expanded)
+    {
+        if (this->motionBudget_)
+            this->heightBudget_ = *this->motionBudget_;
+        this->motionBudget_.reset();
+        this->closingHeight_.reset();
+        this->growth_.stop();
+        this->alignRows_.stop();
+        this->reveal(expanded ? 1 : 0);
+    }
+
+    void reveal(qreal fraction)
+    {
+        this->fraction_ = fraction;
+        this->syncHeight();
+    }
+
+    void refreshPage()
+    {
+        this->syncHeight();
+    }
+
     void setHeightBudget(int available)
     {
-        this->heightBudget_ = available;
-        this->syncHeight();
+        if (!this->motionBudget_)
+        {
+            const bool resized = available != this->heightBudget_;
+            this->heightBudget_ = available;
+            this->syncHeight(resized);
+        }
+        else
+        {
+            // A manual drag can interrupt automatic fitting before the
+            // opening animation ends. Do not retain its old constraint.
+            if (!this->closingHeight_)
+                this->motionBudget_ = available;
+            this->syncHeight();
+        }
     }
 
     QSize minimumSizeHint() const override
@@ -1264,6 +1467,26 @@ public:
     }
 
 protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        // The profile can be in the middle of assigning its children's
+        // geometry here. Re-entering that layout would let the old pass
+        // overwrite the new position of the facts below the badge grid.
+        QScopedValueRollback inResize(this->resizingViewport_, true);
+        QScrollArea::resizeEvent(event);
+        this->placeInventory();
+    }
+
+    void wheelEvent(QWheelEvent *event) override
+    {
+        if (this->inventory->showsSevenTV())
+        {
+            event->ignore();
+            return;
+        }
+        InventoryScroll::wheelEvent(event);
+    }
+
     bool eventFilter(QObject *watched, QEvent *event) override
     {
         const auto result = QScrollArea::eventFilter(watched, event);
@@ -1275,17 +1498,129 @@ protected:
     }
 
 private:
-    void syncHeight()
+    void placeInventory()
     {
         const auto *strip = static_cast<UsercardBadgeStrip *>(this->widget());
-        if (!strip)
+        if (!strip || !this->inventory)
             return;
-        const int cap = std::max(this->heightBudget_, strip->collapsedHeight());
-        const int height = std::min(strip->sizeHint().height(), cap);
-        if (height != this->minimumHeight())
-            this->setFixedHeight(height);
+        const int header = strip->collectionGap();
+        const int top = strip->collapsedHeight();
+        const bool seven = this->inventory->showsSevenTV();
+        const int gutter = seven ? 0 : this->verticalScrollBar()->sizeHint().width();
+        const int room = std::max(0, this->height() - top);
+        this->inventory->setGeometry(0, top, std::max(0, this->width() - gutter),
+            seven ? room : std::min(room, header));
+        const bool visible = header > 0 && room > 0;
+        this->inventory->setVisible(visible);
+        if (visible)
+            this->inventory->raise();
     }
 
+    void applyHeight(int height)
+    {
+        if (this->minimumHeight() == height)
+            return;
+        this->setFixedHeight(height);
+        // Keep both nested layouts on the same frame. Otherwise the grid
+        // clips immediately, but the facts below follow one event later.
+        auto *host = this->parentWidget();
+        if (host && host->layout() && host->parentWidget() && host->parentWidget()->layout())
+        {
+            // A width change may have added or removed a row inside the
+            // profile's own resize pass. Leave the layout request pending
+            // in that case, so Qt applies the new height after that pass.
+            if (this->resizingViewport_)
+            {
+                host->layout()->invalidate();
+                host->parentWidget()->layout()->invalidate();
+            }
+            else
+            {
+                host->layout()->activate();
+                host->parentWidget()->layout()->activate();
+            }
+        }
+        if (!this->showingSeven_ && this->widget())
+            this->widget()->update(this->widget()->visibleRegion());
+    }
+
+    void syncHeight(bool resized = false)
+    {
+        const auto *strip = static_cast<UsercardBadgeStrip *>(this->widget());
+        if (!strip || this->syncing_)
+            return;
+        QScopedValueRollback guard(this->syncing_, true);
+        const auto seven = this->inventory->showsSevenTV();
+        const int row = strip->collapsedHeight();
+        this->setRowHeight(row);
+        const int header = this->inventory->enabledForUser() ? this->inventory->headerHeight() : 0;
+        const int budget = this->motionBudget_.value_or(this->heightBudget_);
+        const int available = std::max(0, budget - row - header);
+        // Quantize only the endpoint, then interpolate in pixels. The
+        // viewport, the facts below it and the window share one timeline.
+        const int grid = seven ? this->inventory->pageHeight(available, this->width()) :
+            row > 0 ? std::min(strip->fullGridHeight(), std::max(1, available / row) * row) : 0;
+        const int endpoint = this->closingHeight_.value_or(row + header + grid);
+        const int height = row + qRound(this->fraction_ * (endpoint - row));
+        if (seven && !this->showingSeven_)
+            this->twitchOffset_ = this->verticalScrollBar()->value();
+
+        // A shrinking viewport must release pixels as the edge moves, but
+        // dropping a whole row at once moves everything below the grid.
+        // Clip to the actual room first, then ease the remaining partial
+        // row away. Never let a pending frame restore the previous extent.
+        const bool samePage = this->showingSeven_ == seven && !this->motionBudget_;
+        const bool animate = resized && samePage && this->fraction_ == 1 && this->isVisible();
+        const int from = animate ? std::min(this->height(), std::max(height, budget))
+                                 : this->height();
+        const bool continuing = samePage && (this->growth_.isActive() || this->alignRows_.isActive()) &&
+                                this->growthTo_ == height && from == this->height() &&
+                                !(animate && from > height);
+        if (!continuing)
+        {
+            this->growth_.stop();
+            this->alignRows_.stop();
+            if (animate && from != height)
+            {
+                this->applyHeight(from);
+                this->growthFrom_ = from;
+                this->growthTo_ = height;
+                this->growthMs_ = 0;
+                if (from > height)
+                    this->alignRows_.start();
+                else
+                {
+                    this->growthClock_.start();
+                    this->growth_.start();
+                }
+            }
+            else
+                this->applyHeight(height);
+        }
+        if (seven != this->showingSeven_)
+        {
+            this->showingSeven_ = seven;
+            this->setVerticalScrollBarPolicy(seven ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
+            this->verticalScrollBar()->setValue(seven ? 0 : this->twitchOffset_);
+            if (!seven)
+                this->widget()->update(this->viewport()->rect().translated(-this->widget()->pos()));
+        }
+        this->placeInventory();
+    }
+
+    QTimer alignRows_;
+    QTimer growth_;
+    QElapsedTimer growthClock_;
+    int growthFrom_ = 0;
+    int growthTo_ = 0;
+    int growthMs_ = 0;
+    std::optional<int> closingHeight_;
+    std::optional<int> motionBudget_;
+    int twitchOffset_ = 0;
+    bool showingSeven_ = false;
+    qreal fraction_ = 0;
+    bool syncing_ = false;
+    bool resizingViewport_ = false;
     int heightBudget_ = 0;
 };
 
@@ -1467,46 +1802,6 @@ private:
     QHBoxLayout layout_;
 };
 
-class ClickablePaintName final : public Button
-{
-public:
-    ClickablePaintName()
-        : Button(nullptr)
-        , layout_(this)
-    {
-        this->layout_.setContentsMargins(0, 0, 0, 0);
-        this->layout_.setSpacing(0);
-        this->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        this->setCursor(Qt::PointingHandCursor);
-
-        this->pixmapLabel_ = new QLabel(this);
-        this->pixmapLabel_->setSizePolicy(QSizePolicy::Fixed,
-                                          QSizePolicy::Fixed);
-        this->pixmapLabel_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-        this->pixmapLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
-        this->layout_.addWidget(this->pixmapLabel_);
-    }
-
-    QLabel *pixmapLabel() const
-    {
-        return this->pixmapLabel_;
-    }
-
-protected:
-    void paintEvent(QPaintEvent * /*event*/) override
-    {
-        // Keep Button's reliable click handling without its hover/click wash.
-    }
-
-    void paintContent(QPainter & /*painter*/) override
-    {
-    }
-
-private:
-    QHBoxLayout layout_;
-    QLabel *pixmapLabel_ = nullptr;
-};
-
 Label *addCopyableLabel(LayoutCreator<QHBoxLayout> box, const QString &tooltip,
                         PixmapButton **copyButton = nullptr,
                         Label *customLabel = nullptr)
@@ -1581,7 +1876,7 @@ void createUsercardStatusRow(LayoutCreator<QVBoxLayout> &vbox, QWidget **rowOut,
 }
 
 void createUsercardPaintRow(LayoutCreator<QVBoxLayout> &vbox, QWidget **rowOut,
-                            QLabel **pixmapOut, Button **paintNameButtonOut)
+                            QLabel **pixmapOut)
 {
     auto *row = new QWidget;
     auto *layout = new QHBoxLayout(row);
@@ -1592,16 +1887,17 @@ void createUsercardPaintRow(LayoutCreator<QVBoxLayout> &vbox, QWidget **rowOut,
     prefixLabel->setPadding({});
     layout->addWidget(prefixLabel, 0, Qt::AlignVCenter);
 
-    auto *paintNameButton = new ClickablePaintName;
-    layout->addWidget(paintNameButton, 0, Qt::AlignVCenter);
+    auto *paintName = new QLabel(row);
+    paintName->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    paintName->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    layout->addWidget(paintName, 0, Qt::AlignVCenter);
     layout->addStretch(1);
 
     row->setVisible(false);
     vbox->addWidget(row);
 
     *rowOut = row;
-    *pixmapOut = paintNameButton->pixmapLabel();
-    *paintNameButtonOut = paintNameButton;
+    *pixmapOut = paintName;
 }
 
 void createUsercardColorRow(LayoutCreator<QVBoxLayout> &vbox, QWidget **rowOut,
@@ -1938,13 +2234,15 @@ MoltorinoAuthToken usercardHistoryAuth(const TwitchChannel &channel)
 }
 
 bool checkMessageUserName(const QString &userName, MessagePtr message,
-                          const QString &userId = {},
-                          const QString &channelName = {})
+                          const QString &userId, const Channel *channel)
 {
-    if (message->flags.has(MessageFlag::Whisper))
+    if (!channel || message->flags.has(MessageFlag::Whisper))
     {
         return false;
     }
+    if (usercardautomod::isHold(*message))
+        return usercardautomod::visibleTo(*message, userId, *channel);
+    const auto &channelName = channel->getName();
 
     // Punishments seen in this channel are shown even when the person wrote
     // nothing here. A shared-chat notice from another channel is not one.
@@ -2046,12 +2344,14 @@ void appendUsercardMessage(Channel &channel, const MessagePtr &message)
 }
 
 ChannelPtr filterMessages(const QString &userName, const QString &userId,
-                          ChannelPtr channel)
+                          const ChannelPtr &channel, publiclogs::MessageCount *count = nullptr)
 {
-    std::vector<MessagePtr> snapshot = channel->getMessageSnapshot();
+    auto snapshot = channel->getUserHistory(userId, Channel::HistorySelection::UserCard);
     const auto &channelName = channel->getName();
     std::erase_if(snapshot, [&](const auto &message) {
-        return !checkMessageUserName(userName, message, userId, channelName);
+        if (count)
+            count->observeChatMessage(*message, userId, channelName);
+        return !checkMessageUserName(userName, message, userId, channel.get());
     });
 
     ChannelPtr channelPtr;
@@ -2073,6 +2373,7 @@ ChannelPtr filterMessages(const QString &userName, const QString &userId,
         }
     }
 
+    usercardautomod::prepare(snapshot);
     for (const auto &message : snapshot)
     {
         appendUsercardMessage(*channelPtr, message);
@@ -2096,6 +2397,31 @@ QString cleanIrcMessageBody(QString value)
     value.replace(QChar(u'\r'), QChar(u' '));
     value.replace(QChar(u'\n'), QChar(u' '));
     return value;
+}
+
+// A second source can know the tags for an already displayed message.
+// Keep its original content, replies, deletion flags and moderation elements.
+bool restoreUsercardBadges(MessagePtr &message, TwitchChannel *channel,
+                           const QString &badges, const QString &info)
+{
+    if (!channel || badges.isEmpty() || !message->twitchBadges.empty() ||
+        message->flags.has(MessageFlag::SharedMessage))
+        return false;
+    const auto raw = QStringLiteral("@badges=%1;badge-info=%2 :log!log@log PRIVMSG #log :x")
+                         .arg(escapeIrcTagValue(badges), escapeIrcTagValue(info));
+    std::unique_ptr<Communi::IrcMessage> irc(
+        Communi::IrcMessage::fromData(raw.toUtf8(), nullptr));
+    if (!irc)
+        return false;
+    auto parsed = parseBadgeTag(irc->tags());
+    if (parsed.empty())
+        return false;
+    auto copy = message->clone();
+    copy->twitchBadges = std::move(parsed);
+    copy->twitchBadgeInfos = parseBadgeInfoTag(irc->tags());
+    auto refreshed = MessageBuilder::refreshHistoryBadges(*copy, channel, {});
+    message = refreshed ? std::move(refreshed) : MessagePtr(std::move(copy));
+    return true;
 }
 
 MessagePtr makeUsercardModLogMessage(const GqlUsercardMessage &message,
@@ -2150,12 +2476,18 @@ MessagePtr makeUsercardModLogMessage(const GqlUsercardMessage &message,
             tags << QStringLiteral("color=") +
                         escapeIrcTagValue(message.senderColor);
         }
-        if (!message.senderBadges.isEmpty())
+        auto badges = message.senderBadges;
+        auto badgeInfo = irc.value("badge_info").toString();
+        if (badges.isEmpty())
         {
-            tags << QStringLiteral("badges=") +
-                        escapeIrcTagValue(message.senderBadges);
+            const auto local = publiclogs::cachedChatBadges(userId, channelName, message.id);
+            badges = local.value("badges").toString();
+            if (!badges.isEmpty())
+                badgeInfo = local.value("badge_info").toString();
         }
-        if (const auto badgeInfo = irc.value("badge_info").toString(); !badgeInfo.isEmpty())
+        if (!badges.isEmpty())
+            tags << QStringLiteral("badges=") + escapeIrcTagValue(badges);
+        if (!badgeInfo.isEmpty())
             tags << QStringLiteral("badge-info=") + escapeIrcTagValue(badgeInfo);
         if (const auto emotes = irc.value("emotes").toString(); !emotes.isEmpty())
             tags << QStringLiteral("emotes=") + escapeIrcTagValue(emotes);
@@ -3185,26 +3517,8 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                     }
                 });
             }
-            Button *seventvPaintNameButton = nullptr;
             createUsercardPaintRow(metadata, &this->ui_.seventvPaintRow,
-                                   &this->ui_.seventvPaintPixmapLabel,
-                                   &seventvPaintNameButton);
-            if (seventvPaintNameButton)
-            {
-                QObject::connect(
-                    seventvPaintNameButton, &Button::leftClicked, this, [this] {
-                        if (!this->seventvPaint_ ||
-                            this->seventvPaint_->id.isEmpty())
-                        {
-                            return;
-                        }
-
-                        const auto encodedID = QString::fromLatin1(
-                            QUrl::toPercentEncoding(this->seventvPaint_->id));
-                        QDesktopServices::openUrl(
-                            QUrl(SEVENTV_PAINT_PAGE.toString() + encodedID));
-                    });
-            }
+                                   &this->ui_.seventvPaintPixmapLabel);
             metadata.emplace<Label>("").assign(&this->ui_.statusLabel);
             metadata.emplace<Label>("").assign(&this->ui_.chatterCountLabel);
             createUsercardStatusRow(metadata, &this->ui_.followageRow,
@@ -3264,9 +3578,46 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     this->ui_.badgeScroll = new UsercardBadgeScroll(badgesHost);
     this->ui_.badgeStrip = new UsercardBadgeStrip(this->ui_.badgeScroll);
     auto *badgeStrip = static_cast<UsercardBadgeStrip *>(this->ui_.badgeStrip);
-    badgeStrip->onStarted = [this](bool expanded, int height) { this->beginBadgeFit(expanded, height); };
-    badgeStrip->onHeightChanged = [this](qreal fraction) { this->applyBadgeFit(fraction); };
-    badgeStrip->onFinished = [this](bool expanded) { this->finishBadgeFit(expanded); };
+    auto *badgeScroll = static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll);
+    badgeScroll->inventory->collapse = [badgeStrip] { badgeStrip->toggleExpansion(); };
+    badgeScroll->inventory->pinForLogin = [this, pinned = false](bool active) mutable {
+        if (active)
+            pinned = this->ensurePinned();
+        else if (pinned)
+            this->togglePinned();
+    };
+    badgeScroll->inventory->cosmeticsChanged = [this] {
+        this->refreshSeventvPaint();
+        this->updateObservedBadges();
+    };
+    badgeScroll->inventory->changed = [this, badgeScroll] {
+        // A tab click can precede the deferred fit after enlarging the
+        // popup. Measure the live viewport, not the last 7TV page height.
+        if (!this->badgeFitInProgress_ && !this->badgeFitApplying_)
+        {
+            this->ui_.profile->layout()->activate();
+            this->fitBadgeViewport();
+            this->scheduleExpandedBadgeFit();
+        }
+        else
+            badgeScroll->refreshPage();
+    };
+    badgeStrip->onStarted = [this, badgeScroll](bool expanded, int height) {
+        badgeScroll->startMotion(expanded);
+        if (expanded)
+            badgeScroll->inventory->open();
+        this->beginBadgeFit(expanded, badgeScroll->expansionBudget(height));
+    };
+    badgeStrip->onHeightChanged = [this, badgeScroll](qreal fraction) {
+        badgeScroll->reveal(fraction);
+        this->applyBadgeFit(fraction);
+    };
+    badgeStrip->onFinished = [this, badgeScroll](bool expanded) {
+        if (!expanded)
+            badgeScroll->inventory->closeCollection();
+        badgeScroll->endReveal(expanded);
+        this->finishBadgeFit(expanded);
+    };
     this->ui_.badgeStrip->setObjectName("UsercardObservedBadges");
     this->ui_.badgeScroll->setWidget(badgeStrip);
     badgeStrip->setAutoFillBackground(false);
@@ -3322,7 +3673,10 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     this->ui_.quickActions = quick;
     quick->setObjectName("UsercardQuickActions");
     auto *quickLayout = new QHBoxLayout(quick);
-    quickLayout->setContentsMargins(10, 0, 10, 8);
+    // The following panel owns the gap. A trailing margin on the last
+    // action row used to reserve space even with moderation hidden, pushing
+    // the final Twitch row into a scrollbar when it otherwise fit.
+    quickLayout->setContentsMargins(10, 0, 10, 0);
     quickLayout->setSpacing(6);
     auto addQuick = [&](const QString &objectName, const QString &text,
                         const QString &tooltip) {
@@ -3377,7 +3731,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     layout->addWidget(quick);
     this->ui_.localModerationHost = new QWidget(this->ui_.profile);
     auto *moderationLayout = new QVBoxLayout(this->ui_.localModerationHost);
-    moderationLayout->setContentsMargins(10, 0, 10, 8);
+    moderationLayout->setContentsMargins(10, 8, 10, 8);
     layout->addWidget(this->ui_.localModerationHost);
     this->ui_.localModerationHost->hide();
     QObject::connect(this->ui_.columns, &QSplitter::splitterMoved, this,
@@ -3856,7 +4210,7 @@ void UserInfoPopup::themeChangedEvent()
         const auto &accent = colors.accent;
         this->ui_.profileScroll->setStyleSheet(
             QString("QScrollArea#UsercardProfileScroll, QWidget#UsercardProfileViewport, "
-                    "QScrollArea#UsercardBadgeScroll, QWidget#UsercardBadgeViewport { background: transparent; "
+                    "QScrollArea#SevenTVScroll, QScrollArea#UsercardBadgeScroll, QWidget#UsercardBadgeViewport { background: transparent; "
                     "border: 0; }"
                     "QScrollArea#UsercardProfileScroll QScrollBar:vertical { "
                     "background: transparent; width: 7px; margin: 2px 0; border: 0; }"
@@ -3868,7 +4222,7 @@ void UserInfoPopup::themeChangedEvent()
                     "QScrollArea#UsercardProfileScroll QScrollBar::sub-line:vertical { height: 0; }"
                     "QScrollArea#UsercardProfileScroll QScrollBar::add-page:vertical, "
                     "QScrollArea#UsercardProfileScroll QScrollBar::sub-page:vertical { background: none; }"
-                    "QWidget#UsercardProfile { background: %1; color: %2; }"
+                    "QWidget#UsercardInventory, QWidget#UsercardProfile { background: %1; color: %2; }"
                     "QWidget#UsercardIdentity, QWidget#UsercardProfileHeader, "
                     "QWidget#UsercardPinHost { background: transparent; }"
                     "QLabel#UsercardBanner { background: transparent; }"
@@ -3946,6 +4300,7 @@ void UserInfoPopup::themeChangedEvent()
         // LabelButton synchronizes its inner label on FontChange.
         const auto headerFont = getApp()->getFonts()->getFont(
             FontStyle::UiTabs, this->scale());
+        static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll)->inventory->setFont(headerFont);
         this->ui_.messagesHeading->setFont(headerFont);
         this->ui_.headingChannelName->setFont(headerFont);
         for (auto *button : {this->ui_.bansToggle, this->ui_.rolesToggle, this->ui_.messagesToggle,
@@ -4021,7 +4376,11 @@ void UserInfoPopup::scaleChangedEvent(float scale)
     }
     this->updateResponsiveLayout();
     if (this->ui_.badgeStrip)
+    {
+        static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll)->inventory->setMetrics(
+            this->ui_.badgeStrip->property("badgeCount").toInt(), scale);
         static_cast<UsercardBadgeStrip *>(this->ui_.badgeStrip)->setBadgeScale(scale);
+    }
     this->updateUsercardCorners();
 }
 
@@ -4198,11 +4557,15 @@ void UserInfoPopup::resizeEvent(QResizeEvent *event)
              ((!this->badgeFitExpectedSize_ || event->size() != *this->badgeFitExpectedSize_) &&
               (!this->badgeFitInProgress_ || event->size().width() != event->oldSize().width()))))
         {
-            // A deliberate manual resize supersedes automatic badge sizing.
+            // A native edge resize need not go through the custom grip.
+            // Remember the override before a stale scrollbar range can
+            // trigger a second auto-fit back to the previous height.
+            this->manualProfileSize_ = true;
             this->badgeFitBase_.reset();
             this->badgeFitInProgress_ = false;
             this->badgeFitExpectedSize_.reset();
-            this->setBadgeScrollbarSuppressed(false);
+            // The profile can still fit without its own scrollbar. Keep
+            // the policy until the first manual fit has measured the grid.
             if (this->ui_.rightMotionViewport)
                 this->ui_.rightMotionViewport->endMotion();
         }
@@ -4268,6 +4631,16 @@ void UserInfoPopup::fitBadgeViewport()
     const int available = this->ui_.profileScroll->viewport()->height() -
                           this->profileHeightWithoutBadges();
     badgeScroll->setHeightBudget(std::max(0, available - 2));
+    if (this->manualProfileSize_ && this->isVisible())
+    {
+        // Qt can test the previous minimum height before the resized grid
+        // has been laid out. A momentary profile scrollbar can then wrap
+        // a label, changing the measured height by another line. Keep the
+        // full width only while the profile and minimum grid actually fit.
+        const bool fits = this->ui_.badgeStrip->property("expanded").toBool() &&
+                          badgeScroll->minimumHeight() <= available;
+        this->setBadgeScrollbarSuppressed(fits);
+    }
 }
 
 void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
@@ -4277,7 +4650,12 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
     if (!strip || !scroll || !this->ui_.profile || this->badgeFitApplying_)
         return;
     if (!expanded && !this->badgeFitBase_)
+    {
+        // A manual resize relinquishes native window fitting, but the
+        // profile must still not be remeasured midway through collapse.
+        this->badgeFitInProgress_ = true;
         return;
+    }
     if (!this->badgeFitBase_)
     {
         this->badgeFitBase_ = this->geometry();
@@ -4303,7 +4681,8 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
                        this->ui_.columns->handleWidth() + right;
         }
         const auto available = this->availableContentGeometry();
-        const int cap = std::min(this->maximumHeight(), available.height());
+        const int cap = this->manualProfileSize_ ? this->height() :
+            std::min(this->maximumHeight(), available.height());
         this->badgeFitTargetHeight_ = std::clamp(required + overhead,
             this->badgeFitBase_->height(), std::max(this->badgeFitBase_->height(), cap));
         const int profileCap = std::max(0, cap - overhead);
@@ -4315,12 +4694,17 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
     {
         predictedFits = minimumProfile <= this->badgeFitBaseProfileHeight_ + 2;
     }
+    // Never measure a partially expanded strip against the previous frame's
+    // parent layout. This endpoint remains fixed even on a quick reversal.
+    static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll)->beginReveal(
+        std::max(0, this->badgeFitTargetProfileHeight_ - withoutBadges - 2));
     // AsNeeded can see the transient mismatch between geometry and content
     // even when both endpoints fit. Keep the policy stable until the final
     // deferred layout has settled. Do not conceal genuinely clipped cards.
     this->setBadgeScrollbarSuppressed(predictedFits &&
         (this->badgeScrollbarSuppressed_ || !scroll->verticalScrollBar()->isVisible()));
-    if (this->ui_.rightMotionViewport && this->ui_.columns->orientation() == Qt::Horizontal)
+    if (this->ui_.rightMotionViewport && this->ui_.columns->orientation() == Qt::Horizontal &&
+        this->badgeFitTargetHeight_ != this->badgeFitBase_->height())
     {
         // Lay out the messages/roles pane once at the largest height, then
         // clip that real, already laid-out page while the native card grows
@@ -4370,7 +4754,6 @@ void UserInfoPopup::applyBadgeFit(qreal fraction)
         if (this->ui_.profileScroll->height() != fit)
             this->ui_.columns->setSizes({fit, total - fit});
     }
-    this->fitBadgeViewport();
     this->badgeFitApplying_ = false;
 }
 
@@ -4415,11 +4798,13 @@ void UserInfoPopup::ensureExpandedBadgeFit()
     if (this->badgeFitInProgress_ || this->badgeFitApplying_ || !this->ui_.profileScroll || !this->ui_.profile)
         return;
     this->fitBadgeViewport();
-    if (!this->isVisible() || (!expanded && this->manualProfileSize_))
+    if (!this->isVisible())
     {
         this->setBadgeScrollbarSuppressed(false);
         return;
     }
+    if (this->manualProfileSize_)
+        return;
     this->fitVerticalProfile();
     auto *scroll = this->ui_.profileScroll;
     auto *profileLayout = this->ui_.profile->layout();
@@ -4712,6 +5097,13 @@ bool UserInfoPopup::eventFilter(QObject *watched, QEvent *event)
         const auto *resize = static_cast<QResizeEvent *>(event);
         if (resize->size().width() != resize->oldSize().width())
             this->updateQuickActionLayout();
+        // Update the grid before QScrollArea decides whether the *profile*
+        // needs a scrollbar. A delayed fit would change the column width
+        // briefly at each row boundary and reflow the entire card.
+        if (resize->size().height() != resize->oldSize().height() &&
+            !this->badgeFitApplying_ && !this->badgeFitInProgress_ &&
+            this->ui_.badgeStrip && this->ui_.badgeStrip->property("expanded").toBool())
+            this->fitBadgeViewport();
         this->scheduleExpandedBadgeFit();
     }
     if (this->ui_.latestMessages &&
@@ -5324,7 +5716,7 @@ void UserInfoPopup::updateObservedBadges()
     {
         MessagePtr latest;
         for (const auto &message :
-             this->underlyingChannel_->getMessageSnapshot())
+             this->underlyingChannel_->getUserHistory(this->userId_, Channel::HistorySelection::Author))
         {
             if (message->userID == this->userId_ &&
                 !message->twitchBadges.empty())
@@ -5353,6 +5745,14 @@ void UserInfoPopup::updateObservedBadges()
             }
         }
     }
+    auto *inventory = static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll)->inventory;
+    const bool twitch = !this->isKick_ && !this->isYouTube_ && !this->userId_.isEmpty();
+    const auto &name = this->ui_.nameLabel->getText();
+    inventory->setIdentity(twitch ? this->userId_ : QString(),
+                           name.isEmpty() ? this->userName_ : name,
+                           this->offlinePreview_);
+    inventory->setMetrics(int(badges.size()), this->scale());
+    strip->setCollectionAvailable(inventory->enabledForUser());
     strip->setBadges(std::move(badges), this->scale());
     // The strip handles hover itself with image previews; keep collection
     // availability accessible without a competing native text tooltip.
@@ -5388,6 +5788,8 @@ void UserInfoPopup::requestEarnedBadges()
             {
                 return;
             }
+            if (auto *room = dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get()))
+                supplementChatBadges(*room, badges);
             self->earnedBadges_ = usercardBadgeEmotes(badges);
             self->earnedBadgesReady_ = true;
             self->earnedBadgesError_.clear();
@@ -5736,7 +6138,8 @@ void UserInfoPopup::installEvents()
         getApp()->getWindows()->gifRepaintRequested, [this] {
             if (!this->isVisible() ||
                 !getSettings()->showUsercardSevenTVPaint ||
-                !this->seventvPaint_ || !this->seventvPaint_->animated())
+                !this->seventvPaint_ || !this->seventvPaint_->animated() ||
+                !this->paintDeadline_.advance())
             {
                 return;
             }
@@ -5759,7 +6162,7 @@ void UserInfoPopup::refreshTargetModerationStatus()
         : this->userName_.compare(this->underlyingChannel_->getName(), Qt::CaseInsensitive) == 0;
 
     this->isMod_ = false;
-    const auto messages = this->underlyingChannel_->getMessageSnapshot();
+    const auto messages = this->underlyingChannel_->getUserHistory(this->userId_, Channel::HistorySelection::Author);
     const auto latest = std::find_if(messages.rbegin(), messages.rend(), [this](const auto &message) {
         return isUsercardChatMessage(message, this->userId_, this->userName_);
     });
@@ -6094,15 +6497,18 @@ void UserInfoPopup::setData(const QString &name,
             dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get()))
     {
         QPointer<UserInfoPopup> self(this);
+        const auto hadModRights = std::make_shared<bool>(twitchChannel->hasModRights());
         this->twitchUserStateConnection_ =
             std::make_unique<pajlada::Signals::ScopedConnection>(
-                twitchChannel->userStateChanged.connect([self] {
-                    QTimer::singleShot(0, self, [self] {
-                        if (!self)
+                twitchChannel->userStateChanged.connect([self, hadModRights] {
+                    QTimer::singleShot(0, self, [self, hadModRights] {
+                        if (!self || !self->underlyingChannel_)
                         {
                             return;
                         }
-
+                        const bool mod = self->underlyingChannel_->hasModRights();
+                        if (std::exchange(*hadModRights, mod) != mod && self->usercardMessagesChannel_)
+                            self->updateLatestMessages();
                         self->userStateChanged_.invoke();
                     });
                 }));
@@ -6702,18 +7108,17 @@ void UserInfoPopup::updateYouTubeLatestMessages()
 
 void UserInfoPopup::updateLatestMessages()
 {
-    if (getSettings()->usercardPublicLogs && !this->isKick_ && !this->isYouTube_ &&
-        !this->userId_.isEmpty() && this->underlyingChannel_->isTwitchChannel())
-    {
-        const auto channelName = this->underlyingChannel_->getName();
-        for (const auto &message : this->underlyingChannel_->getMessageSnapshot())
-            this->logMessageCount_.observeChatMessage(*message, this->userId_, channelName);
-        this->refreshLogMessageCount();
-    }
-    this->refreshTwitchLogMessageCount();
+    const bool countMessages = getSettings()->usercardPublicLogs &&
+                               !this->isKick_ && !this->isYouTube_ &&
+                               !this->userId_.isEmpty() &&
+                               this->underlyingChannel_->isTwitchChannel();
     this->usercardMessagesChannel_ = filterMessages(
         this->userName_, this->isKick_ ? QString{} : this->userId_,
-        this->underlyingChannel_);
+        this->underlyingChannel_,
+        countMessages ? &this->logMessageCount_ : nullptr);
+    if (countMessages)
+        this->refreshLogMessageCount();
+    this->refreshTwitchLogMessageCount();
     this->ui_.latestMessages->setChannel(this->usercardMessagesChannel_);
     this->ui_.latestMessages->setSourceChannel(this->underlyingChannel_);
     if (!this->publicHistoryMessages_.empty())
@@ -6762,9 +7167,7 @@ void UserInfoPopup::updateLatestMessages()
                     if (!checkMessageUserName(
                             this->userName_, message,
                             this->isKick_ ? QString{} : this->userId_,
-                            this->underlyingChannel_
-                                ? this->underlyingChannel_->getName()
-                                : QString{}))
+                            this->underlyingChannel_.get()))
                     {
                         return;
                     }
@@ -6772,8 +7175,9 @@ void UserInfoPopup::updateLatestMessages()
                     if (this->usercardMessagesChannel_ &&
                         this->usercardMessagesChannel_->hasMessages())
                     {
-                        appendUsercardMessage(*this->usercardMessagesChannel_,
-                                              message);
+                        auto &card = *this->usercardMessagesChannel_;
+                        if (auto row = usercardautomod::forAppend(card, message))
+                            appendUsercardMessage(card, row);
                         this->updateUsercardMessagesVisibility();
                     }
                     else
@@ -6943,6 +7347,7 @@ void UserInfoPopup::maybeRequestPublicLogCount()
     const auto uid = this->userId_;
     const auto room = this->underlyingChannel_->getName();
     const auto generation = this->usercardMessagesRequestGeneration_;
+    publiclogs::prefetch(uid, this->userName_, room);
     publiclogs::requestPage(uid, this->userName_, room, {}, this,
         [this, generation, uid, room](const QJsonObject &page) {
             if (generation != this->usercardMessagesRequestGeneration_ ||
@@ -7107,7 +7512,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
         QSet<QString> ids;
         for (const auto &message :
-             this->underlyingChannel_->getMessageSnapshot())
+             this->underlyingChannel_->getUserHistory(this->userId_, Channel::HistorySelection::Author))
         {
             if (message->userID == this->userId_ && !message->id.isEmpty())
             {
@@ -7119,6 +7524,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             ids.insert(message->id);
         }
         int added = 0;
+        QHash<QString, QJsonObject> duplicateTags;
         bool lookedUpColor = false;
         for (const auto &value : data.value("rows").toArray())
         {
@@ -7134,6 +7540,8 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             this->publicHistoryTimestamps_.insert(id, row.value("time_utc").toString());
             if (!id.isEmpty() && ids.contains(id))
             {
+                if (!row.value("badges").toString().isEmpty())
+                    duplicateTags.insert(id, row);
                 continue;
             }
             GqlUsercardMessage message;
@@ -7173,6 +7581,28 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
                 this->userId_, this->historyProfileDisplayName_, row));
             ids.insert(id);
             ++added;
+        }
+        bool restored = false;
+        if (!duplicateTags.isEmpty())
+        {
+            for (auto &existing : this->publicHistoryMessages_)
+            {
+                const auto row = duplicateTags.constFind(existing->id);
+                if (row == duplicateTags.cend() || existing->userID != this->userId_)
+                    continue;
+                const auto badges = row->value("badges").toString();
+                const auto info = row->value("badge_info").toString();
+                if (restoreUsercardBadges(existing, renderChannel, badges, info))
+                {
+                    auto it = this->publicHistoryIncomplete_.find(existing->id);
+                    if (it != this->publicHistoryIncomplete_.end())
+                    {
+                        it->first.senderBadges = badges;
+                        it->second.insert("badge_info", info);
+                    }
+                    restored = true;
+                }
+            }
         }
         auto &cursor = this->publicHistoryCursor_;
         const auto oldCursor = cursor;
@@ -7217,7 +7647,7 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             data.value("error").toString() == u"partial_source"
                 ? tr("История частичная: один из источников недоступен")
             : tr("Публичные логи: получено %1 сообщений").arg(rows);
-        if (added)
+        if (restored || added)
         {
             recheckAdded = true;
             this->rebuildPublicHistoryView(
@@ -7261,7 +7691,7 @@ QString UserInfoPopup::knownChatColor() const
     {
         return {};
     }
-    const auto snapshot = this->underlyingChannel_->getMessageSnapshot();
+    const auto snapshot = this->underlyingChannel_->getUserHistory(this->userId_, Channel::HistorySelection::Author);
     for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it)
     {
         if ((*it)->userID == this->userId_ && (*it)->usernameColor.isValid() &&
@@ -7342,7 +7772,8 @@ void UserInfoPopup::requestUsercardHistoryDecorations(
     const auto generation = this->usercardMessagesRequestGeneration_;
     const auto uid = this->userId_;
     const auto channel = this->underlyingChannel_->getName();
-    publiclogs::requestPage(uid, this->userName_, channel, before, this,
+    const QSet<QString> ids(rows.keyBegin(), rows.keyEnd());
+    publiclogs::requestDecorations(uid, this->userName_, channel, before, ids, this,
         [this, generation, channel, uid, rows = std::move(rows)](const QJsonObject &page) {
             if (generation == this->usercardMessagesRequestGeneration_ &&
                 this->userId_ == uid && this->underlyingChannel_ &&
@@ -7402,6 +7833,9 @@ void UserInfoPopup::applyUsercardHistoryDecorations(
         }
         auto decorated = rows.value(message->id);
         const auto badges = replacement->value("badges").toString();
+        if (!message->twitchBadges.empty() && decorated.senderBadges.isEmpty() &&
+            publiclogs::cachedChatBadges(this->userId_, name, message->id).isEmpty())
+            continue;  // A richer copy arrived while this lookup was pending.
         if (!badges.isEmpty())
         {
             decorated.senderBadges = badges;
@@ -7459,7 +7893,7 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
         // Live rows also include bans/timeouts/deletions about this person
         // (same rule as the plain list); Public log pages are their own messages.
         if (live ? !checkMessageUserName(this->userName_, message,
-                                         this->userId_, channelName)
+                                         this->userId_, this->underlyingChannel_.get())
                  : message->userID != this->userId_)
         {
             return;
@@ -7478,7 +7912,7 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
     // Keep the full original message (emotes/replies/badges) whenever it is
     // already present in the live buffer; normalized log text cannot
     // replace that richer object.
-    for (const auto &message : this->underlyingChannel_->getMessageSnapshot())
+    for (const auto &message : this->underlyingChannel_->getUserHistory(this->userId_, Channel::HistorySelection::UserCard))
     {
         add(message, true);
     }
@@ -7495,6 +7929,7 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
     {
         messages.push_back(message);
     }
+    usercardautomod::prepare(messages);
     std::sort(messages.begin(), messages.end(),
               [](const auto &a, const auto &b) {
                   if (a->serverReceivedTime != b->serverReceivedTime)
@@ -10649,6 +11084,14 @@ void UserInfoPopup::setModerationStripVisible(bool visible)
 
 void UserInfoPopup::updateSeventvPaintPixmap()
 {
+    this->paintDeadline_.reset();
+    if (this->seventvPaint_)
+    {
+        // A newly assigned paint may still be loading. Keep its first
+        // animation pulse eligible when the image becomes available.
+        this->paintDeadline_.include(
+            this->seventvPaint_->ticksUntilFrameChange());
+    }
     this->updateNamePresentation();
     const auto paint = this->seventvPaint_;
     if (!paint || !this->ui_.seventvPaintPixmapLabel)

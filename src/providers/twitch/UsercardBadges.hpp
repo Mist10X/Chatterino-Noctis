@@ -10,6 +10,9 @@ class QObject;
 
 namespace chatterino {
 
+class TwitchChannel;
+void supplementChatBadges(TwitchChannel &channel, const QVector<GqlBadge> &badges);
+
 // Read-only earned badge collection, scoped to the actual Twitch identity and
 // channel. This public Twitch query needs neither a token nor PLUS.
 void requestUsercardBadges(

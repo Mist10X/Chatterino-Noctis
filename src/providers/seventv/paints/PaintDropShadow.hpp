@@ -11,6 +11,7 @@ class PaintDropShadow
 public:
     PaintDropShadow(float xOffset, float yOffset, float radius, QColor color);
 
+    bool operator==(const PaintDropShadow &) const = default;
     bool isValid() const;
     PaintDropShadow scaled(float scale) const;
     void apply(QPixmapDropShadowFilter &effect) const;

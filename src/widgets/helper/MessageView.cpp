@@ -39,6 +39,7 @@
 #include <QDesktopServices>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPaintEvent>
 #include <QPainter>
 #include <QShortcut>
 #include <QUrl>
@@ -110,12 +111,16 @@ MessageView::MessageView(QWidget *parent)
 
     this->signalHolder_.managedConnect(
         getApp()->getWindows()->gifRepaintRequested, [this] {
-            if (!this->isVisible() || this->animationRegion_.isEmpty())
+            if (!this->isVisible())
             {
                 return;
             }
 
-            this->update(this->animationRegion_);
+            const auto due = this->animations_.advance();
+            if (!due.isEmpty())
+            {
+                this->update(due);
+            }
         });
 }
 
@@ -142,7 +147,7 @@ void MessageView::setMessage(const MessagePtr &message)
     {
         this->message_.reset();
         this->messageLayout_.reset();
-        this->animationRegion_ = {};
+        this->animations_ = {};
         this->tooltipWidget_->hide();
         this->update();
         return;
@@ -175,7 +180,7 @@ void MessageView::setFullMessage(const MessagePtr &message)
     {
         this->message_.reset();
         this->messageLayout_.reset();
-        this->animationRegion_ = {};
+        this->animations_ = {};
         this->tooltipWidget_->hide();
         this->update();
         return;
@@ -894,11 +899,11 @@ void MessageView::mouseDoubleClickEvent(QMouseEvent *event)
     }
 }
 
-void MessageView::paintEvent(QPaintEvent * /*event*/)
+void MessageView::paintEvent(QPaintEvent *event)
 {
     if (this->messageLayout_ == nullptr)
     {
-        this->animationRegion_ = {};
+        this->animations_ = {};
         return;
     }
 
@@ -920,8 +925,8 @@ void MessageView::paintEvent(QPaintEvent * /*event*/)
         .isLastReadMessage = false,
     };
 
-    const auto result = this->messageLayout_->paint(ctx);
-    this->animationRegion_ = result.animatedRegion.intersected(this->rect());
+    this->animations_.beginPaint(event->region(), this->rect());
+    this->messageLayout_->paint(ctx, &this->animations_);
 }
 
 void MessageView::themeChangedEvent()

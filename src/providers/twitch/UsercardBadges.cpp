@@ -1,6 +1,9 @@
 #include "providers/twitch/UsercardBadges.hpp"
 
+#include "Application.hpp"
 #include "messages/Image.hpp"
+#include "providers/twitch/TwitchBadges.hpp"
+#include "providers/twitch/TwitchChannel.hpp"
 #include "util/PostToThread.hpp"
 
 #include <QCoreApplication>
@@ -139,6 +142,41 @@ void requestUsercardBadges(
             postToThread([key, error] { finish(key, {}, error); });
         },
         userId);
+}
+
+void supplementChatBadges(TwitchChannel &channel, const QVector<GqlBadge> &badges)
+{
+    // These are alternative sources for artwork only. The IRC tags still
+    // decide which badges someone wore, including on historical messages.
+    const auto *global = getApp()->getTwitchBadges();
+    HelixChannelBadges extra(QJsonObject{});
+    for (const auto &badge : badges)
+    {
+        if (badge.setID.isEmpty() || badge.version.isEmpty() ||
+            channel.twitchBadge(badge.setID, badge.version) ||
+            (global && global->badge(badge.setID, badge.version)))
+            continue;
+        const auto valid = [](const QString &url) {
+            const QUrl parsed(url);
+            return parsed.scheme() == u"https" && !parsed.host().isEmpty() &&
+                   parsed.userInfo().isEmpty();
+        };
+        if (!valid(badge.image1x) && !valid(badge.image2x) && !valid(badge.image4x))
+            continue;
+        auto &set = extra.badgeSets.emplace_back(QJsonObject{});
+        set.setID = badge.setID;
+        auto &version = set.versions.emplace_back(QJsonObject{});
+        version.id = badge.version;
+        version.title = badge.title;
+        if (valid(badge.image1x))
+            version.imageURL1x = Url{badge.image1x};
+        if (valid(badge.image2x))
+            version.imageURL2x = Url{badge.image2x};
+        if (valid(badge.image4x))
+            version.imageURL4x = Url{badge.image4x};
+    }
+    if (!extra.badgeSets.empty())
+        channel.addTwitchBadgeSets(extra);
 }
 
 std::vector<EmotePtr> usercardBadgeEmotes(const QVector<GqlBadge> &badges)

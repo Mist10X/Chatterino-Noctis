@@ -90,7 +90,7 @@ TooltipWidget::TooltipWidget(BaseWidget *parent)
         for (int i = 0; i < this->visibleEntries_; ++i)
         {
             auto *entry = this->entryAt(i);
-            if (entry && entry->animated())
+            if (entry && entry->advanceAnimation())
             {
                 entry->refreshPixmap();
             }

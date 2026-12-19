@@ -18,11 +18,15 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "singletons/WindowManager.hpp"
 #include "Test.hpp"
 
+#include <QAbstractTextDocumentLayout>
 #include <QDebug>
 #include <QString>
+#include <QPainter>
 #include <QStringBuilder>
+#include <QTextEdit>
 
 using namespace chatterino;
 using namespace Qt::Literals;
@@ -34,7 +38,14 @@ class MockApplication : public mock::BaseApplication
 public:
     MockApplication()
         : commandController(this->paths_)
+        , windows(this->args, this->paths_, this->settings, this->theme,
+                  this->fonts)
     {
+    }
+
+    WindowManager *getWindows() override
+    {
+        return &this->windows;
     }
 
     EmoteController *getEmotes() override
@@ -79,6 +90,7 @@ public:
     FfzEmotes ffzEmotes;
     SeventvEmotes seventvEmotes;
     CommandController commandController;
+    WindowManager windows;
 };
 
 std::pair<const EmoteName, EmotePtr> makeEmote(const QString &name)
@@ -286,6 +298,71 @@ TEST(InputHighlight, wordRegex)
         }
         ASSERT_EQ(got, c.words) << "index=" << i;
     }
+}
+
+TEST_F(InputHighlighterTest, OnlyVisibleAnimatedDraftsRequestNewFrames)
+{
+    QPixmap p(22, 22);
+    p.fill(Qt::cyan);
+    QPixmap q(22, 22);
+    q.fill(Qt::yellow);
+    auto image = Image::fromPixmap(p);
+    auto emote = std::make_shared<Emote>(
+        Emote{.name = EmoteName{u"TestPreview"_s}, .images = ImageSet(image)});
+    auto map = std::make_shared<EmoteMap>();
+    map->emplace(emote->name, emote);
+    this->channel->setSeventvEmotes(map);
+    SpellChecker checker;
+    QTextEdit edit;
+    edit.setAttribute(Qt::WA_DontShowOnScreen);
+    edit.setLineWrapMode(QTextEdit::NoWrap);
+    edit.resize(360, 96);
+    edit.show();
+    InputHighlighter highlighter(checker, nullptr);
+    highlighter.setChannel(this->channel);
+    highlighter.setDocument(edit.document());
+    highlighter.setEmotePreviewEnabled(true);
+    edit.setPlainText(u"x TestPreview y"_s);
+    highlighter.rehighlight();
+    ASSERT_TRUE(highlighter.showsEmotes());
+    auto draw = [&] {
+        (void)edit.document()->documentLayout()->documentSize();
+        QPixmap target(edit.viewport()->size());
+        target.fill(Qt::transparent);
+        QPainter painter(&target);
+        highlighter.paintEmotes(painter, edit);
+        painter.end();
+        return target.toImage();
+    };
+    const auto still = draw();
+    EXPECT_FALSE(still.isNull());
+    EXPECT_FALSE(highlighter.advanceEmoteAnimation());
+    detail::assignFrames(image, {{p, 60}, {q, 20}});
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(image->animated());
+    ASSERT_TRUE(highlighter.showsEmotes());
+    ASSERT_EQ(image->ticksUntilFrameChange(), 4U);
+    ASSERT_EQ(emote->images.getImageOrLoaded(1.5F), image);
+    ASSERT_GT(edit.document()->firstBlock().layout()->lineCount(), 0);
+    const auto first = draw();
+    bool visible = false;
+    for (int y = 0; y < first.height(); ++y)
+    {
+        for (int x = 0; x < first.width(); ++x)
+        {
+            visible |= first.pixelColor(x, y) == QColor(Qt::cyan);
+        }
+    }
+    ASSERT_TRUE(visible);
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT_FALSE(highlighter.advanceEmoteAnimation());
+    }
+    EXPECT_TRUE(highlighter.advanceEmoteAnimation());
+    edit.clear();
+    highlighter.rehighlight();
+    draw();
+    EXPECT_FALSE(highlighter.advanceEmoteAnimation());
 }
 
 TEST_F(InputHighlighterTest, getWordAt)

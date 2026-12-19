@@ -265,6 +265,7 @@ void TooltipEntryWidget::clearImage()
 {
     this->displayImage_->hide();
     this->image_ = nullptr;
+    this->nextFrame_.reset();
     this->attemptRefresh_ = false;
     this->setImageScale(0, 0);
     this->updateCaptionLimit();
@@ -272,6 +273,7 @@ void TooltipEntryWidget::clearImage()
 
 bool TooltipEntryWidget::refreshPixmap()
 {
+    this->nextFrame_.reset();
     if (!this->image_)
     {
         return false;
@@ -282,6 +284,10 @@ bool TooltipEntryWidget::refreshPixmap()
     {
         this->attemptRefresh_ = true;
         return false;
+    }
+    if (this->image_->animated())
+    {
+        this->nextFrame_.include(this->image_->ticksUntilFrameChange());
     }
     // Do not round the monitor's fractional DPR (125%, 150%, etc.). The
     // physical custom size is already derived from the selected image's
@@ -350,9 +356,9 @@ bool TooltipEntryWidget::refreshPixmap()
     return true;
 }
 
-bool TooltipEntryWidget::animated() const
+bool TooltipEntryWidget::advanceAnimation()
 {
-    return this->image_ && this->image_->animated();
+    return this->nextFrame_.advance();
 }
 
 bool TooltipEntryWidget::hasImage() const

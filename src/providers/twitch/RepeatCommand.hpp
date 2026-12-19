@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -11,13 +12,35 @@
 #include <optional>
 #include <utility>
 
+namespace chatterino {
+class TwitchChannel;
+}
+
 namespace chatterino::repeatcommand {
+
+enum class InputResult { Unmatched, Handled, InvalidCount, Unavailable, Busy };
+
+// Only Unmatched may continue through the ordinary chat send path.
+InputResult dispatchInput(TwitchChannel &channel, const QString &text,
+                          const std::function<bool()> &stillOpen);
 
 inline constexpr int MaxMessages = 20;
 // Faster spacing for confirmed privileged senders is still subject to the
 // shared account rolling-window budget. Leave a small scheduling margin.
 inline constexpr int PrivilegedSendSpacingMs = 30;
 inline constexpr int IntervalMs = PrivilegedSendSpacingMs + 5;
+inline constexpr int CommandSpacingMs = 12;
+inline constexpr int CommandIntervalMs = CommandSpacingMs + 3;
+
+// Only the synchronous, authorized command send gets the short interval.
+// Independent tabs, queued events and ordinary messages keep their pacing.
+inline thread_local const TwitchChannel *sendingCommand = nullptr;
+
+inline int privilegedSpacing(const TwitchChannel *channel)
+{
+    return channel && channel == sendingCommand ? CommandSpacingMs
+                                               : PrivilegedSendSpacingMs;
+}
 
 inline bool validTrigger(const QString &text)
 {
@@ -44,6 +67,18 @@ inline std::optional<Invocation> parse(const QString &text)
     if (count > MaxMessages)
         return {};
     return Invocation{fields.front().toCaseFolded(), count};
+}
+
+// Keep malformed invocations of a configured command local, too.
+// The IRC parser above remains strict for messages from other clients.
+inline std::optional<Invocation> parseInput(const QString &text)
+{
+    if (auto parsed = parse(text))
+        return parsed;
+    const auto name = text.simplified().section(u' ', 0, 0);
+    if (!validTrigger(name))
+        return {};
+    return Invocation{name.toCaseFolded(), 0};
 }
 
 inline bool matches(const QStringList &triggers, const Invocation &invocation)
@@ -82,18 +117,30 @@ public:
 
     bool active() const { return remaining_ > 0 || running_; }
 
+    bool startCommand(int count, std::function<bool()> attempt)
+    {
+        return beginBatch(count, std::move(attempt), CommandIntervalMs);
+    }
+
     bool start(int count, std::function<bool()> attempt)
+    {
+        return beginBatch(count, std::move(attempt), IntervalMs);
+    }
+
+private:
+    bool beginBatch(int count, std::function<bool()> attempt, int spacing)
     {
         if (active() || count < 1 || count > MaxMessages || !attempt)
             return false;
+        spacing_ = spacing;
         remaining_ = count;
         attempt_ = std::move(attempt);
-        // Start after the triggering chat message has consumed its normal
-        // send slot; never bypass the standard channel/account limiter.
+        // Keep the first send asynchronous and subject to normal limits.
         arm();
         return true;
     }
 
+public:
     // Live events may arrive during a series. Keep them in order and use the
     // same timing and normal sender for each series.
     bool enqueue(int count, std::function<bool()> attempt)
@@ -121,8 +168,8 @@ public:
 private:
     void arm()
     {
-        notBefore_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(IntervalMs);
-        timer_.start(IntervalMs);
+        notBefore_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(spacing_);
+        timer_.start(spacing_);
     }
 
     void tick()
@@ -157,6 +204,7 @@ private:
 
     QTimer timer_;
     std::chrono::steady_clock::time_point notBefore_;
+    int spacing_ = IntervalMs;
     int remaining_ = 0;
     bool running_ = false;
     std::function<bool()> attempt_;

@@ -42,6 +42,141 @@ TEST(RaidOriginTracker, IdentifiedInitiatorWithoutViewerMarker)
     EXPECT_TRUE(tracker.resolve("1", {}, 20001, "unrelated")->login.isEmpty());
 }
 
+TEST(AutoModeration, SpamRetainsCompatibleSeriesAndIsolatesRooms)
+{
+    AntiSpamConfig cfg;
+    cfg.warn = true;
+    cfg.windowSeconds = 120;
+    SpamDetector d;
+    SpamProgress info;
+    const auto hit = [&](QString actor, QString id, qint64 at, QString text = "same") {
+        return d.observe(cfg, actor, id, text, at, &info);
+    };
+    hit("5/1", "a", 100);
+    hit("viewer/5/2", "b", 101);
+    hit("51/1", "c", 102);
+    hit("51/1", "d", 103);
+    d.clearRoom("5");
+    hit("5/1", "a", 105);
+    EXPECT_EQ(info.step, SpamStep::Duplicate);
+    hit("viewer/5/2", "e", 106);
+    EXPECT_EQ(info.count, 1);
+    auto previous = cfg;
+    cfg.windowSeconds = 180;
+    cfg.warning = "new";
+    EXPECT_TRUE(previous.compatibleWith(cfg));
+    EXPECT_EQ(hit("51/1", "f", 150000), SpamResult::Warn);
+    EXPECT_EQ(info.count, 3);
+    EXPECT_EQ(hit("51/1", "g", 150001), SpamResult::None);
+    EXPECT_EQ(info.step, SpamStep::AlreadyWarned);
+    cfg.windowSeconds = 1;
+    hit("51/1", "h", 151002);
+    EXPECT_EQ(info.count, 1);
+    EXPECT_EQ(info.step, SpamStep::Expired);
+    hit("51/1", "i", 151003, "different");
+    EXPECT_EQ(info.step, SpamStep::Changed);
+    hit("51/1", "j", 151001);
+    EXPECT_EQ(info.step, SpamStep::Late);
+    cfg.ignoreCase = false;
+    EXPECT_FALSE(previous.compatibleWith(cfg));
+    cfg = previous;
+    cfg.punish = true;
+    EXPECT_FALSE(previous.compatibleWith(cfg));
+}
+
+TEST(AutoModeration, SpamConfigIsOptInAndRoundTrips)
+{
+    Config cfg{"1100", true, true};
+    EXPECT_FALSE(encode(cfg).contains("antiSpam"));
+    auto restored = decode(encode(cfg));
+    ASSERT_TRUE(restored);
+    EXPECT_FALSE(restored->spam.warn || restored->spam.punish);
+    EXPECT_TRUE(restored->spam.ignoreSevenTVOnly);
+    auto &spam = cfg.spam;
+    spam.warn = spam.punish = true;
+    spam.warning = "@{user} {count} in {seconds}";
+    spam.reason = "reason";
+    auto legacy = spam.encode();
+    legacy.remove("ignoreSevenTVOnly");
+    const auto migrated = AntiSpamConfig::decode(legacy);
+    ASSERT_TRUE(migrated);
+    EXPECT_TRUE(migrated->ignoreSevenTVOnly && migrated->warn && migrated->punish);
+    legacy.insert("ignoreSevenTVOnly", "false");
+    EXPECT_FALSE(AntiSpamConfig::decode(legacy));
+    spam.ignoreSevenTVOnly = false;
+    spam.ignoreInvisible = spam.ignoreSpaces = spam.ignoreCase = spam.consecutive = false;
+    spam.warnAt = 4;
+    spam.punishAt = 8;
+    spam.windowSeconds = 12;
+    spam.timeoutSeconds = 120;
+    for (auto action : {SpamAction::Timeout, SpamAction::Delete, SpamAction::Ban})
+    {
+        spam.action = action;
+        auto roundtrip = decode(encode(cfg));
+        ASSERT_TRUE(roundtrip);
+        EXPECT_TRUE(roundtrip->spam == spam);
+    }
+    EXPECT_EQ(spam.renderWarning("ViEwEr"), "@ViEwEr 4 in 12");
+    spam.warning = "one\ntwo";
+    EXPECT_TRUE(QStringList({"one", "two"}).contains(spam.renderWarning("x")));
+    spam.punishAt = spam.warnAt;
+    EXPECT_FALSE(validate(cfg));
+    spam.punish = false;
+    EXPECT_TRUE(validate(cfg));
+    spam.warning = "ok\n /ban somebody";
+    EXPECT_FALSE(validate(cfg));
+    spam.warning.clear();
+    EXPECT_FALSE(validate(cfg));
+    spam.warn = false;
+    spam.punish = true;
+    EXPECT_TRUE(validate(cfg));
+    auto invalid = spam.encode();
+    invalid.remove("action");
+    EXPECT_FALSE(AntiSpamConfig::decode(invalid));
+    invalid.insert("action", 77);
+    EXPECT_FALSE(AntiSpamConfig::decode(invalid));
+}
+
+TEST(AutoModeration, SpamWindowsCountFreshUniqueMessagesPerAuthorAndRoom)
+{
+    SpamDetector detector;
+    AntiSpamConfig cfg;
+    cfg.warn = cfg.punish = true;
+    auto hit = [&](const QString &event, const QString &text, qint64 at,
+                   const QString &key = "1/2") {
+        return detector.observe(cfg, key, event, text, at);
+    };
+    EXPECT_EQ(hit("a", "One  TWO", 1), SpamResult::None);
+    EXPECT_EQ(hit("a", "one two", 1), SpamResult::None);
+    EXPECT_EQ(hit("b", "one two", 1, "1/3"), SpamResult::None);
+    EXPECT_EQ(hit("c", "one two", 1, "3/2"), SpamResult::None);
+    EXPECT_EQ(hit("d", " one two ", 2), SpamResult::None);
+    EXPECT_EQ(hit("e", QStringLiteral("one t\u200Bwo"), 3), SpamResult::Warn);
+    EXPECT_EQ(hit("d", "one two", 2), SpamResult::None);
+    EXPECT_EQ(hit("f", "one two", 4), SpamResult::None);
+    EXPECT_EQ(hit("g", "one two", 5), SpamResult::Punish);
+    EXPECT_EQ(hit("h", "one two", 6), SpamResult::None);
+    EXPECT_EQ(hit("i", "one two", 7), SpamResult::None);
+    EXPECT_EQ(hit("j", "another", 8), SpamResult::None);
+    EXPECT_EQ(hit("k", "one two", 9), SpamResult::None);
+    EXPECT_EQ(hit("l", "one two", 30010), SpamResult::None);
+    EXPECT_EQ(hit("m", "one two", 30011), SpamResult::None);
+    EXPECT_EQ(hit("n", "one two", 30012), SpamResult::Warn);
+    detector.clear();
+    cfg.warnAt = 2;
+    cfg.punish = false;
+    cfg.consecutive = false;
+    cfg.ignoreCase = cfg.ignoreSpaces = cfg.ignoreInvisible = false;
+    EXPECT_EQ(hit("a", "X", 1), SpamResult::None);
+    EXPECT_EQ(hit("b", "x", 2), SpamResult::None);
+    EXPECT_EQ(hit("c", "X ", 3), SpamResult::None);
+    EXPECT_EQ(hit("d", QStringLiteral("X\u2063"), 4), SpamResult::None);
+    EXPECT_EQ(hit("e", "X", 5), SpamResult::Warn);
+    EXPECT_EQ(hit("f", "X", 6), SpamResult::None);
+    EXPECT_EQ(hit("g", "X", 30007), SpamResult::None);
+    EXPECT_EQ(hit("h", "X", 30008), SpamResult::Warn);
+}
+
 TEST(AutoModeration, LiteralWordsAndRewardRouting)
 {
     const QString reward = "313969fe-cc9f-4a0a-83c6-172acbd96957";

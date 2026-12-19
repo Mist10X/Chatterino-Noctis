@@ -33,6 +33,11 @@ namespace chatterino::publiclogs {
 /// text,display_name,color,badges,first_msg}], more, next_cursor, error}.
 using PageCallback = std::function<void(const QJsonObject &page)>;
 
+/// Original Twitch tags for recently seen messages only. No chat text or disk I/O.
+void rememberChatBadges(const Message &message, const QString &channel);
+QJsonObject cachedChatBadges(const QString &uid, const QString &channel,
+                             const QString &id);
+
 /// One page (newest first). `before` is the previous page's next_cursor
 /// ({time_utc,id}) or empty for the newest page. The callback is dropped when
 /// `caller` is gone.
@@ -46,6 +51,12 @@ void requestPage(const QString &userId, const QString &login,
 /// joins the request still running.
 void prefetch(const QString &userId, const QString &login,
               const QString &channel);
+
+/// Deliver exact cached rows first, then a bounded page for missing IDs.
+/// Each batch can arrive separately. Validate the current card on every callback.
+void requestDecorations(const QString &uid, const QString &login, const QString &room,
+                        const QJsonObject &before, const QSet<QString> &ids,
+                        const QObject *caller, PageCallback callback);
 
 /// Messages a page returns at most.
 constexpr int PAGE_SIZE = 100;

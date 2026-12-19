@@ -140,11 +140,10 @@ struct Frames::Storage {
     virtual int64_t memoryUsage() const = 0;
     virtual bool empty() const = 0;
     virtual bool animated() const = 0;
+    virtual unsigned ticksUntilFrameChange() const = 0;
     virtual void start(GIFTimer *timer) = 0;
     virtual std::optional<QPixmap> current() const = 0;
     virtual std::optional<QSize> frameSize() const = 0;
-
-    pajlada::Signals::ScopedConnection gifTimerConnection;
 };
 
 /// Stores all decoded frames in memory.
@@ -183,6 +182,20 @@ struct Frames::CachedFrames : Storage {
         return this->items.size() > 1;
     }
 
+    unsigned ticksUntilFrameChange() const override
+    {
+        if (!this->animated())
+        {
+            return 1;
+        }
+        this->sync();
+        // Advance only after exceeding the duration, not on equality.
+        const auto remaining =
+            this->items.at(this->index).duration - this->durationOffset;
+        return 1U + static_cast<unsigned>(std::max(0, remaining)) /
+                        static_cast<unsigned>(GIF_FRAME_LENGTH);
+    }
+
     void start(GIFTimer *timer) override
     {
         if (!this->animated())
@@ -190,52 +203,49 @@ struct Frames::CachedFrames : Storage {
             return;
         }
 
-        this->gifTimerConnection = timer->signal.connect([this] {
-            this->advance();
-        });
-
-        const auto totalLength =
-            std::accumulate(this->items.begin(), this->items.end(), 0UL,
-                            [](auto init, auto &&frame) {
-                                return init + frame.duration;
+        this->clock = timer->clock();
+        this->lastPosition = *this->clock;
+        this->period =
+            std::accumulate(this->items.cbegin(), this->items.cend(),
+                            quint64{0}, [](quint64 total, const Frame &frame) {
+                                return total + std::max(1, frame.duration);
                             });
-        if (totalLength == 0)
-        {
-            this->durationOffset = 0;
-        }
-        else
-        {
-            this->durationOffset =
-                std::min<int>(int(timer->position() % totalLength), 60000);
-        }
-        this->processOffset();
+        this->setOffset(
+            std::min<quint64>(timer->position() % this->period, 60000));
     }
 
-    void advance()
+    // Advance on demand. A decoded image outside the viewport no longer
+    // wakes up on every pulse, and repeated draws share the same position.
+    void sync() const
     {
-        this->durationOffset += GIF_FRAME_LENGTH;
-        this->processOffset();
-    }
-
-    void processOffset()
-    {
-        if (this->items.isEmpty())
+        if (!this->clock || *this->clock == this->lastPosition)
         {
             return;
         }
+        const auto elapsed = *this->clock - this->lastPosition;
+        this->lastPosition = *this->clock;
+        this->setOffset(elapsed + this->durationOffset);
+    }
 
-        while (true)
+    void setOffset(quint64 offset) const
+    {
+        // Skip whole loops in constant time. The exact end of a loop still
+        // belongs to the last frame, just like the other frame boundaries.
+        if (offset > this->period)
         {
-            this->index %= this->items.size();
-            if (this->durationOffset > this->items.at(this->index).duration)
+            offset = 1 + (offset - 1) % this->period;
+        }
+        for (;;)
+        {
+            const auto duration = static_cast<quint64>(
+                std::max(1, this->items.at(this->index).duration));
+            if (offset <= duration)
             {
-                this->durationOffset -= this->items.at(this->index).duration;
-                this->index = (this->index + 1) % this->items.size();
+                this->durationOffset = static_cast<int>(offset);
+                return;
             }
-            else
-            {
-                break;
-            }
+            offset -= duration;
+            this->index = (this->index + 1) % this->items.size();
         }
     }
 
@@ -245,6 +255,7 @@ struct Frames::CachedFrames : Storage {
         {
             return std::nullopt;
         }
+        this->sync();
         return this->items[this->index].image;
     }
 
@@ -258,8 +269,11 @@ struct Frames::CachedFrames : Storage {
     }
 
     QList<Frame> items;
-    QList<Frame>::size_type index{0};
-    int durationOffset{0};
+    std::shared_ptr<const quint64> clock;
+    quint64 period = 0;
+    mutable quint64 lastPosition = 0;
+    mutable QList<Frame>::size_type index = 0;
+    mutable int durationOffset = 0;
 };
 
 Frames::Frames()
@@ -337,6 +351,11 @@ void Frames::clear()
 bool Frames::empty() const
 {
     return this->storage_->empty();
+}
+
+unsigned Frames::ticksUntilFrameChange() const
+{
+    return this->storage_->ticksUntilFrameChange();
 }
 
 bool Frames::animated() const
@@ -713,6 +732,12 @@ qreal Image::scale() const
 bool Image::isEmpty() const
 {
     return this->empty_;
+}
+
+unsigned Image::ticksUntilFrameChange() const
+{
+    assertInGuiThread();
+    return this->frames_->ticksUntilFrameChange();
 }
 
 bool Image::animated() const

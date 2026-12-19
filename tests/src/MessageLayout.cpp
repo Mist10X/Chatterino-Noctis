@@ -11,6 +11,7 @@
 #include "controllers/moderationactions/ModerationAction.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
+#include "messages/layouts/AnimationRegions.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "messages/Message.hpp"
@@ -26,17 +27,20 @@
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "singletons/Fonts.hpp"
+#include "singletons/helper/GifTimer.hpp"
 #include "singletons/Settings.hpp"
 #include "singletons/Theme.hpp"
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
 #include "util/ChannelHelpers.hpp"
+#include "widgets/dialogs/UsercardAutoMod.hpp"
 #include "widgets/helper/CornerBanners.hpp"
 
 #include <QDebug>
 #include <QFontDatabase>
 #include <QImage>
 #include <QJsonObject>
+#include <QCoreApplication>
 #include <QPainter>
 #include <QScopeGuard>
 #include <QSvgRenderer>
@@ -206,6 +210,94 @@ TEST(TextElement, BasicCase)
 
     EXPECT_EQ(wordStart, 0);
     EXPECT_EQ(wordEnd, 3);
+}
+
+TEST(AnimationRegions, PartialPaintKeepsTheUnpaintedDeadlines)
+{
+    AnimationRegions pending;
+    const QRect view(0, 0, 100, 100);
+    const QRect fast(0, 12, 21, 21);
+    const QRect slow(62, 12, 52, 21);
+    pending.beginPaint(view, view);
+    pending.add({fast, 1});
+    pending.add({slow, 3});
+    EXPECT_EQ(pending.advance(), QRegion(fast));
+
+    pending.beginPaint(fast, view);
+    pending.add({fast, 4});
+    // The painter also visited the slow element on this row. It was clipped.
+    pending.add({slow, 1});
+    EXPECT_TRUE(pending.advance().isEmpty());
+    EXPECT_EQ(pending.advance(), QRegion(slow.intersected(view)));
+    // Qt can delay an update. A coalesced paint must still include slow.
+    EXPECT_EQ(pending.advance(), QRegion(slow.intersected(view)));
+    EXPECT_EQ(pending.advance(), QRegion(slow.intersected(view)) + fast);
+    pending.beginPaint(view, view);
+    EXPECT_TRUE(pending.advance().isEmpty());
+}
+
+TEST(AnimationRegions, OverlapAndResizeDoNotLoseOrRetainPixels)
+{
+    AnimationRegions pending;
+    const QRect view(0, 0, 140, 50);
+    const QRect effect(0, 0, 45, 50);
+    const QRect image(20, 0, 94, 50);
+    pending.beginPaint(view, view);
+    pending.add({effect});
+    pending.add({image, 2});
+    EXPECT_EQ(pending.advance(), QRegion(effect));
+    const QRect smaller(0, 0, 90, 50);
+    pending.beginPaint(effect, smaller);
+    pending.add({image, 1});
+    EXPECT_EQ(pending.advance(), QRegion(image.intersected(smaller)));
+    pending.beginPaint(QRect(50, 0, 40, 50), smaller);
+    EXPECT_EQ(pending.advance(), QRegion(QRect(20, 0, 30, 50)));
+}
+
+TEST(PaintedNames, AnimatedTextureReusesOnlyMatchingComposites)
+{
+    MockApplication app;
+    app.settings.displaySevenTVPaintShadows = true;
+    QFont font(QStringLiteral("Arial"), 16);
+    QPixmap first(32, 32);
+    QPixmap second(32, 32);
+    first.fill(Qt::red);
+    second.fill(Qt::blue);
+    auto image = Image::fromPixmap(first);
+    detail::assignFrames(image, {{first, 40}, {second, 20}});
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(image->animated());
+    UrlPaint paint("fixture", "id", image, {{2, 1, 2, Qt::cyan}});
+    UrlPaint other("fixture", "id", image, {{2, 1, 2, Qt::magenta}});
+    auto render = [&](const Paint &source, float dpr = 1.0F) {
+        qreal margin = 0;
+        return source.getPixmap("Tester:", font, Qt::white, {150, 36}, 1.F, dpr,
+                                false, &margin);
+    };
+    const auto a = render(paint);
+    ASSERT_FALSE(a.isNull());
+    EXPECT_EQ(a.cacheKey(), render(paint).cacheKey());
+    EXPECT_NE(a.toImage(), render(other).toImage());
+    EXPECT_NE(a.size(), render(paint, 1.5F).size());
+    const auto colon = app.theme.messages.textColors.regular;
+    app.theme.messages.textColors.regular = QColor("#00ff00");
+    EXPECT_NE(a.toImage(), render(paint).toImage());
+    app.theme.messages.textColors.regular = colon;
+    app.settings.displaySevenTVPaintShadows = false;
+    EXPECT_NE(a.size(), render(paint).size());
+    app.settings.displaySevenTVPaintShadows = true;
+    auto *timer = app.emotes.getGIFTimer();
+    const auto ticks = paint.ticksUntilFrameChange();
+    ASSERT_EQ(ticks, 3U);
+    for (auto i = 0U; i < ticks; ++i)
+    {
+        timer->advance();
+    }
+    const auto b = render(paint);
+    EXPECT_NE(a.toImage(), b.toImage());
+    EXPECT_EQ(b.cacheKey(), render(paint).cacheKey());
+    timer->advance();
+    EXPECT_EQ(a.toImage(), render(paint).toImage());
 }
 
 TEST(PaintedNames, GrayscaleMaskAddsEdgeContrastWithoutNewBackgroundPixels)
@@ -500,6 +592,80 @@ public:
 private:
     HighlightController highlights{this->settings, &this->accounts};
 };
+
+TEST(ModerationChrome, AutoModUserCardHistoryUsesTargetIdAndCoalescesApproval)
+{
+    AutoModApplication app;
+    TwitchChannel source("fixture");
+    const eventsub::lib::payload::automod_message_hold::v2::Event event{
+        .broadcasterUserLogin = {"fixture"},
+        .userID = {"24"},
+        .userLogin = {"viewer"},
+        .userName = {"Viewer"},
+        .messageID = {"held-42"},
+        .message = {.text = {"held text"}},
+        .reason = std::string("automod"),
+    };
+    const auto held = eventsub::makeAutomodHoldMessage(
+        &source, QDateTime::currentDateTime(), event).first;
+    class Room final : public Channel
+    {
+    public:
+        explicit Room(const QString &name)
+            : Channel(name, Type::Twitch)
+        {
+        }
+        bool hasModRights() const override { return authorized; }
+        bool authorized = true;
+    } room("fixture");
+    room.addMessage(held, MessageContext::Repost);
+    using Selection = Channel::HistorySelection;
+    auto rows = room.getUserHistory("24", Selection::UserCard);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_TRUE(room.getUserHistory("24", Selection::Author).empty());
+    EXPECT_TRUE(room.getUserHistory("25", Selection::UserCard).empty());
+    EXPECT_TRUE(usercardautomod::visibleTo(*held, "24", room));
+    EXPECT_FALSE(usercardautomod::visibleTo(*held, "25", room));
+    EXPECT_FALSE(usercardautomod::visibleTo(*held, "", room));
+    EXPECT_FALSE(usercardautomod::visibleTo(*held, "24", Room("elsewhere")));
+    room.authorized = false;
+    EXPECT_FALSE(usercardautomod::visibleTo(*held, "24", room));
+
+    const auto isAction = [](const auto &element) {
+        return element->getLink().type == Link::AutoModAllow ||
+               element->getLink().type == Link::AutoModDeny;
+    };
+    rows.push_back(held);
+    usercardautomod::prepare(rows);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_TRUE(rows.front()->messageText.contains("held text"));
+    EXPECT_FALSE(rows.front()->flags.has(MessageFlag::Highlighted));
+    EXPECT_TRUE(std::ranges::none_of(rows.front()->elements, isAction));
+    EXPECT_TRUE(std::ranges::any_of(held->elements, isAction));
+    EXPECT_TRUE(std::ranges::any_of(rows.front()->elements, [](const auto &el) {
+        const auto *text = dynamic_cast<const TextElement *>(el.get());
+        return text && text->words().join(' ').contains("held text");
+    }));
+
+    MessageBuilder approved;
+    approved->id = "held-42";
+    approved->userID = "24";
+    const auto chat = approved.release();
+    rows = {held, chat};
+    usercardautomod::prepare(rows);
+    ASSERT_EQ(rows, std::vector<MessagePtr>{chat});
+    rows = {chat, held};
+    usercardautomod::prepare(rows);
+    ASSERT_EQ(rows, std::vector<MessagePtr>{chat});
+    Channel card("fixture", Channel::Type::None);
+    const auto live = usercardautomod::forAppend(card, held);
+    ASSERT_TRUE(live);
+    card.addMessage(live, MessageContext::Repost);
+    EXPECT_FALSE(usercardautomod::forAppend(card, held));
+    EXPECT_FALSE(usercardautomod::forAppend(card, chat));
+    EXPECT_FALSE(usercardautomod::forAppend(card, held));
+    EXPECT_EQ(card.getMessageSnapshot(), std::vector<MessagePtr>{chat});
+}
 
 TEST(ModerationChrome, AutoModActionsShareTheLastLineWhenTheyFit)
 {

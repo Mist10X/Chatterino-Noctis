@@ -921,6 +921,89 @@ void ModeratorAutoReplies::observeStream(TwitchChannel &channel)
     }
 }
 
+repeatcommand::InputResult repeatcommand::dispatchInput(
+    TwitchChannel &channel, const QString &text, const std::function<bool()> &stillOpen)
+{
+    const auto command = parseInput(text);
+    auto *module = ModeratorAutoReplies::existing();
+    if (!command || !module)
+        return InputResult::Unmatched;
+    return module->runRepeat(channel, *command, {}, stillOpen);
+}
+
+repeatcommand::InputResult ModeratorAutoReplies::runRepeat(
+    TwitchChannel &channel, const repeatcommand::Invocation &invocation,
+    const QString &id, const std::function<bool()> &stillOpen)
+{
+    using Result = repeatcommand::InputResult;
+    auto &s = *impl_;
+    auto findRepeat = [](const Impl &state, const QString &name, const repeatcommand::Invocation &command) -> const Rule * {
+        int eligible = 0;
+        for (const auto &rule : state.rules)
+        {
+            if (!rule.enabled || rule.channel != name || !validRule(rule)) continue;
+            if (state.policy && ++eligible > state.policy->maximumRules) break;
+            if (rule.repeatCommand && repeatcommand::matches(rule.triggers, command)) return &rule;
+        }
+        return nullptr;
+    };
+    const auto *rule = findRepeat(s, channel.getName(), invocation);
+    if (!rule)
+        return Result::Unmatched;
+    if (!invocation.count)
+        return Result::InvalidCount;
+    if (!s.enabled || !s.policy || s.account != currentId() || channel.roomId().isEmpty() ||
+        !s.permittedChannel(channel) || !stillOpen())
+        return Result::Unavailable;
+    if (s.repeatBatch.active())
+        return Result::Busy;
+    const auto original = rule->reply;
+    auto output = original.trimmed();
+    if (output.contains(u'{'))
+    {
+        auto expanded = s.expand(channel, output);
+        if (!expanded) return Result::Unavailable;
+        output = *expanded;
+    }
+    output = twitchmention::commandText(output.simplified(), &channel);
+    if (!moderator::validReply(output) || !repeatcommand::validOutput(output) ||
+        (!id.isEmpty() && !moderatorextension::claimReplyEvent(channel.roomId(), id)))
+        return Result::Unavailable;
+    const auto uid = s.account;
+    const auto room = channel.roomId();
+    const auto name = channel.getName();
+    const auto revision = s.policy->revision;
+    const auto weak = std::weak_ptr<Channel>(channel.sharedFromThis());
+    autoreply::resolveFollowage(channel, uid, std::move(output),
+        [this, weak, guard = s.replyDelay.guard(), uid, room, name, invocation, original, revision, findRepeat, stillOpen](QString output) {
+            if (guard.expired() || isAppAboutToQuit() || !moderator::validReply(output) ||
+                !repeatcommand::validOutput(output) || impl_->repeatBatch.active())
+                return;
+            impl_->repeatBatch.startCommand(invocation.count, [this, weak, uid, room, name, invocation, original, output, revision, findRepeat, stillOpen] {
+                if (isAppAboutToQuit()) return false;
+                auto &state = *impl_;
+                const auto live = std::dynamic_pointer_cast<TwitchChannel>(weak.lock());
+                if (!live || !stillOpen() || !state.enabled || state.account != uid || currentId() != uid ||
+                    live->roomId() != room || !state.permittedChannel(*live) || !state.policy ||
+                    state.policy->revision != revision) return false;
+                const auto *configured = findRepeat(state, name, invocation);
+                if (!configured || configured->reply != original) return false;
+                if (original.contains(u'{') && !state.expand(*live, original))
+                    return false;
+                const auto &restriction = live->ownRestrictionOf(uid);
+                using Restriction = TwitchChannel::OwnRestriction::Kind;
+                if (restriction.kind == Restriction::Banned || (restriction.kind == Restriction::TimedOut &&
+                    restriction.until > QDateTime::currentDateTimeUtc())) return false;
+                bool sent = false;
+                const QScopedValueRollback<const TwitchChannel *> dispatch(
+                    repeatcommand::sendingCommand, live.get());
+                live->sendMessageSignal.invoke(output, sent);
+                return sent;
+            });
+        });
+    return Result::Handled;
+}
+
 void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef tags,
                                        const QString &text, const QString &login)
 {
@@ -954,61 +1037,7 @@ void ModeratorAutoReplies::maybeReply(TwitchChannel &channel, Communi::TagsRef t
     // Only the explicit numeric form can start a repeat batch.
     if (const auto invocation = own ? repeatcommand::parse(text) : std::nullopt)
     {
-        if (s.repeatBatch.active() || !s.policy)
-            return;
-        auto findRepeat = [](const Impl &state, const QString &name, const repeatcommand::Invocation &command) -> const Rule * {
-            int eligible = 0;
-            for (const auto &rule : state.rules)
-            {
-                if (!rule.enabled || rule.channel != name || !validRule(rule)) continue;
-                if (++eligible > state.policy->maximumRules) break;
-                if (rule.repeatCommand && repeatcommand::matches(rule.triggers, command)) return &rule;
-            }
-            return nullptr;
-        };
-        const auto *rule = findRepeat(s, channel.getName(), *invocation);
-        if (!rule) return;
-        const auto original = rule->reply;
-        auto output = original.trimmed();
-        if (output.contains(u'{'))
-        {
-            auto expanded = s.expand(channel, output);
-            if (!expanded) return;
-            output = *expanded;
-        }
-        output = twitchmention::commandText(output.simplified(), &channel);
-        if (!moderator::validReply(output) || !repeatcommand::validOutput(output) ||
-            !moderatorextension::claimReplyEvent(channel.roomId(), id)) return;
-        const auto uid = s.account;
-        const auto room = channel.roomId();
-        const auto name = channel.getName();
-        const auto revision = s.policy->revision;
-        const auto weak = std::weak_ptr<Channel>(channel.sharedFromThis());
-        autoreply::resolveFollowage(channel, sender, std::move(output),
-            [this, weak, guard = s.replyDelay.guard(), uid, room, name, invocation, original, revision, findRepeat](QString output) {
-                if (guard.expired() || isAppAboutToQuit() || !moderator::validReply(output) ||
-                    !repeatcommand::validOutput(output) || impl_->repeatBatch.active())
-                    return;
-                impl_->repeatBatch.start(invocation->count, [this, weak, uid, room, name, invocation, original, output, revision, findRepeat] {
-                    if (isAppAboutToQuit()) return false;
-                    auto &state = *impl_;
-                    const auto live = std::dynamic_pointer_cast<TwitchChannel>(weak.lock());
-                    if (!live || !state.enabled || state.account != uid || currentId() != uid ||
-                        live->roomId() != room || !state.permittedChannel(*live) || !state.policy ||
-                        state.policy->revision != revision) return false;
-                    const auto *configured = findRepeat(state, name, *invocation);
-                    if (!configured || configured->reply != original) return false;
-                    if (original.contains(u'{') && !state.expand(*live, original))
-                        return false;
-                    const auto &restriction = live->ownRestrictionOf(uid);
-                    using Restriction = TwitchChannel::OwnRestriction::Kind;
-                    if (restriction.kind == Restriction::Banned || (restriction.kind == Restriction::TimedOut &&
-                        restriction.until > QDateTime::currentDateTimeUtc())) return false;
-                    bool sent = false;
-                    live->sendMessageSignal.invoke(output, sent);
-                    return sent;
-                });
-            });
+        this->runRepeat(channel, *invocation, id, [] { return true; });
         return;
     }
     const bool allowRegular = !own && moderator::acceptsRole(s.senderRoles, moderator::senderRole(tags));

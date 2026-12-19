@@ -385,6 +385,7 @@ set(SOURCE_FILES
         messages/Emote.cpp
         messages/Emote.hpp
         messages/Image.cpp
+        messages/AnimationDeadline.hpp
         messages/Image.hpp
         messages/ImageSet.cpp
         messages/ImageSet.hpp
@@ -407,6 +408,7 @@ set(SOURCE_FILES
         messages/MessageThread.hpp
 
         messages/layouts/MessageLayout.cpp
+        messages/layouts/AnimationRegions.hpp
         messages/layouts/MessageLayout.hpp
         messages/layouts/MessageLayoutContainer.cpp
         messages/layouts/MessageLayoutContainer.hpp
@@ -642,6 +644,8 @@ set(SOURCE_FILES
         providers/twitch/ModeratorExtension.cpp
         providers/twitch/ModeratorExtension.hpp
         providers/twitch/AutoModeration.hpp
+        providers/twitch/AntiSpam.hpp
+        providers/twitch/AntiSpamPage.hpp
         providers/twitch/AutoModerationRules.hpp
         providers/twitch/EventReplies.cpp
         providers/twitch/EventReplies.hpp
@@ -1010,6 +1014,10 @@ set(SOURCE_FILES
         widgets/dialogs/TranslationProviderDialog.hpp
         widgets/dialogs/UpdateDialog.cpp
         widgets/dialogs/UpdateDialog.hpp
+        widgets/dialogs/UsercardInventory.cpp
+        widgets/dialogs/UsercardInventory.hpp
+        widgets/dialogs/UsercardEquip.cpp
+        widgets/dialogs/UsercardEquip.hpp
         widgets/dialogs/UserInfoPopup.cpp
         widgets/dialogs/UserInfoPopup.hpp
         widgets/dialogs/WelcomeDialog.cpp
@@ -1644,6 +1652,18 @@ if (WIN32)
     target_link_libraries(${LIBRARY_PROJECT}
         PUBLIC
         WinToast)
+    if (MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(NOCTIS_WEBVIEW_SDK "$ENV{USERPROFILE}/.nuget/packages/microsoft.web.webview2/1.0.1901.177/build/native"
+            CACHE PATH "WebView2 SDK for the 7TV sign-in window")
+        if (EXISTS "${NOCTIS_WEBVIEW_SDK}/include/WebView2.h" AND EXISTS "${NOCTIS_WEBVIEW_SDK}/x64/WebView2LoaderStatic.lib")
+            set_source_files_properties(widgets/dialogs/UsercardEquip.cpp PROPERTIES
+                INCLUDE_DIRECTORIES "${NOCTIS_WEBVIEW_SDK}/include"
+                COMPILE_DEFINITIONS NOCTIS_WEBVIEW_EQUIP=1)
+            target_link_libraries(${LIBRARY_PROJECT} PRIVATE "${NOCTIS_WEBVIEW_SDK}/x64/WebView2LoaderStatic.lib" shlwapi version)
+        else()
+            message(WARNING "7TV sign-in disabled: set NOCTIS_WEBVIEW_SDK to the WebView2 build/native directory")
+        endif()
+    endif()
     if (NOCTIS_PUBLIC_RELAY)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp
             widgets/dialogs/FeedbackDialog.cpp

@@ -22,6 +22,7 @@
 #include <QSet>
 #include <QTimer>
 
+#include <algorithm>
 #include <array>
 #include <span>
 
@@ -98,16 +99,9 @@ MessagePtr makeTroubleLine(const Trouble &t)
 
 bool recentlyContains(Channel &chan, const MessagePtr &message)
 {
-    const auto snapshot = chan.getMessageSnapshot();
-    for (size_t i = snapshot.size(), seen = 0; i > 0 && seen < 2000;
-         --i, ++seen)
-    {
-        if (snapshot[i - 1] == message)
-        {
-            return true;
-        }
-    }
-    return false;
+    const auto snapshot = chan.getMessageSnapshot(2000);
+    return std::find(snapshot.rbegin(), snapshot.rend(), message) !=
+           snapshot.rend();
 }
 
 void showTrouble(Channel &chan, Trouble &t, bool newOutage = false)
@@ -350,6 +344,39 @@ bool TwitchReadConnectionPoolSingle::isCurrentReadIdentity() const
     return this->joinLimiter.belongsTo(this->currentReadIdentity());
 }
 
+void TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
+                                         const QString &nick)
+{
+    const auto command = message.command();
+    QString target;
+    if (command == "JOIN")
+    {
+        if (message.nick().compare(nick, Qt::CaseInsensitive) != 0)
+        {
+            return;
+        }
+        target = message.parameter(0);
+    }
+    else if (command == "ROOMSTATE" || command == "USERSTATE" ||
+             command == "PRIVMSG" || command == "NOTICE")
+    {
+        target = message.parameter(0);
+    }
+    else if (command == "353" || command == "366" ||
+             (command.size() == 3 && (command[0] == u'4' || command[0] == u'5')))
+    {
+        if (message.parameter(0).compare(nick, Qt::CaseInsensitive) != 0)
+        {
+            return;
+        }
+        target = message.parameter(command == "353" ? 2 : 1);
+    }
+    if (target.startsWith(u'#'))
+    {
+        this->answered(target.mid(1).toLower());
+    }
+}
+
 void TwitchReadConnectionPoolSingle::drainJoins()
 {
     this->joinTimer.stop();
@@ -359,16 +386,33 @@ void TwitchReadConnectionPoolSingle::drainJoins()
     }
     while (this->connection->isConnected() && this->isCurrentReadIdentity())
     {
-        auto name = this->joinLimiter.takeNext(TwitchReadJoinLimiter::Clock::now());
-        if (!name)
+        auto attempt =
+            this->joinLimiter.takeNext(TwitchReadJoinLimiter::Clock::now());
+        if (!attempt)
         {
             break;
         }
-        if (this->channels.contains(*name))
+        const auto &name = attempt->channel;
+        const auto it = this->channels.find(name);
+        if (it == this->channels.end() || it->second.expired())
         {
-            qCDebug(chatterinoIrc) << "Joining" << *name;
-            this->connection->sendRaw("JOIN #" + *name);
+            this->joinLimiter.remove(name);
+            continue;
         }
+        if (attempt->retry)
+        {
+            const auto channel = it->second.lock();
+            if (!channel || this->joinedChannels.contains(name) ||
+                channel->ownRestriction().kind ==
+                    TwitchChannel::OwnRestriction::Kind::Banned)
+            {
+                continue;
+            }
+            this->connection->logEvent(
+                QStringLiteral("retrying unanswered channel join once"));
+        }
+        qCDebug(chatterinoIrc) << "Joining" << name;
+        this->connection->sendRaw("JOIN #" + name);
     }
     if (!this->connection->isConnected() || !this->isCurrentReadIdentity())
     {
@@ -376,8 +420,12 @@ void TwitchReadConnectionPoolSingle::drainJoins()
     }
     if (const auto delay = this->joinLimiter.nextDelay(TwitchReadJoinLimiter::Clock::now()))
     {
-        this->connection->logEvent(QStringLiteral("channel join pending; account limit, wait %1 ms")
-                                       .arg(delay->count()));
+        if (this->joinLimiter.hasPending())
+        {
+            this->connection->logEvent(
+                QStringLiteral("channel join pending; account limit, wait %1 ms")
+                    .arg(delay->count()));
+        }
         this->joinTimer.start(*delay);
     }
 }
@@ -427,6 +475,7 @@ void TwitchReadConnectionPoolSingle::rejoin(const QString &channelName)
     {
         return;
     }
+    this->joinedChannels.remove(channelName);
     this->connection->sendRaw("PART #" + channelName);
     this->joinLimiter.enqueue(channelName);
     this->drainJoins();
@@ -437,6 +486,14 @@ void TwitchReadConnectionPoolSingle::onMessageReceived(Communi::IrcMessage *msg)
     if (!this->isCurrentReadIdentity())
     {
         return;
+    }
+    if (this->joinLimiter.hasUnanswered())
+    {
+        this->joinLimiter.observeReply(*msg, this->connection->nickName());
+        if (!this->joinLimiter.hasUnanswered() && !this->joinLimiter.hasPending())
+        {
+            this->joinTimer.stop();
+        }
     }
     if (msg->type() == Communi::IrcMessage::Type::Private)
     {

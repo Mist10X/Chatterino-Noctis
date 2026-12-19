@@ -61,6 +61,7 @@
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/UsercardBadges.hpp"
 #include "providers/twitch/TwitchIrc.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/twitch/TwitchUsers.hpp"
@@ -4122,12 +4123,21 @@ MessagePtr MessageBuilder::refreshHistoryBadges(const Message &message,
         std::vector<bool> matched(external.size(), false);
         std::vector<const BadgeElement *> orderedExternal;
         std::vector<const BadgeElement *> previousExternal;
+        // Global badge refreshes carry the current 7TV slot, including
+        // removal. With no snapshot (Twitch-only repair), keep the slot.
+        const BadgeElement *sevenTV = nullptr;
         for (const auto &element : externalBadges->elements)
         {
             const auto *fresh = dynamic_cast<const BadgeElement *>(element.get());
             if (!fresh)
             {
                 continue;
+            }
+            if (fresh->getFlags().has(MessageElementFlag::BadgeSevenTV))
+            {
+                if (sevenTV)
+                    continue;
+                sevenTV = fresh;
             }
             if (std::ranges::any_of(orderedExternal, [&](const auto *prior) {
                     return sameBadgeAppearance(*prior, *fresh);
@@ -4174,6 +4184,14 @@ MessagePtr MessageBuilder::refreshHistoryBadges(const Message &message,
         {
             if (matched[i])
             {
+                continue;
+            }
+            if (external[i]->getFlags().has(MessageElementFlag::BadgeSevenTV))
+            {
+                // A different name means a replacement, not another badge.
+                const auto &oldName = external[i]->getEmote()->name.string;
+                if (!sevenTV || sevenTV->getEmote()->name.string != oldName)
+                    names.removeAll(oldName);
                 continue;
             }
             // Keep the original order for previously known badges that are
@@ -4641,68 +4659,6 @@ MessageColor MessageBuilder::textColor() const
 
 namespace {
 
-constexpr QSize BADGE_PREVIEW_ICON_SIZE(36, 36);
-
-ImageSet badgePreviewImages(const BadgePreviewFallback &badge)
-{
-    const auto base = BADGE_PREVIEW_ICON_SIZE / 2;
-
-    ImagePtr image1;
-    ImagePtr image2;
-    ImagePtr image3;
-
-    if (!badge.image1x.isEmpty())
-    {
-        image1 = Image::fromUrl(Url{badge.image1x}, 2, base);
-    }
-    if (!badge.image2x.isEmpty())
-    {
-        image2 = Image::fromUrl(Url{badge.image2x}, 1, BADGE_PREVIEW_ICON_SIZE);
-    }
-    if (!badge.image4x.isEmpty())
-    {
-        image3 = Image::fromUrl(Url{badge.image4x}, 0.5,
-                                BADGE_PREVIEW_ICON_SIZE * 2);
-    }
-
-    if (!image2 && image1)
-    {
-        image2 = image1;
-    }
-    if (!image3 && image2)
-    {
-        image3 = image2;
-    }
-    if (!image1 && image2)
-    {
-        image1 = image2;
-    }
-    if (!image2 && image3)
-    {
-        image2 = image3;
-    }
-    if (!image1 && image3)
-    {
-        image1 = image3;
-    }
-
-    const auto empty = getEmptyImagePtr();
-    return ImageSet{
-        image1 ? image1 : empty,
-        image2 ? image2 : empty,
-        image3 ? image3 : empty,
-    };
-}
-
-EmotePtr emoteFromBadgePreviewFallback(const BadgePreviewFallback &badge)
-{
-    return std::make_shared<const Emote>(Emote{
-        .name = EmoteName{},
-        .images = badgePreviewImages(badge),
-        .tooltip = Tooltip{badge.title},
-    });
-}
-
 void appendPreviewTwitchBadge(MessageBuilder &builder, const TwitchBadge &badge,
                               const BadgePreviewFallback *fallback,
                               TwitchChannel *channel)
@@ -4710,7 +4666,13 @@ void appendPreviewTwitchBadge(MessageBuilder &builder, const TwitchBadge &badge,
     std::optional<EmotePtr> badgeEmote = getTwitchBadge(badge, channel);
     if (!badgeEmote && fallback != nullptr && !fallback->setID.isEmpty())
     {
-        badgeEmote = emoteFromBadgePreviewFallback(*fallback);
+        // Preview the same logical 18 px badge at every source resolution.
+        const auto images = usercardBadgeEmotes({GqlBadge{
+            .setID = fallback->setID, .version = fallback->version,
+            .title = fallback->title, .image1x = fallback->image1x,
+            .image2x = fallback->image2x, .image4x = fallback->image4x}});
+        if (!images.empty())
+            badgeEmote = images.front();
     }
 
     if (!badgeEmote)
@@ -4766,7 +4728,7 @@ MessagePtr MessageBuilder::makeSelfBadgePreviewMessage(
     {
         if (!fallback.setID.isEmpty())
         {
-            fallbackBySetID[fallback.setID] = &fallback;
+            fallbackBySetID[fallback.setID + u'/' + fallback.version] = &fallback;
         }
     }
 
@@ -4790,7 +4752,7 @@ MessagePtr MessageBuilder::makeSelfBadgePreviewMessage(
     for (const auto &badge : twitchBadges)
     {
         const BadgePreviewFallback *fallback = nullptr;
-        if (const auto it = fallbackBySetID.find(badge.key_);
+        if (const auto it = fallbackBySetID.find(badge.key_ + u'/' + badge.value_);
             it != fallbackBySetID.end())
         {
             fallback = it->second;

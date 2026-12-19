@@ -155,7 +155,7 @@ void addOrReplaceDeleteAction(TwitchChannel *channel, MessagePtr message)
         original->flags.set(MessageFlag::InvalidReplyTarget);
     }
 
-    const auto messages = channel->getMessageSnapshot();
+    const auto messages = channel->getModerationSnapshot();
     auto it =
         std::find_if(messages.rbegin(), messages.rend(), [&](const auto &m) {
             const auto existingID = deletedMessageID(m);

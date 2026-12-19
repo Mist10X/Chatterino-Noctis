@@ -4,6 +4,7 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/ChatSendTracker.hpp"
 #include <QScopedValueRollback>
 #include "providers/twitch/PredictionStake.hpp"
@@ -50,6 +51,9 @@
 #include "providers/seventv/SeventvPaints.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "providers/twitch/TwitchBadge.hpp"
+#include "providers/twitch/TwitchBadges.hpp"
+#include "providers/twitch/UsercardBadges.hpp"
 #include "providers/twitch/ChannelPointReward.hpp"
 #include "providers/twitch/eventsub/Controller.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
@@ -742,6 +746,53 @@ void TwitchChannel::reportUnconfirmed(const QStringList &nonces)
     this->addMessage(warning, MessageContext::Original);
 }
 
+namespace {
+
+// A new vanity badge may reach chat before it appears in the Helix catalog.
+// Only inspect our own live messages. Reuse the usercard cache and pending
+// requests, and supply artwork solely for the exact tags received from IRC.
+void recoverOwnBadgeArt(TwitchChannel &channel, const Message &message, QObject *context)
+{
+    if (message.twitchBadges.empty() ||
+        message.flags.hasAny(MessageFlag::RecentMessage, MessageFlag::SharedMessage))
+        return;
+    const auto user = getApp()->getAccounts()->twitch.getCurrent();
+    if (!user || user->isAnon() || message.userID != user->getUserId())
+        return;
+
+    const auto *global = getApp()->getTwitchBadges();
+    std::vector<TwitchBadge> missing;
+    for (const auto &tag : message.twitchBadges)
+    {
+        if (tag.flag_ == MessageElementFlag::BadgeVanity &&
+            !channel.twitchBadge(tag.key_, tag.value_) &&
+            !(global && global->badge(tag.key_, tag.value_)))
+            missing.push_back(tag);
+    }
+    if (missing.empty())
+        return;
+
+    requestUsercardBadges(
+        message.userID, message.loginName, channel.getName(), context,
+        [weak = channel.weakFromThis(), room = channel.roomId(),
+         missing = std::move(missing)](const QVector<GqlBadge> &items) {
+            const auto target = weak.lock();
+            if (!target || target->roomId() != room)
+                return;
+            QVector<GqlBadge> matches;
+            for (const auto &item : items)
+            {
+                if (std::ranges::any_of(missing, [&](const auto &tag) {
+                        return item.setID == tag.key_ && item.version == tag.value_;
+                    }))
+                    matches.append(item);
+            }
+            supplementChatBadges(*target, matches);
+        }, [](const QString &) {});
+}
+
+}  // namespace
+
 TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
     : Channel(name, Channel::Type::Twitch)
     , ChannelChatters(*static_cast<Channel *>(this))
@@ -1070,7 +1121,15 @@ TwitchChannel::TwitchChannel(const QString &name, bool anonymous)
                     }
                 }
                 this->historyBadgeUserIds_.insert(message->userID);
+                if (this->historyBadgeRefreshStarted_ &&
+                    this->historyBadgeRefreshUsers_.isEmpty())
+                {
+                    this->historyBadgeRefreshAuthors_.insert(message->userID);
+                }
                 historyBadgeChannels.insert(this, this->weakFromThis());
+
+                publiclogs::rememberChatBadges(*message, this->getName());
+                recoverOwnBadgeArt(*this, *message, &this->lifetimeGuard_);
             }
             if (message && message->flags.has(MessageFlag::Untimeout) &&
                 !message->timeoutUserID.isEmpty() &&
@@ -3286,32 +3345,6 @@ void TwitchChannel::markDisconnected()
     this->disconnected_ = true;
 }
 
-namespace {
-
-std::vector<MessagePtr> unseenHistoryMessages(
-    Channel &channel, const std::vector<MessagePtr> &messages)
-{
-    QSet<QString> ids;
-    for (const auto &message : channel.getMessageSnapshot())
-    {
-        if (!message->id.isEmpty())
-            ids.insert(message->id);
-    }
-    std::vector<MessagePtr> unseen;
-    unseen.reserve(messages.size());
-    for (const auto &message : messages)
-    {
-        if (!message->id.isEmpty() && !ids.contains(message->id))
-        {
-            ids.insert(message->id);
-            unseen.push_back(message);
-        }
-    }
-    return unseen;
-}
-
-}  // namespace
-
 void TwitchChannel::loadRecentMessages()
 {
     if (!getSettings()->loadTwitchMessageHistoryOnConnect)
@@ -3335,20 +3368,10 @@ void TwitchChannel::loadRecentMessages()
                 return;
             }
 
-            const auto unseen = fallback
-                                    ? unseenHistoryMessages(*tc, receivedMessages)
-                                    : std::vector<MessagePtr>{};
-            const auto &messages = fallback ? unseen : receivedMessages;
-            bool merge = false;
-            if (fallback)
-            {
-                const auto snapshot = tc->getMessageSnapshot();
-                merge = std::any_of(snapshot.begin(), snapshot.end(),
-                                    [](const auto &message) {
-                                        return !message->flags.has(MessageFlag::System);
-                                    });
-            }
-            if (merge)
+            const auto page = fallback ? tc->filterHistoryPage(receivedMessages)
+                                       : Channel::HistoryPage{};
+            const auto &messages = fallback ? page.unseen : receivedMessages;
+            if (page.hasChat)
             {
                 tc->fillInMissingMessages(messages);
                 for (const auto &message : messages)
@@ -3429,7 +3452,7 @@ std::vector<MessagePtr> TwitchChannel::cachedModerationHistoryForUser(const QStr
     std::vector<MessagePtr> messages;
     if (!rows.empty())
     {
-        auto snapshot = this->getMessageSnapshot();
+        auto snapshot = this->getModerationSnapshot();
         std::erase_if(snapshot, [&](const auto &message) {
             return message->timeoutUserID != targetId;
         });
@@ -3522,7 +3545,7 @@ void TwitchChannel::enrichModerationHistoryActors(const std::vector<QJsonObject>
 {
     if (rows.empty() || !this->hasModRights())
         return;
-    const auto snapshot = this->getMessageSnapshot();
+    const auto snapshot = this->getModerationSnapshot();
     QHash<QString, std::vector<MessagePtr>> pending;
     for (const auto &message : snapshot)
     {
@@ -3574,10 +3597,11 @@ void TwitchChannel::recoverModerationHistoryActors()
         this->moderationActorRecoveryAt_.secsTo(now) < 60)
         return;
     QDateTime earliest;
-    for (const auto &message : this->getMessageSnapshot())
+    const auto cutoff = now.addDays(-30);
+    for (const auto &message : this->getModerationSnapshot())
     {
         if (message->flags.has(MessageFlag::RecentMessage) &&
-            message->serverReceivedTime >= now.addDays(-30) &&
+            message->serverReceivedTime >= cutoff &&
             !eventsub::liftHistory::missingKind(*message).isEmpty() &&
             (!earliest.isValid() || message->serverReceivedTime < earliest))
             earliest = message->serverReceivedTime;
@@ -3687,7 +3711,7 @@ void TwitchChannel::loadRecentMessagesReconnect(HistoryRange range)
             }
 
             const auto unseen = fallback
-                                    ? unseenHistoryMessages(*shared, receivedMessages)
+                                    ? shared->filterHistoryPage(receivedMessages).unseen
                                     : std::vector<MessagePtr>{};
             const auto &messages = fallback ? unseen : receivedMessages;
             shared->fillInMissingMessages(messages);
@@ -3804,6 +3828,11 @@ void TwitchChannel::noteLoadedHistoryForBadges(
     {
         historyBadgeChannels.insert(this, this->weakFromThis());
         this->historyBadgeUserIds_.unite(users);
+        if (this->historyBadgeRefreshStarted_ &&
+            this->historyBadgeRefreshUsers_.isEmpty())
+        {
+            this->historyBadgeRefreshAuthors_.unite(users);
+        }
         this->scheduleHistoryBadgeRefresh(users);
     }
 }
@@ -3880,26 +3909,33 @@ void TwitchChannel::processQueuedHistoryBadgeRefreshes()
 
 bool TwitchChannel::refreshHistoryBadgeBatch()
 {
+    QElapsedTimer budget;
+    budget.start();
     if (!this->historyBadgeRefreshStarted_)
     {
         this->historyBadgeRefreshStarted_ = true;
-        this->historyBadgeRefreshSnapshot_ = this->getMessageSnapshot();
         this->historyBadgeRefreshUsers_.clear();
         if (!std::exchange(this->historyBadgeRefreshAllPending_, false))
         {
             this->historyBadgeRefreshUsers_.swap(
                 this->historyBadgeRefreshUsersPending_);
         }
+        this->historyBadgeRefreshSnapshot_ =
+            this->userMessageCandidates(this->historyBadgeRefreshUsers_);
     }
-    QElapsedTimer budget;
-    budget.start();
     auto &cursor = this->historyBadgeRefreshCursor_;
     auto &snapshot = this->historyBadgeRefreshSnapshot_;
     auto &cache = this->historyBadgeRefreshCache_;
     while (cursor < snapshot.size())
     {
-        const auto index = cursor++;
-        const auto &message = snapshot[index];
+        // Release each row as we go. Preserve its position in the channel,
+        // which need not equal its position in a filtered snapshot.
+        const auto [index, message] = std::move(snapshot[cursor++]);
+        if (this->historyBadgeRefreshUsers_.isEmpty() &&
+            !message->userID.isEmpty())
+        {
+            this->historyBadgeRefreshAuthors_.insert(message->userID);
+        }
         if (!message->flags.hasAny(MessageFlag::System, MessageFlag::Whisper) &&
             !message->userID.isEmpty() &&
             (this->historyBadgeRefreshUsers_.isEmpty() ||
@@ -3952,22 +3988,23 @@ bool TwitchChannel::refreshHistoryBadgeBatch()
     {
         return true;
     }
-    if (!this->historyBadgeRefreshAllPending_)
+    // Clearing thousands of cached badge messages used to run outside
+    // the frame budget. Drain them here, yielding just like the repair pass.
+    auto it = cache.begin();
+    while (it != cache.end())
     {
-        // Drop IDs whose history rows have since scrolled out. Keep authors
-        // inserted by a newer history request during this pass.
-        if (this->historyBadgeRefreshUsers_.isEmpty())
+        it = cache.erase(it);
+        if (budget.elapsed() >= 3)
         {
-            QSet<QString> present = this->historyBadgeRefreshUsersPending_;
-            for (const auto &row : this->getMessageSnapshot())
-            {
-                if (!row->userID.isEmpty())
-                {
-                    present.insert(row->userID);
-                }
-            }
-            this->historyBadgeUserIds_ = std::move(present);
+            return true;
         }
+    }
+    if (this->historyBadgeRefreshUsers_.isEmpty())
+    {
+        // The pass collected all authors, including live or backfilled rows
+        // added while it yielded. No second full scan of chat is necessary.
+        this->historyBadgeUserIds_.swap(this->historyBadgeRefreshAuthors_);
+        this->historyBadgeRefreshAuthors_.clear();
     }
     snapshot.clear();
     cache.clear();
@@ -4563,20 +4600,26 @@ void TwitchChannel::addTwitchBadgeSets(const HelixChannelBadges &channelBadges)
             const auto &setID = badgeSet.setID;
             for (const auto &version : badgeSet.versions)
             {
-                if (setID.isEmpty() || version.id.isEmpty() || version.imageURL1x.string.isEmpty())
-                {
+                if (setID.isEmpty() || version.id.isEmpty())
                     continue;
-                }
+                // Some catalog entries only have high resolution artwork.
+                // Reuse the image with its own scale, never a 4x URL at 1x.
+                const auto image = [](const Url &url, int factor) -> ImagePtr {
+                    if (url.string.isEmpty())
+                        return {};
+                    return Image::fromUrl(url, 1.0 / factor, BASE_BADGE_SIZE * factor);
+                };
+                auto one = image(version.imageURL1x, 1);
+                auto two = image(version.imageURL2x, 2);
+                auto four = image(version.imageURL4x, 4);
+                if (!one && !two && !four)
+                    continue;
+                if (!one) one = two ? two : four;
+                if (!two) two = four ? four : one;
+                if (!four) four = two;
                 auto emote = Emote{
                     .name = EmoteName{},
-                    .images =
-                        ImageSet{
-                            Image::fromUrl(version.imageURL1x, 1, BASE_BADGE_SIZE),
-                            Image::fromUrl(version.imageURL2x, .5,
-                                           BASE_BADGE_SIZE * 2),
-                            Image::fromUrl(version.imageURL4x, .25,
-                                           BASE_BADGE_SIZE * 4),
-                        },
+                    .images = ImageSet{one, two, four},
                     .tooltip = Tooltip{version.title},
                     .homePage = version.clickURL,
                 };

@@ -1,4 +1,5 @@
 #include "providers/twitch/AutoModeration.hpp"
+#include "providers/twitch/AntiSpamPage.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/AutoModerationJournal.hpp"
 #include "providers/twitch/AutoModerationTable.hpp"
@@ -11,6 +12,8 @@
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/IvrApi.hpp"
 #include "providers/moltorino/MoltorinoAuth.hpp"
+#include "providers/seventv/SeventvEmotes.hpp"
+#include "providers/seventv/SeventvPersonalEmotes.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
@@ -64,6 +67,35 @@ namespace {
 using namespace automoderation;
 const qint64 sessionStart = QDateTime::currentMSecsSinceEpoch();
 
+// Resolve original, case-sensitive codes before spam text normalization.
+// Only locally known 7TV emotes qualify. Twitch-tagged emotes are handled
+// by the caller so an overlapping name cannot exempt a native Twitch emote.
+bool onlySevenTVEmotes(const TwitchChannel &channel, const QString &sender,
+                       QString text, bool ignoreInvisible)
+{
+    if (ignoreInvisible)
+        text.removeIf([](QChar ch) {
+            return ch.category() == QChar::Other_Format || ch == u'\u2800';
+        });
+    const auto *global = getApp()->getSeventvEmotes();
+    const auto *personal = getApp()->getSeventvPersonalEmotes();
+    auto remaining = QStringView{text}.trimmed();
+    if (remaining.isEmpty())
+        return false;
+    while (!remaining.isEmpty())
+    {
+        qsizetype length = 0;
+        while (length < remaining.size() && !remaining[length].isSpace())
+            ++length;
+        const EmoteNameView code{remaining.first(length)};
+        if (!channel.seventvEmote(code) && !(global && global->globalEmote(code)) &&
+            !(personal && personal->getEmoteForTwitchUser(sender, code)))
+            return false;
+        remaining = remaining.sliced(length).trimmed();
+    }
+    return true;
+}
+
 struct SeenTarget {
     QString login;
     bool protectedRole = true;
@@ -83,6 +115,9 @@ struct State {
     std::shared_ptr<ActionLog> log;
     QJsonArray legacy;
     ActionGate gate;
+    // A warning must never consume the moderation slot for the next repeat.
+    ActionGate warningGate;
+    SpamDetector spam;
     QHash<QString, SeenTarget> roles;
     QHash<QString, TimeoutEvidence> timeouts;
     QHash<QString, qint64> timeoutEvidenceFloor;
@@ -114,6 +149,7 @@ std::shared_ptr<State> stateFor(const QString &uid)
             {
                 ++state->generation;
                 state->roles.clear();
+                state->spam.clear();
                 state->timeouts.clear();
                 state->timeoutEvidenceFloor.clear();
             }
@@ -168,6 +204,19 @@ bool save(State &s, const QHash<QString, Config> &configs)
     if (bytes.size() > 4 * 1024 * 1024 || !file.open(QIODevice::WriteOnly) ||
         file.write(bytes) != bytes.size() || !file.commit())
         return false;
+    // Only invalidate incompatible series after a successful commit. A
+    // plain save must not re-arm warnings or discard other rooms' counts.
+    for (auto it = s.configs.cbegin(); it != s.configs.cend(); ++it)
+    {
+        if (!it->enabled || (!it->spam.warn && !it->spam.punish))
+            continue;
+        const auto next = configs.constFind(it.key());
+        const bool reset = next == configs.cend() || !next->enabled ||
+            next->roomId != it->roomId || next->dryRun != it->dryRun ||
+            !it->spam.compatibleWith(next->spam);
+        if (reset)
+            s.spam.clearRoom(it->roomId);
+    }
     s.configs = configs;
     ++s.generation;
     return true;
@@ -216,6 +265,7 @@ struct Intent {
     qint64 at;
     int moduleRevision;
     bool held = false;
+    std::optional<QString> warning;
 };
 bool proceed(const Intent &i)
 {
@@ -308,7 +358,8 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
     }
     if (c.dryRun)
     {
-        finish(i.state,i.event,"Test: would perform action"); return;
+        finish(i.state, i.event, i.warning ? "Test: would warn" : "Test: would perform action");
+        return;
     }
     // The intent is already deduplicated in memory. Persist it before
     // sending anything, then recheck the account, role, time and channel
@@ -338,6 +389,22 @@ void execute(const Intent &i, const QString &targetId, const QString &targetLogi
     // still possible because the endpoint is not conditional.
     if (!proceed(i) || i.state->configs.value(i.channel).dryRun)
     { finish(i.state,i.event,"Action canceled"); return; }
+    if (i.warning)
+    {
+        if (i.warning->isEmpty() || !observedChannel)
+        {
+            finish(i.state, i.event, "Warning not sent");
+            return;
+        }
+        if (!i.state->warningGate.take(i.room))
+        {
+            finish(i.state, i.event, "Skipped: warning cooldown");
+            return;
+        }
+        const bool sent = observedChannel->sendReply(*i.warning, {});
+        finish(i.state, i.event, sent ? "Warning sent to chat" : "Warning not sent");
+        return;
+    }
     if (!i.state->gate.take(i.room))
     {
         finish(i.state,i.event,"Skipped: another action was just sent in this channel");
@@ -435,6 +502,7 @@ void invalidateAutoModerationTimeouts(TwitchChannel &channel)
     {
         if (s->configs.value(channel.getName()).roomId!=room) continue;
         ++s->generation; // cancel pending lookups/old acknowledgements
+        s->spam.clearRoom(room);
         s->timeoutEvidenceFloor[room]=QDateTime::currentMSecsSinceEpoch();
         for (auto it=s->timeouts.begin();it!=s->timeouts.end();)
             if (it.key().startsWith(prefix)) it=s->timeouts.erase(it);
@@ -474,6 +542,47 @@ void observeAutoModerationMessage(TwitchChannel &channel, Communi::TagsRef tags,
     const auto reward = tags.getOrEmpty("custom-reward-id");
     const auto &bundle=moderatorextension::active();
     const auto rule = match(c,text,reward,&bundle);
+    if (c.spam.warn || c.spam.punish)
+    {
+        // Explicit word/reward rules take priority. A redemption, protected
+        // author or different moderated message interrupts a consecutive run.
+        const bool eligible = !rule && reward.isEmpty() && sender != uid &&
+            sender != room && !c.exceptions.contains(name) &&
+            !s->roles.value(tk).protectedRole &&
+            !(c.spam.ignoreSevenTVOnly && tags.getOrEmpty("emotes").isEmpty() &&
+              onlySevenTVEmotes(channel, sender, text, c.spam.ignoreInvisible));
+        const auto result = s->spam.observe(c.spam, tk, key, eligible ? text : QString{}, timestamp);
+        if (eligible && result != SpamResult::None)
+        {
+            Rule penalty;
+            penalty.seconds = c.spam.timeoutSeconds;
+            penalty.reason = c.spam.reason;
+            const bool warn = result == SpamResult::Warn;
+            if (!warn && c.spam.action == SpamAction::Delete)
+                penalty.moduleAction = WordDeleteAction;
+            if (!warn && c.spam.action == SpamAction::Ban)
+                penalty.moduleAction = WordBanAction;
+            penalty.title = warn ? "Spam warning" : isWordBan(penalty) ? "Spam ban" :
+                            isWordDelete(penalty) ? "Spam deletion" : "Spam timeout";
+            if (!reserve(*s, key, channel.getName(), penalty, name, "Pending action"))
+                return;
+            auto &record = s->history.entries[key];
+            record.insert("antiSpam", true);
+            Intent intent{s, key, channel.getName(), room, penalty, s->generation, timestamp,
+                          penalty.moduleAction.isEmpty() ? 0 : bundle.revision};
+            if (warn)
+            {
+                const auto display = tags.getOrEmpty("display-name");
+                intent.warning = c.spam.renderWarning(
+                    display.compare(name, Qt::CaseInsensitive) == 0 ? display : name);
+                record.insert("reply", *intent.warning);
+            }
+            else if (c.spam.action == SpamAction::Timeout)
+                record.insert("duration", penalty.seconds);
+            execute(intent, sender, name);
+            return;
+        }
+    }
     if (!rule) return;
     const bool words = rule->kind == Kind::Words;
     const auto target = words ? name : rewardTargetLogin(text);
@@ -590,6 +699,49 @@ void openAutoModeration(QWidget *parent,
         std::clamp(getSettings()->getClampedUiScale(),1.F,1.4F));
     font.setWeight(std::max(font.weight(),QFont::Medium));
     dialog.setFont(font);
+    // Give each table and nested scroll area the final style on creation.
+    // Reapplying an identical sheet would repolish the entire dialog.
+    const auto applySheet = [&dialog] {
+        auto *t = getTheme();
+        const auto sheet = QStringLiteral(R"(
+QDialog, QTabWidget::pane, QTableWidget { background:%1; color:%2; }
+QScrollArea#AutoModerationScroll, QWidget#AutoModerationContent,
+QScrollArea#RepeatCommandEditorScroll, QWidget#RepeatCommandEditor,
+QScrollArea#EventReplyEditorScroll, QWidget#EventReplyEditor,
+QScrollArea#AntiSpamScroll, QWidget#AntiSpamPage { background:%1; border:0; }
+QFrame#AntiSpamSection { border:1px solid %4; border-radius:6px; }
+QScrollBar:vertical { background:transparent; width:9px; margin:0; }
+QScrollBar::handle:vertical { background:%4; border-radius:4px; min-height:24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
+QLabel, QCheckBox { background:transparent; color:%2; }
+QLabel#MutedText, QLabel#AutoModerationStatus, QLabel#EventReplyStatus { color:%5; }
+QLabel#EventReplyPreview { background:%3; border:1px solid %4; border-radius:6px; padding:6px 8px; }
+QTableWidget { border:1px solid %4; border-radius:6px; alternate-background-color:%3; }
+QListWidget#EventReplyRules { background:%1; color:%2; border:1px solid %4; border-radius:6px; }
+QListWidget#EventReplyRules::item { padding:6px 8px; }
+QListWidget#EventReplyRules::item:selected { background:%3; color:%2; }
+QHeaderView::section { background:%3; color:%2; padding:6px; border:0; border-bottom:1px solid %4; }
+QTableWidget::item { padding:4px; }
+QTableWidget::item:selected { background:%3; color:%2; }
+QTabBar::tab { background:transparent;color:%5;padding:7px 14px; }
+QTabBar::tab:selected { color:%2; border-bottom:2px solid %6; }
+QPushButton, QLineEdit, QComboBox, QSpinBox, QPlainTextEdit { background:%3;color:%2;border:1px solid %4;border-radius:5px;padding:5px 8px; }
+QPushButton:hover, QComboBox:focus, QSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus { border-color:%6; }
+QPushButton#SaveRules, QPushButton#RepeatCommandSave, QPushButton#EventReplySave { background:%6;color:%1; }
+)")
+                               .arg(t->messages.backgrounds.regular.name(),
+                                    t->messages.textColors.regular.name(),
+                                    t->messages.backgrounds.alternate.name(),
+                                    t->tabs.dividerLine.name(),
+                                    t->messages.textColors.system.name(),
+                                    t->tabs.selected.line.regular.name());
+        if (dialog.styleSheet() != sheet)
+        {
+            dialog.setStyleSheet(sheet);
+        }
+    };
+    applySheet();
     auto *rootLayout = new QVBoxLayout(&dialog);
     rootLayout->setContentsMargins(14,12,14,12);
     auto *scroll = new QScrollArea(&dialog);
@@ -611,7 +763,7 @@ void openAutoModeration(QWidget *parent,
     channel->addItems(channels);
     auto *enabled = new QCheckBox(uiText("Enable automatic moderation"),&dialog);
     enabled->setObjectName("AutoModerationEnabled");
-    auto *dryRun = new QCheckBox(uiText("Test mode (no real timeouts)"),&dialog);
+    auto *dryRun = new QCheckBox(uiText("Test mode (no warnings or penalties)"),&dialog);
     dryRun->setObjectName("AutoModerationDryRun");
     top->addWidget(new QLabel(uiText("Channel"),&dialog));
     top->addWidget(channel,1);
@@ -730,6 +882,13 @@ void openAutoModeration(QWidget *parent,
         verifyEventRoom, fetchRewards);
     eventReplies->setRooms(eventChannels);
     tabs->addTab(eventReplies, uiText("Event auto-replies"));
+    auto *spamScroll = new QScrollArea(tabs);
+    spamScroll->setObjectName("AntiSpamScroll");
+    spamScroll->setFrameShape(QFrame::NoFrame);
+    spamScroll->setWidgetResizable(true);
+    auto *spam = new AntiSpamPage(spamScroll);
+    spamScroll->setWidget(spam);
+    tabs->addTab(spamScroll, uiText("Anti-spam (Test)"));
     auto *eventFooter = eventReplies->footer();
     rootLayout->addWidget(eventFooter);
     eventFooter->hide();
@@ -754,6 +913,17 @@ void openAutoModeration(QWidget *parent,
     status->setWordWrap(true);
     status->setMinimumHeight(status->fontMetrics().height() + 6);
     status->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
+    // Drop stale save/validation messages as soon as the user fixes the form.
+    const auto clearSpamStatus = [s, status, tabs, spamScroll] {
+        if (s->healthy && tabs->currentWidget() == spamScroll)
+            status->clear();
+    };
+    for (auto *box : spam->findChildren<QSpinBox *>())
+        QObject::connect(box, &QSpinBox::valueChanged, status, clearSpamStatus);
+    for (auto *box : spam->findChildren<QCheckBox *>())
+        QObject::connect(box, &QCheckBox::toggled, status, clearSpamStatus);
+    QObject::connect(spam->findChild<QPlainTextEdit *>("AntiSpamWarning"),
+                     &QPlainTextEdit::textChanged, status, clearSpamStatus);
     rootLayout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *saveButton = new QPushButton(uiText("Save rules"),&dialog);
@@ -934,6 +1104,7 @@ void openAutoModeration(QWidget *parent,
         config.roomId = rooms.value(selected);
         config.enabled = enabled->isChecked();
         config.dryRun = dryRun->isChecked();
+        config.spam = spam->value();
         config.exceptions = exceptions->text().simplified().toLower().split(u' ',Qt::SkipEmptyParts);
         QList<std::pair<int, Rule>> ordered;
         ordered.reserve(words->rowCount() + rewards->rowCount());
@@ -982,7 +1153,8 @@ void openAutoModeration(QWidget *parent,
                 result+=QStringLiteral(" · ")+QString::number(seconds)+uiText(" sec");
             if(!it->value("reply").toString().isEmpty())
                 result+=QStringLiteral(" · ")+it->value("reply").toString();
-            rows.append({at, it->value("wordDelete").toBool(false) ? uiText("Word delete") :
+            rows.append({at, it->value("antiSpam").toBool() ? uiText(it->value("trigger").toString()) :
+                         it->value("wordDelete").toBool(false) ? uiText("Word delete") :
                          it->value("wordBan").toBool(false) ? uiText("Word ban") : kindText(Kind(it->value("kind").toInt())),
                          it->value("target").toString(), result});
         }
@@ -1072,6 +1244,7 @@ void openAutoModeration(QWidget *parent,
         config.roomId=rooms.value(name);
         draft.insert(name,config);
         enabled->setChecked(config.enabled);dryRun->setChecked(config.dryRun);
+        spam->load(config.spam);
         exceptions->setText(config.exceptions.join(u' '));
         for(const auto &r:config.rules)
             if(r.kind==Kind::Words) appendWord(r);else appendReward(r);
@@ -1221,6 +1394,16 @@ void openAutoModeration(QWidget *parent,
         {
             if(!rooms.contains(it.key())) continue;
             const auto &c=it.value();
+            if (!c.spam.validWarning())
+            {
+                status->setText(uiText("Enter up to 10 warning messages of up to 420 characters each. Use plain text without commands."));
+                return;
+            }
+            if (!c.spam.valid())
+            {
+                status->setText(uiText("Check anti-spam settings for %1. The warning must come before the penalty.").arg(it.key()));
+                return;
+            }
             auto tc=std::dynamic_pointer_cast<TwitchChannel>(getApp()->getTwitch()->getChannelOrEmpty(it.key()));
             if(!tc || !permittedAutoModeration(*tc) || tc->roomId()!=c.roomId || !validate(c))
             {status->setText(uiText("Check moderation rules for %1: incomplete or duplicate rules.").arg(it.key()));return;}
@@ -1230,7 +1413,7 @@ void openAutoModeration(QWidget *parent,
         if(confirm)
         {
             QMessageBox confirmation(QMessageBox::Question,uiText("Enable real moderation?"),
-                uiText("Rules will perform real timeouts, permanent bans or message deletions on Twitch. Verify the rules in test mode first."),
+                uiText("Rules can send warnings, time out or ban users, and delete messages on Twitch. Check them in test mode first."),
                 QMessageBox::Yes|QMessageBox::No,&dialog);
             confirmation.setDefaultButton(QMessageBox::No);
             if(automationdialog::run(confirmation)!=QMessageBox::Yes) return;
@@ -1297,34 +1480,7 @@ void openAutoModeration(QWidget *parent,
     }
     if(!s->healthy)status->setText(uiText("Moderation data could not be read or saved. Actions are disabled."));
     installMoltorinoDialogTheme(&dialog,[&] {
-        auto *t=getTheme();
-        dialog.setStyleSheet(QStringLiteral(R"(
-QDialog, QTabWidget::pane, QTableWidget { background:%1; color:%2; }
-QScrollArea#AutoModerationScroll, QWidget#AutoModerationContent,
-QScrollArea#RepeatCommandEditorScroll, QWidget#RepeatCommandEditor,
-QScrollArea#EventReplyEditorScroll, QWidget#EventReplyEditor { background:%1; border:0; }
-QScrollBar:vertical { background:transparent; width:9px; margin:0; }
-QScrollBar::handle:vertical { background:%4; border-radius:4px; min-height:24px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
-QLabel, QCheckBox { background:transparent; color:%2; }
-QLabel#MutedText, QLabel#AutoModerationStatus, QLabel#EventReplyStatus { color:%5; }
-QLabel#EventReplyPreview { background:%3; border:1px solid %4; border-radius:6px; padding:6px 8px; }
-QTableWidget { border:1px solid %4; border-radius:6px; alternate-background-color:%3; }
-QListWidget#EventReplyRules { background:%1; color:%2; border:1px solid %4; border-radius:6px; }
-QListWidget#EventReplyRules::item { padding:6px 8px; }
-QListWidget#EventReplyRules::item:selected { background:%3; color:%2; }
-QHeaderView::section { background:%3; color:%2; padding:6px; border:0; border-bottom:1px solid %4; }
-QTableWidget::item { padding:4px; }
-QTableWidget::item:selected { background:%3; color:%2; }
-QTabBar::tab { background:transparent;color:%5;padding:7px 14px; }
-QTabBar::tab:selected { color:%2; border-bottom:2px solid %6; }
-QPushButton, QLineEdit, QComboBox, QSpinBox, QPlainTextEdit { background:%3;color:%2;border:1px solid %4;border-radius:5px;padding:5px 8px; }
-QPushButton:hover, QComboBox:focus, QSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus { border-color:%6; }
-QPushButton#SaveRules, QPushButton#RepeatCommandSave, QPushButton#EventReplySave { background:%6;color:%1; }
-)").arg(t->messages.backgrounds.regular.name(),t->messages.textColors.regular.name(),
-            t->messages.backgrounds.alternate.name(),t->tabs.dividerLine.name(),
-            t->messages.textColors.system.name(),t->tabs.selected.line.regular.name()));
+        applySheet();
         for(auto *child:dialog.findChildren<QWidget *>())child->setFont(font);
         for(auto *table:{words,rewards,history})table->verticalHeader()->setDefaultSectionSize(table->fontMetrics().height()+18);
         history->fitHistoryContents();

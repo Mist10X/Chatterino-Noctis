@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "messages/AnimationDeadline.hpp"
 #include "messages/Image.hpp"
 
 #include <QLabel>
@@ -30,7 +31,7 @@ public:
     void clearImage();
     bool refreshPixmap();
 
-    bool animated() const;
+    bool advanceAnimation();
     bool hasImage() const;
     bool attemptRefresh() const;
 
@@ -46,6 +47,7 @@ private:
     Caption *displayText_ = nullptr;
 
     bool attemptRefresh_ = false;
+    AnimationDeadline nextFrame_;
 
     ImagePtr image_ = nullptr;
     QSize customSize;

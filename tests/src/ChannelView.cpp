@@ -23,12 +23,18 @@
 #include "Test.hpp"
 #include "widgets/buttons/Button.hpp"
 #include "widgets/Scrollbar.hpp"
+#include "controllers/moderationactions/ModerationAction.hpp"
+#include "widgets/helper/NoctisTooltip.hpp"
 
+#include <QApplication>
 #include <QImage>
+#include <QMouseEvent>
 #include <QJsonArray>
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <random>
+#include <unordered_map>
 
 using namespace chatterino;
 
@@ -104,6 +110,308 @@ TEST(ChannelViewTest, LocalClearAndHistoryMergeAreIsolatedBetweenViews)
     EXPECT_EQ(retained.getMessagesSnapshot().at(1), firstLayout);
 }
 
+TEST(ChannelViewTest, TimeoutFindsOlderRowsAndKeepsStackingWindow)
+{
+    MockApplication app;
+    Channel channel("fixture", Channel::Type::None);
+    channel.setMessageLimit(0);
+    const auto time = QDateTime::fromSecsSinceEpoch(1'700'000'000);
+    const auto make = [&](QString id, QString user) {
+        auto msg = std::make_shared<Message>();
+        msg->id = std::move(id);
+        msg->loginName = std::move(user);
+        msg->serverReceivedTime = time;
+        return msg;
+    };
+    auto target = make("old", "reader");
+    auto whisper = make("whisper", "reader");
+    whisper->flags.set(MessageFlag::Whisper);
+    auto mod = make("mod", "reader");
+    mod->flags.set(MessageFlag::ModerationAction);
+    auto oldBan = make("old-ban", "moderator");
+    oldBan->flags.set(MessageFlag::Timeout, MessageFlag::ModerationAction);
+    oldBan->timeoutUser = "reader";
+    channel.addMessagesAtStart({target, whisper, mod, oldBan});
+    for (int i = 0; i < 2110; ++i)
+    {
+        channel.addMessage(make(QString::number(i), "other"),
+                           MessageContext::Repost);
+    }
+    auto recent = make("new", "reader");
+    channel.addMessage(recent, MessageContext::Repost);
+    auto ban = make("new-ban", "moderator");
+    ban->timeoutUser = "reader";
+    ban->flags.set(MessageFlag::Timeout, MessageFlag::ModerationAction);
+    channel.addOrReplaceTimeout(ban, time);
+    EXPECT_EQ(channel.getLastMessage(), ban);
+    EXPECT_EQ(channel.findMessageByID(u"old-ban"), oldBan);
+    EXPECT_TRUE(target->flags.has(MessageFlag::Disabled));
+    EXPECT_TRUE(target->flags.has(MessageFlag::InvalidReplyTarget));
+    EXPECT_TRUE(recent->flags.has(MessageFlag::Disabled));
+    EXPECT_FALSE(whisper->flags.has(MessageFlag::Disabled));
+    EXPECT_FALSE(mod->flags.has(MessageFlag::Disabled));
+    ASSERT_TRUE(channel.findMessageByID(u"87"));
+    EXPECT_FALSE(
+        channel.findMessageByID(u"87")->flags.has(MessageFlag::Disabled));
+    auto replacement = make("replaced", "other");
+    channel.replaceMessage(target, replacement);
+    EXPECT_EQ(channel.findMessageByID(u"replaced"), replacement);
+    EXPECT_FALSE(channel.findMessageByID(u"old"));
+    channel.setMessageLimit(2);
+    EXPECT_FALSE(channel.findMessageByID(u"replaced"));
+    EXPECT_EQ(channel.findMessageByID(u"new"), recent);
+    channel.clearMessages();
+    EXPECT_FALSE(channel.findMessageByID(u"new"));
+}
+
+TEST(ChannelViewTest, BadgeUpdatesKeepOriginalPositionsAfterEviction)
+{
+    MockApplication app;
+    struct Room : Channel {
+        using Channel::Channel;
+        using Channel::userMessageCandidates;
+    };
+    Room room("fixture", Channel::Type::None);
+    room.setMessageLimit(8);
+    const auto make = [](int author) {
+        auto msg = std::make_shared<Message>();
+        msg->userID = QString::number(author);
+        return msg;
+    };
+    for (int i = 0; i < 10; ++i)
+    {
+        room.addMessage(make(i % 4), MessageContext::Repost);
+    }
+    const auto selected = room.userMessageCandidates({"1"});
+    EXPECT_EQ(room.userMessageCandidates({}).size(), 8);
+    std::vector<size_t> positions;
+    for (const auto &[index, message] : selected)
+    {
+        if (message->userID == "1")
+        {
+            positions.push_back(index);
+            ASSERT_TRUE(room.replaceMessage(index, message, make(7)));
+        }
+    }
+    EXPECT_EQ(positions, (std::vector<size_t>{3, 7}));
+    auto matches = room.userMessageCandidates({"7"});
+    EXPECT_EQ(std::ranges::count_if(matches,
+                                    [](const auto &row) {
+                                        return row.second->userID == "7";
+                                    }),
+              2);
+    room.clearMessages();
+    EXPECT_TRUE(room.userMessageCandidates({"7"}).empty());
+}
+
+TEST(ChannelViewTest, UserHistoryChecksFullIdAndKeepsLegacyModeration)
+{
+    MockApplication app;
+    Channel channel("fixture", Channel::Type::None);
+    using Selection = Channel::HistorySelection;
+    std::unordered_map<size_t, QString> tags;
+    QString a, b;
+    for (int i = 1; i <= 32769; ++i)
+    {
+        const auto id = QString::number(i);
+        auto [it, unique] = tags.emplace(qHash(QStringView(id)) % 32768, id);
+        if (!unique)
+        {
+            a = it->second;
+            b = id;
+            break;
+        }
+    }
+    ASSERT_FALSE(a.isEmpty());
+    auto add = [&](QString author, QString target,
+                   QString login) -> MessagePtr {
+        auto msg = std::make_shared<Message>();
+        msg->id = QString::number(channel.countMessages() + 1);
+        msg->userID = author;
+        msg->timeoutUserID = target;
+        msg->timeoutUser = login;
+        if (!login.isEmpty())
+            msg->flags.set(MessageFlag::Timeout);
+        channel.addMessage(msg, MessageContext::Repost);
+        return msg;
+    };
+    auto collision = add(b, {}, {});
+    auto oldNotice = add({}, {}, "user");
+    auto normal = add(a, {}, {});
+    auto notice = add(b, a, "user");
+    auto other = add({}, b, "user");
+    EXPECT_EQ(channel.getUserHistory(a, Selection::Author),
+              (std::vector<MessagePtr>{normal}));
+    EXPECT_EQ(channel.getUserHistory(a, Selection::UserCard),
+              (std::vector<MessagePtr>{oldNotice, normal, notice}));
+    EXPECT_EQ(channel.getModerationSnapshot(),
+              (std::vector<MessagePtr>{notice, other}));
+    EXPECT_EQ(channel.getUserHistory({}, Selection::UserCard),
+              channel.getMessageSnapshot());
+    channel.replaceMessage(2, collision);
+    EXPECT_TRUE(channel.getUserHistory(a, Selection::Author).empty());
+    EXPECT_EQ(channel.getUserHistory(a, Selection::UserCard),
+              (std::vector<MessagePtr>{oldNotice, notice}));
+    channel.clearMessages();
+    EXPECT_TRUE(channel.getUserHistory(a, Selection::UserCard).empty());
+}
+
+TEST(ChannelViewTest, UnseenReplayAndActionRowsStayInSync)
+{
+    MockApplication app;
+    Channel channel("fixture", Channel::Type::None);
+    const auto make = [](const char *id) {
+        auto msg = std::make_shared<Message>();
+        msg->id = QString::fromLatin1(id);
+        return msg;
+    };
+    auto notice = make("action");
+    notice->flags.set(MessageFlag::System, MessageFlag::ModerationAction);
+    auto target = make("target");
+    target->timeoutUserID = "1792";
+    auto live = make("chat");
+    auto extra = make("new");
+    const std::vector<MessagePtr> page{make("action"), live,  live,
+                                       make(""),       extra, make("new")};
+    channel.addMessagesAtStart({notice});
+    const auto first = channel.filterHistoryPage(page);
+    EXPECT_FALSE(first.hasChat);
+    EXPECT_EQ(first.unseen, (std::vector<MessagePtr>{live, extra}));
+    channel.addMessagesAtStart({live, target});
+    auto replay = channel.filterHistoryPage(page);
+    EXPECT_TRUE(replay.hasChat);
+    EXPECT_EQ(replay.unseen, (std::vector<MessagePtr>{extra}));
+    EXPECT_EQ(channel.getModerationSnapshot(),
+              (std::vector<MessagePtr>{target, notice}));
+    channel.replaceMessage(2, extra);
+    EXPECT_TRUE(channel.filterHistoryPage(page).hasChat);
+    EXPECT_EQ(channel.getModerationSnapshot(),
+              (std::vector<MessagePtr>{target}));
+    channel.setMessageLimit(1);
+    EXPECT_TRUE(channel.getModerationSnapshot().empty());
+    EXPECT_EQ(channel.findMessageByID(u"new"), extra);
+}
+
+TEST(ChannelViewTest, HistoryMergeMatchesIndividualInsertions)
+{
+    MockApplication app;
+    Channel channel("fixture", Channel::Type::None);
+    const auto base = QDateTime::fromSecsSinceEpoch(1'700'000'000);
+    std::mt19937 gen(754);
+    for (int trial = 0; trial < 400; ++trial)
+    {
+        SCOPED_TRACE(trial);
+        const size_t limit = 1 + gen() % 35;
+        channel.clearMessages();
+        channel.setMessageLimit(limit);
+        const size_t initial = 1 + gen() % limit;
+        const size_t total = initial + 1 + gen() % 32;
+        std::vector<MessagePtr> old;
+        std::vector<MessagePtr> page;
+        std::vector<MessagePtr> expected;
+        for (size_t i = 0; i < total; ++i)
+        {
+            auto msg = std::make_shared<Message>();
+            msg->id = QString::number(static_cast<int>(i));
+            msg->serverReceivedTime = base.addSecs(gen() % 17);
+            const auto type = gen() % 6;
+            if (type >= 2)
+            {
+                msg->flags.set(MessageFlag::System);
+            }
+            if (type == 2)
+            {
+                msg->id.clear();
+                msg->channelNotice = Message::ChannelNotice::ChatDateDivider;
+            }
+            if (type == 3)
+            {
+                msg->flags.set(MessageFlag::ModerationAction,
+                               MessageFlag::Timeout);
+            }
+            if (type == 4)
+            {
+                msg->id.prepend("eventsub-action:");
+            }
+            (i < initial ? old : page).push_back(msg);
+        }
+        channel.addMessagesAtStart(old);
+
+        // Independent, slow reference: insert each incoming row before the
+        // first eligible original anchor, evicting the oldest row as needed.
+        expected = old;
+        for (const auto &msg : page)
+        {
+            const bool mod = msg->id.startsWith("eventsub-action:");
+            auto anchor =
+                std::find_if(old.begin(), old.end(), [&](const auto &row) {
+                    if (row->serverReceivedTime <= msg->serverReceivedTime)
+                    {
+                        return false;
+                    }
+                    return !row->flags.has(MessageFlag::System) ||
+                           row->id.startsWith("eventsub-action:") ||
+                           (mod &&
+                            (row->channelNotice ==
+                                 Message::ChannelNotice::ChatDateDivider ||
+                             row->flags.has(MessageFlag::Timeout)));
+                });
+            if (anchor == old.end())
+            {
+                expected.push_back(msg);
+            }
+            else
+            {
+                auto where =
+                    std::find(expected.begin(), expected.end(), *anchor);
+                if (where != expected.end())
+                {
+                    expected.insert(where, msg);
+                }
+            }
+            if (expected.size() > limit)
+            {
+                expected.erase(expected.begin());
+            }
+        }
+        channel.fillInMissingMessages(page);
+        ASSERT_EQ(channel.getMessageSnapshot(), expected);
+    }
+}
+
+TEST(ChannelViewTest, MixedPageChoosesAnchorsByNoticeType)
+{
+    MockApplication app;
+    Channel channel("fixture", Channel::Type::None);
+    channel.setMessageLimit(7);
+    const auto base = QDateTime::fromSecsSinceEpoch(1'700'000'000);
+    const auto make = [&](QString id, int seconds, bool system = false) {
+        auto row = std::make_shared<Message>();
+        row->id = std::move(id);
+        row->serverReceivedTime = base.addSecs(seconds);
+        row->flags.set(MessageFlag::System, system);
+        return row;
+    };
+    auto old = make("old", 0);
+    auto divider = make({}, 4, true);
+    divider->channelNotice = Message::ChannelNotice::ChatDateDivider;
+    auto notice = make("notice", 6, true);
+    notice->flags.set(MessageFlag::Timeout, MessageFlag::ModerationAction);
+    auto last = make("last", 10);
+    auto chat = make("chat", 1);
+    auto ban = make("eventsub-action:b", 2, true);
+    auto lift = make("eventsub-lift:b", 4, true);
+    auto more = make("more", 5);
+    channel.addMessagesAtStart({old, divider, notice, last});
+    const std::vector<MessagePtr> page{chat, ban, ban, lift, more, last};
+    channel.fillInMissingMessages(page);
+    const std::vector<MessagePtr> expected{ban,  divider, lift, notice,
+                                           chat, more,    last};
+    EXPECT_EQ(channel.getMessageSnapshot(), expected);
+    channel.fillInMissingMessages(page);
+    EXPECT_EQ(channel.getMessageSnapshot(), expected);
+}
+
 TEST(ChannelViewTest, HistoryFillPreservesOrderAndDeduplicatesAcrossCapacity)
 {
     MockApplication app;
@@ -134,6 +442,55 @@ TEST(ChannelViewTest, HistoryFillPreservesOrderAndDeduplicatesAcrossCapacity)
     mixed.fillInMissingMessages({b, c});
     EXPECT_EQ(mixed.getMessageSnapshot(),
               (std::vector<MessagePtr>{a, c, nextDay, b}));
+}
+
+TEST(ChannelViewTest, InlineModerationHoverKeepsButtonsWithoutHints)
+{
+    MockApplication app;
+    const QStringList commands{"/ban {user.name}", "/timeout {user.name} 10m",
+                               "/delete {msg.id}", "/pin {msg.id}", "!custom {user.name}"};
+    for (const auto &command : commands)
+        app.settings.moderationActions.append(ModerationAction(command));
+
+    ChannelView view(nullptr);
+    view.setOverrideFlags(MessageElementFlag::ModeratorTools);
+    view.resize(500, 140);
+    view.show();
+    auto channel = std::make_shared<Channel>(QStringLiteral("fixture"),
+                                             Channel::Type::None);
+    view.setChannel(channel);
+    MessageBuilder builder;
+    builder.emplace<TwitchModerationElement>(true, false, false);
+    channel->addMessage(builder.release(), MessageContext::Repost);
+    QImage image(view.size(), QImage::Format_ARGB32_Premultiplied);
+    view.render(&image);
+    const auto &rows = view.getMessagesSnapshot();
+    ASSERT_EQ(rows.size(), 1);
+    QHash<QString, QPoint> centers;
+    for (int y = 0; y < rows[0]->getHeight(); ++y)
+        for (int x = 0; x < view.width(); ++x)
+            if (const auto *el = rows[0]->getElementAt(QPointF(x, y));
+                el && el->getLink().type == Link::UserAction)
+                centers.insert(el->getLink().value, el->getRect().center().toPoint());
+
+    const auto hintVisible = [] {
+        return std::ranges::any_of(QApplication::topLevelWidgets(), [](QWidget *widget) {
+            return widget->objectName() == "NoctisTextTooltip" && widget->isVisible();
+        });
+    };
+    for (const auto &command : commands)
+    {
+        ASSERT_TRUE(centers.contains(command));
+        const auto point = centers.value(command);
+        const auto global = view.mapToGlobal(point);
+        noctistooltip::showText(global, "Previous hint", &view);
+        ASSERT_TRUE(hintVisible());
+        QMouseEvent move(QEvent::MouseMove, point, global, Qt::NoButton,
+                         Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&view, &move);
+        EXPECT_EQ(view.cursor().shape(), Qt::PointingHandCursor);
+        EXPECT_FALSE(hintVisible());
+    }
 }
 
 TEST(ChannelViewTest, FreshProfileShowsHighlightWhenChatFits)

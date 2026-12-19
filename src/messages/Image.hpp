@@ -52,6 +52,7 @@ public:
     void clear();
     bool empty() const;
     bool animated() const;
+    unsigned ticksUntilFrameChange() const;
     std::optional<QPixmap> current() const;
     /// Returns the size of the first frame, if one has been loaded.
     std::optional<QSize> frameSize() const;
@@ -110,6 +111,7 @@ public:
     int height() const;
     QSizeF size() const;
     bool animated() const;
+    unsigned ticksUntilFrameChange() const;
     void setFrameCacheLifetime(std::chrono::milliseconds lifetime);
 
     bool operator==(const Image &image) = delete;

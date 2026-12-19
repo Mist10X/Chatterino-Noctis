@@ -304,3 +304,36 @@ TEST(LimitedQueue, FirstN)
     SNAPSHOT_EQUALS(empty.firstN(2), {}, "empty");
     SNAPSHOT_EQUALS(empty.firstN(6), {}, "empty");
 }
+
+TEST(LimitedQueue, BatchKeepsLogicalCapacityAndNewestRows)
+{
+    LimitedQueue<int> queue(3100);
+    for (int i = 0; i < 3100; ++i)
+    {
+        ASSERT_FALSE(queue.pushBack(2 * i));
+    }
+    ASSERT_TRUE(queue.pushBack(6200));
+    ASSERT_EQ(queue.first(), 2);
+    ASSERT_TRUE(queue.insertBatch([](const auto &rows, auto &edits) {
+        edits.emplace_back(0, 1);
+        edits.emplace_back(5, 11);
+        edits.emplace_back(rows.size(), 6201);
+        return true;
+    }));
+    EXPECT_EQ(queue.size(), 3100);
+    EXPECT_EQ(queue.firstN(5), (std::vector<int>{6, 8, 10, 11, 12}));
+    EXPECT_EQ(queue.last(), 6201);
+    EXPECT_FALSE(queue.insertBatch([](const auto &, auto &edits) {
+        edits.emplace_back(0, -1);
+        return false;
+    }));
+    queue.setLimit(3);
+    EXPECT_EQ(queue.getSnapshot(), (std::vector<int>{6198, 6200, 6201}));
+    queue.setLimit(0);
+    EXPECT_FALSE(queue.pushBack(6202));
+    EXPECT_EQ(queue.matchingAndTail(2,
+                                    [](int n) {
+                                        return n == 6198 || n == 6201;
+                                    }),
+              (std::vector<int>{6198, 6201, 6202}));
+}

@@ -38,10 +38,6 @@ enum class MessageLayoutFlag : uint8_t {
 };
 using MessageLayoutFlags = FlagsEnum<MessageLayoutFlag>;
 
-struct MessagePaintResult {
-    QRegion animatedRegion;
-};
-
 class MessageLayout
 {
 public:
@@ -67,7 +63,8 @@ public:
 
     bool layout(const MessageLayoutContext &ctx, bool shouldInvalidateBuffer);
 
-    MessagePaintResult paint(const MessagePaintContext &ctx);
+    void paint(const MessagePaintContext &ctx,
+               AnimationRegions *animations = nullptr);
     void setBanHistoryMarker(qint64 count, bool reviewed = false);
     void invalidateBuffer();
     void deleteBuffer();

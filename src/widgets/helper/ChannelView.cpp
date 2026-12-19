@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 #include "common/UiLanguage.hpp"
-#include "controllers/moderationactions/ModerationAction.hpp"
-#include "widgets/helper/ModerationChrome.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "widgets/helper/PublicBanMarkers.hpp"
@@ -1159,7 +1157,7 @@ ChannelView::ChannelView(InternalCtor /*tag*/, QWidget *parent, Split *split,
     , scrollBar_(new Scrollbar(messagesLimit, this))
     , highlightAnimation_(this)
     , context_(context)
-    , messages_(messagesLimit == 0 ? 1000 : messagesLimit)
+    , messages_(messagesLimit == 0 ? 1000 : std::min<size_t>(1000, messagesLimit))
     , messageLimit_(messagesLimit)
     , defaultMessageLimit_(messagesLimit)
     , tooltipWidget_(new TooltipWidget(this))
@@ -1326,12 +1324,16 @@ void ChannelView::initializeSignals()
 
     this->signalHolder_.managedConnect(
         getApp()->getWindows()->gifRepaintRequested, [&] {
-            if (!this->isVisible() || this->animationRegion_.isEmpty())
+            if (!this->isVisible())
             {
                 return;
             }
 
-            this->update(this->animationRegion_);
+            const auto due = this->animations_.advance();
+            if (!due.isEmpty())
+            {
+                this->update(due);
+            }
         });
 
     this->signalHolder_.managedConnect(
@@ -2072,18 +2074,22 @@ void ChannelView::setMessageLayoutLimit(size_t limit)
 {
     this->messagesGuard_.guard();
     this->messageLimit_ = limit;
-    this->messages_.rset_capacity(
-        limit == 0 ? std::max(size_t(1000), this->messages_.size()) : limit);
+    const auto needed = std::max(size_t(1000), this->messages_.size());
+    this->messages_.rset_capacity(limit == 0 ? needed
+                                             : std::min(limit, needed));
 }
 
 void ChannelView::reserveMessageLayouts(size_t incoming)
 {
-    if (this->messageLimit_ == 0 &&
-        this->messages_.size() + incoming > this->messages_.capacity())
+    const auto capacity = this->messages_.capacity();
+    const auto needed = this->messages_.size() + incoming;
+    if (needed > capacity &&
+        (this->messageLimit_ == 0 || capacity < this->messageLimit_))
     {
-        this->messages_.set_capacity(
-            std::max(this->messages_.size() + incoming,
-                     this->messages_.capacity() * 2));
+        const auto grow = std::max(needed, capacity * 2);
+        this->messages_.set_capacity(this->messageLimit_ == 0
+                                         ? grow
+                                         : std::min(this->messageLimit_, grow));
     }
 }
 
@@ -2900,6 +2906,11 @@ void ChannelView::messagesUpdated(const std::vector<MessagePtr> &added)
     // so the retained layouts, including their measured text and emote
     // geometry, can be moved into the new order without a full layout pass.
     MessageLayoutBuffer ordered(this->messages_.capacity());
+    std::vector<Scrollbar::InsertedMark> inserted;
+    if (highlights)
+    {
+        inserted.reserve(added.size());
+    }
     auto old = previousSize;
     for (size_t i = snapshot.size(); i > 0; --i)
     {
@@ -2918,12 +2929,22 @@ void ChannelView::messagesUpdated(const std::vector<MessagePtr> &added)
         else
         {
             ordered.push_front(makeLayout(msg, alternate));
+            if (highlights)
+            {
+                inserted.push_back(
+                    {i - 1, scrollbarHighlightForMessage(
+                                msg, this->nukePreviewMessageIds_)});
+            }
         }
     }
     this->messages_.swap(ordered);
     this->lastMessageHasAlternateBackground_ = snapshot.size() % 2 != 0;
     this->lastMessageHasAlternateBackgroundReverse_ = true;
-    this->refreshScrollbarHighlights();
+    if (!highlights || !this->scrollBar_->mergeHighlights(
+                           previousSize, snapshot.size(), inserted))
+    {
+        this->refreshScrollbarHighlights();
+    }
     this->scrollBar_->resetBounds();
     this->scrollBar_->setMaximum(qreal(snapshot.size()));
     if (atBottom)
@@ -3244,11 +3265,11 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
 
     if (start >= messagesSnapshot.size())
     {
-        this->animationRegion_ = {};
+        this->animations_ = {};
         return;
     }
 
-    MessageLayout *end = nullptr;
+    size_t pastLast = start;
 
     auto messagePreferences = this->messagePreferences_;
     if (this->overrideSeparateMessages_.has_value())
@@ -3285,7 +3306,7 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
     };
     bool showLastMessageIndicator = getSettings()->showLastMessageIndicator;
 
-    QRegion animationRegion;
+    this->animations_.beginPaint(area, this->rect());
 
     for (; ctx.messageIndex < messagesSnapshot.size(); ++ctx.messageIndex)
     {
@@ -3304,7 +3325,7 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
                                 layout->getHeight()};
         if (area.intersects(messageRect))
         {
-            auto paintResult = layout->paint(ctx);
+            layout->paint(ctx, &this->animations_);
             const auto &message = layout->getMessagePtr();
             if (message != nullptr &&
                 this->nukePreviewMessageIds_.contains(message->id))
@@ -3321,7 +3342,6 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
                           layout->getHeight()},
                     QColor(255, 70, 70, 145));
             }
-            animationRegion += paintResult.animatedRegion;
 
             if (this->highlightedMessage_ == layout)
             {
@@ -3343,18 +3363,13 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
 
         ctx.y += layout->getHeight();
 
-        end = layout;
+        pastLast = ctx.messageIndex + 1;
         if (ctx.y > this->height())
         {
             break;
         }
     }
 
-    // Keep animated rectangles outside this paint so a partial update does
-    // not freeze emotes that were not redrawn.
-    this->animationRegion_ =
-        (this->animationRegion_.subtracted(area) + animationRegion)
-            .intersected(this->rect());
 #ifdef FOURTF
     if (!QRegion(this->rect()).subtracted(area).isEmpty())
     {
@@ -3366,42 +3381,28 @@ void ChannelView::drawMessages(QPainter &painter, const QRegion &area)
     }
 #endif
 
-    if (end == nullptr)
+    // A frame change usually touches the same visible messages. Do not
+    // delete and allocate a set node per line on each animation tick.
+    const auto first = messagesSnapshot.begin() + start;
+    const auto last = messagesSnapshot.begin() + pastLast;
+    if (this->messagesOnScreen_.size() == pastLast - start &&
+        std::all_of(first, last, [this](const auto &layout) {
+            return this->messagesOnScreen_.contains(layout);
+        }))
     {
         return;
     }
 
-    // remove messages that are on screen
-    // the messages that are left at the end get their buffers reset
-    for (size_t i = start; i < messagesSnapshot.size(); ++i)
+    for (auto it = first; it != last; ++it)
     {
-        this->messagesOnScreen_.erase(messagesSnapshot[i]);
-        if (messagesSnapshot[i].get() == end)
-        {
-            break;
-        }
+        this->messagesOnScreen_.erase(*it);
     }
-
-    // delete the message buffers that aren't on screen
-    for (const std::shared_ptr<MessageLayout> &item : this->messagesOnScreen_)
+    for (const auto &item : this->messagesOnScreen_)
     {
         item->deleteBuffer();
     }
-
     this->messagesOnScreen_.clear();
-
-    // add all messages on screen to the map
-    for (size_t i = start; i < messagesSnapshot.size(); ++i)
-    {
-        const std::shared_ptr<MessageLayout> &layout = messagesSnapshot[i];
-
-        this->messagesOnScreen_.insert(layout);
-
-        if (layout.get() == end)
-        {
-            break;
-        }
-    }
+    this->messagesOnScreen_.insert(first, last);
 }
 
 void ChannelView::wheelEvent(QWheelEvent *event)
@@ -3723,22 +3724,7 @@ void ChannelView::mouseMoveEvent(QMouseEvent *event)
         this->forgetHoveredLink();
         this->setCursor(Qt::PointingHandCursor);
         this->tooltipWidget_->hide();
-        const ModerationAction action(hoverLayoutElement->getLink().value);
-        QString description;
-        switch (action.getType())
-        {
-            case ModerationAction::Type::Ban: description = uiText("Ban"); break;
-            case ModerationAction::Type::Pin: description = uiText("Pin message"); break;
-            case ModerationAction::Type::Delete: description = uiText("Delete message"); break;
-            case ModerationAction::Type::Timeout:
-                description = uiText("Timeout for %1").arg(
-                    moderationchrome::durationLabel(action.getLine1(), action.getLine2()));
-                break;
-            case ModerationAction::Type::Custom: description = action.getAction(); break;
-        }
-        const auto region = hoverLayoutElement->getRect().translated(event->position() - relativePos);
-        noctistooltip::showText(event->globalPosition().toPoint(), description, this,
-                               region.toAlignedRect());
+        noctistooltip::hideText();
         return;
     }
     auto *element = &hoverLayoutElement->getCreator();
@@ -5179,7 +5165,9 @@ void ChannelView::handleLinkClick(QMouseEvent *event, const Link &link,
                 message->platform == MessagePlatform::AnyOrTwitch &&
                         user.compare(message->loginName, Qt::CaseInsensitive) ==
                             0
-                    ? message->userID
+                    ? (message->flags.has(MessageFlag::AutoModOffendingMessage)
+                           ? message->timeoutUserID
+                           : message->userID)
                     : QString{};
             this->showUserInfoPopup(user, message->platform,
                                     message->channelName, authorId);

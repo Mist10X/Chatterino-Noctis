@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "messages/AnimationDeadline.hpp"
+
 #include <QRegularExpression>
 #include <QString>
 #include <QSyntaxHighlighter>
@@ -51,7 +53,8 @@ public:
     bool needsDocument() const;
 
     /// Draws the emotes over their invisible, re-spaced names.
-    void paintEmotes(QPainter &painter, const QTextEdit &edit) const;
+    void paintEmotes(QPainter &painter, const QTextEdit &edit);
+    bool advanceEmoteAnimation();
     /// "/w <name> " at the start is shown as a «DM to <name>» chip (the text
     /// stays, so sending is unchanged); Esc turns it into a normal message.
     void paintWhisperChip(QPainter &painter, const QTextEdit &edit) const;
@@ -60,7 +63,7 @@ public:
     {
         return this->whisperPrefix_;
     }
-    /// Whether any emote is shown (repaint for animation then).
+    /// Whether an image/layout change could affect an existing emote.
     bool showsEmotes() const;
     /// An emote image got its size after the line was laid out.
     bool takePendingSizes();
@@ -90,7 +93,7 @@ private:
     bool pendingSizes_ = false;
     int whisperPrefix_ = 0;
     QString whisperTarget_;
-    int shownEmotes_ = 0;
+    AnimationDeadline nextFrame_;
 };
 
 }  // namespace chatterino

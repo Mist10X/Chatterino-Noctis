@@ -24,6 +24,7 @@
 #include "providers/supibot/SupibotCommands.hpp"
 #include "providers/translation/Translator.hpp"
 #include "providers/twitch/api/Helix.hpp"
+#include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/TwitchCommon.hpp"
@@ -60,7 +61,6 @@
 #include "widgets/Scrollbar.hpp"
 #include "widgets/splits/InputCompletionPopup.hpp"
 #include "widgets/splits/InputHighlighter.hpp"
-#include "singletons/helper/GifTimer.hpp"
 #include "controllers/emotes/EmoteController.hpp"
 #include "widgets/splits/Split.hpp"
 #include "widgets/splits/SplitContainer.hpp"
@@ -168,6 +168,16 @@ private:
 };
 
 namespace {
+
+// showEvent refreshes a split's theme on every tab switch. Setting an
+// unchanged style sheet still sends StyleChange to the whole subtree.
+void setStyleIfChanged(QWidget *widget, const QString &style)
+{
+    if (widget->styleSheet() != style)
+    {
+        widget->setStyleSheet(style);
+    }
+}
 
 // The input toolbar has its own visual treatment: quiet glyphs, generous
 // click targets and a rounded surface only while the pointer is over them.
@@ -641,8 +651,9 @@ SplitInput::SplitInput(QWidget *parent, Split *_chatWidget,
             }
         });
     this->signalHolder_.managedConnect(
-        getApp()->getEmotes()->getGIFTimer()->signal, [this] {
-            if (this->inputHighlighter->showsEmotes())
+        getApp()->getWindows()->gifRepaintRequested, [this] {
+            if (this->ui_.textEdit->isVisible() &&
+                this->inputHighlighter->advanceEmoteAnimation())
             {
                 this->ui_.textEdit->viewport()->update();
             }
@@ -1436,7 +1447,6 @@ void SplitInput::themeChangedEvent()
         QPalette palette;
         palette.setColor(QPalette::WindowText, this->theme->splits.input.text);
         this->ui_.textEditLength->setPalette(palette);
-        this->ui_.sendWaitStatus->setPalette(palette);
 
         QPalette pointsPalette = palette;
         auto channelPointsColor = this->theme->splits.input.text;
@@ -1476,8 +1486,9 @@ void SplitInput::themeChangedEvent()
 
     if (this->theme->isLightTheme())
     {
-        this->ui_.replyLabel->setStyleSheet("color: #333");
-        this->ui_.raidStatusWidget->setStyleSheet(
+        setStyleIfChanged(this->ui_.replyLabel, "color: #333");
+        setStyleIfChanged(
+            this->ui_.raidStatusWidget,
             QStringLiteral(
                 "QWidget#raidStatusWidget { background: #f1edf8; border: 0; "
                 "border-left: 3px solid %1; }"
@@ -1488,11 +1499,11 @@ void SplitInput::themeChangedEvent()
                 "QProgressBar#raidStatusProgress::chunk { background-color: "
                 "%1; border: 0; }")
                 .arg(this->theme->accent.name()));
-        this->ui_.nukePreviewLabel->setStyleSheet(
+        setStyleIfChanged(this->ui_.nukePreviewLabel,
             "color: #7a1111; background: rgba(255, 70, 70, 0.20);");
         if (this->ui_.translationPreviewWidget != nullptr)
         {
-            this->ui_.translationPreviewWidget->setStyleSheet(
+            setStyleIfChanged(this->ui_.translationPreviewWidget,
                 "QWidget#translationPreviewWidget { background: rgba(255, "
                 "138, 0, 0.13); border-top: 1px solid rgba(255, 138, 0, "
                 "0.35); }"
@@ -1502,9 +1513,9 @@ void SplitInput::themeChangedEvent()
     }
     else
     {
-        this->ui_.replyLabel->setStyleSheet("color: #ccc");
+        setStyleIfChanged(this->ui_.replyLabel, "color: #ccc");
         // the look of the "While you were away" card
-        this->ui_.raidStatusWidget->setStyleSheet(
+        setStyleIfChanged(this->ui_.raidStatusWidget,
             QStringLiteral(
                 "QWidget#raidStatusWidget { background: #221f2b; border: 0; "
                 "border-left: 3px solid %1; }"
@@ -1515,11 +1526,11 @@ void SplitInput::themeChangedEvent()
                 "QProgressBar#raidStatusProgress::chunk { background-color: "
                 "%1; border: 0; }")
                 .arg(this->theme->accent.name()));
-        this->ui_.nukePreviewLabel->setStyleSheet(
+        setStyleIfChanged(this->ui_.nukePreviewLabel,
             "color: #ffb3b3; background: rgba(90, 20, 20, 0.32);");
         if (this->ui_.translationPreviewWidget != nullptr)
         {
-            this->ui_.translationPreviewWidget->setStyleSheet(
+            setStyleIfChanged(this->ui_.translationPreviewWidget,
                 "QWidget#translationPreviewWidget { background: rgba(120, "
                 "68, 0, 0.78); border-top: 1px solid #ff8a00; }"
                 "QLabel#translationPreviewLabel { color: #ffe7c2; "
@@ -1542,7 +1553,7 @@ void SplitInput::themeChangedEvent()
         const auto accent = this->theme->accent;
         const auto text = this->theme->splits.input.text;
         const auto surface = blend(base, accent, .06);
-        suggestions->setStyleSheet(
+        setStyleIfChanged(suggestions,
             QStringLiteral("QWidget#commandCompletionWidget { background: %1; "
                            "border: 1px solid %2; border-radius: 6px; }")
                 .arg(surface.name(), blend(surface, text, .15).name()));
@@ -1824,6 +1835,39 @@ QString SplitInput::handleSendMessage(const std::vector<QString> &arguments)
     }
 
     QString message = this->currentOutgoingMessageBody();
+    // Consume manual repeat commands before translation, slow mode or IRC.
+    if (const auto input = message.trimmed(); input.startsWith(u'!'))
+    {
+        if (auto *channel = dynamic_cast<TwitchChannel *>(c.get()))
+        {
+            using Result = repeatcommand::InputResult;
+            const auto result = repeatcommand::dispatchInput(
+                *channel, input, [split = QPointer<Split>(this->split_),
+                                  initial = this->split_->getSelectedChannel().get()] {
+                    return split && split->getSelectedChannel().get() == initial;
+                });
+            switch (result)
+            {
+                case Result::Unmatched:
+                    break;
+                case Result::InvalidCount:
+                    channel->addSystemMessage(uiText("Enter a repeat count from 1 to %1.").arg(repeatcommand::MaxMessages));
+                    return "";
+                case Result::Unavailable:
+                    channel->addSystemMessage(uiText("Cannot run this command. Check your account, moderator permissions and command settings."));
+                    return "";
+                case Result::Busy:
+                    channel->addSystemMessage(uiText("Wait for the current batch to finish."));
+                    return "";
+                case Result::Handled:
+                    // Keep input history without reporting a chat send or lifting a restriction.
+                    if (this->prevMsg_.isEmpty() || !this->prevMsg_.endsWith(message))
+                        this->prevMsg_.append(message);
+                    this->postMessageSend({}, arguments);
+                    return "";
+            }
+        }
+    }
     if (c->getType() == Channel::Type::TwitchWhispers &&
         !this->split_->whisperPeer().isEmpty() &&
         !message.trimmed().isEmpty() && !message.startsWith('/') &&
@@ -4865,7 +4909,7 @@ void SplitInput::updateRewardPromptStyle()
                                 base.greenF() + (accent.greenF() - base.greenF()) * weight,
                                 base.blueF() + (accent.blueF() - base.blueF()) * weight).name();
     };
-    this->ui_.channelPointRewardPromptWidget->setStyleSheet(QStringLiteral(
+    setStyleIfChanged(this->ui_.channelPointRewardPromptWidget, QStringLiteral(
         "QWidget#channelPointRewardPromptWidget { background: %1; border: 1px solid %2; border-radius: 7px; }"
         "QLabel, QPushButton { color: %3; background: transparent; border: 0; }"
         "QLabel#channelPointRewardPromptIcon { color: %4; }"

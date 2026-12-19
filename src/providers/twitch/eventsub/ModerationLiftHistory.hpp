@@ -132,7 +132,10 @@ inline void keepWithinBufferedChat(
         chat.push_back({message->serverReceivedTime.toMSecsSinceEpoch(),
                         message->flags.has(MessageFlag::RecentMessage)});
     }
-    std::ranges::sort(chat, {}, &ChatStamp::at);
+    if (!std::ranges::is_sorted(chat, {}, &ChatStamp::at))
+    {
+        std::ranges::sort(chat, {}, &ChatStamp::at);
+    }
 
     // History backfill separately treats a five-minute silence as a possible
     // gap. Keep cache-only rows out of such stretches until chat fills them.
@@ -162,11 +165,20 @@ inline std::vector<QJsonObject> missingRecords(
     const std::vector<QJsonObject> &rows,
     const std::vector<MessagePtr> &snapshot)
 {
+    if (rows.empty())
+    {
+        return {};
+    }
+    QSet<QString> candidateIds;
+    for (const auto &row : rows)
+    {
+        candidateIds.insert(row.value("id").toString());
+    }
     QSet<QString> ids;
     QHash<QString, std::vector<MessagePtr>> punishments;
     for (const auto &message : snapshot)
     {
-        if (!message->id.isEmpty())
+        if (!message->id.isEmpty() && candidateIds.contains(message->id))
             ids.insert(message->id);
         if (message->flags.has(MessageFlag::Timeout) &&
             !message->timeoutUserID.isEmpty())

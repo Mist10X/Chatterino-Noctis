@@ -1,5 +1,7 @@
 #pragma once
 
+#include "providers/twitch/RepeatCommand.hpp"
+
 #include <IrcTagsRef>
 #include <QHash>
 #include <QObject>
@@ -32,6 +34,11 @@ public:
     void observeEvent(TwitchChannel &channel, const eventreply::Event &event);
     pajlada::Signals::NoArgSignal changed;
 private:
+    friend repeatcommand::InputResult repeatcommand::dispatchInput(
+        TwitchChannel &, const QString &, const std::function<bool()> &);
+    repeatcommand::InputResult runRepeat(TwitchChannel &channel,
+        const repeatcommand::Invocation &invocation, const QString &id,
+        const std::function<bool()> &stillOpen);
 #ifdef CHATTERINO_WITH_TESTS
     friend class ModeratorAutoRepliesTestAccess;
     // Only callable by the isolated test fixture, never by production UI,

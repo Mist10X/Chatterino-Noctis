@@ -464,14 +464,8 @@ bool InputHighlighter::takePendingSizes()
 
 void InputHighlighter::highlightEmotes(const QString &text)
 {
-    auto *previous = dynamic_cast<EmoteBlockData *>(this->currentBlockUserData());
-    if (previous)
-    {
-        this->shownEmotes_ -= int(previous->emotes.size());
-    }
-
-    auto *twitch = this->channel.lock().get();
-    auto *kick = this->kickChannel.lock().get();
+    const auto twitch = this->channel.lock();
+    const auto kick = this->kickChannel.lock();
     auto data = std::make_unique<EmoteBlockData>();
     const QFontMetricsF metrics(this->document()->defaultFont());
     const qreal height = std::round(metrics.height() * 1.4);
@@ -512,7 +506,7 @@ void InputHighlighter::highlightEmotes(const QString &text)
         {
             continue;
         }
-        auto emote = findEmote(twitch, kick, match.capturedView());
+        auto emote = findEmote(twitch.get(), kick.get(), match.capturedView());
         if (!emote)
         {
             continue;
@@ -551,14 +545,19 @@ void InputHighlighter::highlightEmotes(const QString &text)
                                 QSizeF(width, height), int(length)});
     }
 
-    this->shownEmotes_ += int(data->emotes.size());
     this->setCurrentBlockUserData(data->emotes.empty() ? nullptr
                                                        : data.release());
 }
 
-void InputHighlighter::paintEmotes(QPainter &painter,
-                                   const QTextEdit &edit) const
+bool InputHighlighter::advanceEmoteAnimation()
 {
+    return this->emotePreview_ && this->nextFrame_.advance();
+}
+
+void InputHighlighter::paintEmotes(QPainter &painter,
+                                   const QTextEdit &edit)
+{
+    this->nextFrame_.reset();
     auto *document = this->document();
     if (!document || !this->emotePreview_)
     {
@@ -636,7 +635,7 @@ void InputHighlighter::paintEmotes(QPainter &painter,
                     break;
                 }
             }
-            if (!imageSlot.isValid())
+            if (!imageSlot.intersects(edit.viewport()->rect()))
             {
                 continue;
             }
@@ -644,6 +643,10 @@ void InputHighlighter::paintEmotes(QPainter &painter,
             const auto &image = shown.emote->images.getImageOrLoaded(scale);
             if (auto pixmap = image->pixmapOrLoad())
             {
+                if (image->animated())
+                {
+                    this->nextFrame_.include(image->ticksUntilFrameChange());
+                }
                 const auto box = QSizeF(pixmap->size()).scaled(
                     shown.size.boundedTo(imageSlot.size()), Qt::KeepAspectRatio);
                 painter.save();
@@ -668,11 +671,6 @@ void InputHighlighter::highlightBlock(const QString &text)
     }
     else if (this->currentBlockUserData())
     {
-        this->shownEmotes_ -= int(
-            dynamic_cast<EmoteBlockData *>(this->currentBlockUserData())
-                ? dynamic_cast<EmoteBlockData *>(this->currentBlockUserData())
-                      ->emotes.size()
-                : 0);
         this->setCurrentBlockUserData(nullptr);
     }
 

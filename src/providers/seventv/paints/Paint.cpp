@@ -15,6 +15,7 @@
 #include <QPainter>
 
 #include <algorithm>
+#include <optional>
 
 namespace chatterino {
 
@@ -125,6 +126,7 @@ struct GlyphMaskKey {
     float dpr;
     qreal fontDpi;
     bool centerVertically;
+    bool enhanceCardName;
 
     bool operator==(const GlyphMaskKey &) const = default;
 };
@@ -133,7 +135,7 @@ size_t qHash(const GlyphMaskKey &key, size_t seed = 0) noexcept
 {
     return qHashMulti(seed, key.text, key.font, key.width, key.height,
                       key.drawHeight, key.pad, key.dpr, key.fontDpi,
-                      key.centerVertically);
+                      key.centerVertically, key.enhanceCardName);
 }
 
 struct GlyphMask {
@@ -150,9 +152,13 @@ GlyphMask rasterizeGlyphMask(const GlyphMaskKey &key)
     // Render a grayscale glyph mask on a transparent raster image first.
     // Windows' subpixel text rasterization assumes an opaque backing surface;
     // its RGB coverage must not become the alpha source for the glow.
-    QImage glyphImage((canvasSize * key.dpr).toSize(),
-                      QImage::Format_ARGB32_Premultiplied);
-    glyphImage.setDevicePixelRatio(key.dpr);
+    const auto nativeSize = (canvasSize * key.dpr).toSize();
+    // Supersample only the mask, once per name/font/scale. Bound the
+    // temporary 4x raster to 8 MiB even for unusually large custom fonts.
+    const auto pixels = qint64(nativeSize.width()) * nativeSize.height();
+    const int samples = key.enhanceCardName && pixels <= 128 * 1024 ? 4 : 1;
+    QImage glyphImage(nativeSize * samples, QImage::Format_ARGB32_Premultiplied);
+    glyphImage.setDevicePixelRatio(key.dpr * samples);
     glyphImage.fill(Qt::transparent);
 
     QPainter pixmapPainter(&glyphImage);
@@ -186,8 +192,20 @@ GlyphMask rasterizeGlyphMask(const GlyphMaskKey &key)
 
     if (key.centerVertically)
     {
-        pixmapPainter.drawText(nametagBoundingRect, nametagText,
-                               QTextOption(Qt::AlignLeft | Qt::AlignVCenter));
+        const QTextOption align(Qt::AlignLeft | Qt::AlignVCenter);
+        pixmapPainter.drawText(nametagBoundingRect, nametagText, align);
+        if (samples > 1)
+        {
+            // Extend coverage by one sample (1/4 of a physical pixel)
+            // without changing font metrics, kerning or the paint rectangle.
+            const qreal step = 1.0 / glyphImage.devicePixelRatio();
+            for (const auto offset : {QPointF(step, 0), QPointF(-step, 0),
+                                      QPointF(0, step), QPointF(0, -step)})
+            {
+                pixmapPainter.drawText(nametagBoundingRect.translated(offset),
+                                       nametagText, align);
+            }
+        }
     }
     else
     {
@@ -196,6 +214,12 @@ GlyphMask rasterizeGlyphMask(const GlyphMaskKey &key)
                                nametagText);
     }
     pixmapPainter.end();
+    if (samples > 1)
+    {
+        glyphImage = glyphImage.scaled(nativeSize, Qt::IgnoreAspectRatio,
+                                       Qt::SmoothTransformation);
+        glyphImage.setDevicePixelRatio(key.dpr);
+    }
     // Grayscale coverage is visually thinner than native Windows LCD
     // text. Recover a little edge contrast without dilating the glyph or
     // making transparent pixels contribute to the paint or its glow.
@@ -214,7 +238,7 @@ GlyphMask rasterizeGlyphMask(const GlyphMaskKey &key)
 
 GlyphMask maskForPaint(const GlyphMaskKey &key, bool animated)
 {
-    if (!animated)
+    if (!animated && !key.enhanceCardName)
     {
         return rasterizeGlyphMask(key);
     }
@@ -236,6 +260,46 @@ GlyphMask maskForPaint(const GlyphMaskKey &key, bool animated)
         cache.insert(key, new GlyphMask(mask), static_cast<qsizetype>(bytes));
     }
     return mask;
+}
+
+// The cached mask already identifies text, font, DPI, size and padding. Use
+// Qt's content keys rather than holding images, messages or paint objects
+// alive. A different frame or rebuilt mask gets a new key automatically.
+struct PaintFrameKey {
+    qint64 mask;
+    qint64 texture;
+    bool operator==(const PaintFrameKey &) const = default;
+};
+
+size_t qHash(const PaintFrameKey &key, size_t seed = 0) noexcept
+{
+    return qHashMulti(seed, key.mask, key.texture);
+}
+
+struct PaintFrameStyle {
+    QTransform transform;
+    QColor colon;
+    std::optional<QRectF> clip;
+    float scale;
+    bool dark;
+    bool shadows;
+    bool operator==(const PaintFrameStyle &) const = default;
+};
+
+struct PaintFrame {
+    PaintFrameStyle style;
+    std::vector<PaintDropShadow> shadows;
+    QPixmap pixmap;
+};
+
+QCache<PaintFrameKey, PaintFrame> &paintFrames()
+{
+    static QCache<PaintFrameKey, PaintFrame> frames(6 * 1024 * 1024);
+    [[maybe_unused]] static const auto connection =
+        QObject::connect(qGuiApp, &QGuiApplication::aboutToQuit, qGuiApp, [] {
+            frames.clear();
+        });
+    return frames;
 }
 
 }  // namespace
@@ -280,11 +344,42 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
 
     const QSizeF canvasSize(drawSize.width() + 2 * pad,
                             drawSize.height() + 2 * pad);
+    // Only the compact card name supplies the label's shadow clip. The
+    // chat renderer and paint previews keep their original native masks.
+#ifdef Q_OS_WIN
+    const bool enhanceCardName = centerVertically && shadowClip != nullptr;
+#else
+    constexpr bool enhanceCardName = false;
+#endif
     GlyphMaskKey key{text, font, size.width(), size.height(), drawSize.height(),
-                     pad, dpr, QFontMetricsF(font).fontDpi(), centerVertically};
-    auto mask = maskForPaint(key, this->animated());
+                     pad, dpr, QFontMetricsF(font).fontDpi(), centerVertically,
+                     enhanceCardName};
+    const bool animated = this->animated();
+    auto mask = maskForPaint(key, animated);
     const auto &nametagBoundingRect = mask.textBounds;
     const QBrush brush = this->asBrush(userColor, nametagBoundingRect);
+    const auto *theme = getApp()->getThemes();
+    const bool dark = !theme->isLightTheme();
+    const bool shadows = !this->getDropShadows().empty() &&
+                         getSettings()->displaySevenTVPaintShadows;
+    const auto colon =
+        text.endsWith(':') ? theme->messages.textColors.regular : QColor{};
+    std::optional<PaintFrameKey> frameKey;
+    std::optional<PaintFrameStyle> style;
+    if (animated && brush.style() == Qt::TexturePattern && !mask.image.isNull())
+    {
+        frameKey.emplace(mask.image.cacheKey(), brush.texture().cacheKey());
+        style.emplace(brush.transform(), colon,
+                      shadowClip ? std::optional(*shadowClip) : std::nullopt,
+                      scale, dark, shadows);
+        const auto *hit = paintFrames().object(*frameKey);
+        if (hit && hit->style == *style &&
+            (!shadows || hit->shadows == this->getDropShadows()))
+        {
+            return hit->pixmap;
+        }
+    }
+
     auto glyphImage = std::move(mask.image);
     QPainter pixmapPainter;
     pixmapPainter.begin(&glyphImage);
@@ -295,15 +390,14 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
     pixmapPainter.fillRect(QRectF(-pad, -pad, canvasSize.width(),
                                  canvasSize.height()), brush);
     pixmapPainter.end();
-    if (!getApp()->getThemes()->isLightTheme())
+    if (dark)
     {
         brightenPaint(glyphImage);
     }
     QPixmap pixmap = QPixmap::fromImage(std::move(glyphImage));
     pixmap.setDevicePixelRatio(dpr);
 
-    if (!this->getDropShadows().empty() &&
-        getSettings()->displaySevenTVPaintShadows)
+    if (shadows)
     {
         const QPixmap foreground = shadowClip ? pixmap : QPixmap{};
         QPixmap outMap((canvasSize * dpr).toSize());
@@ -338,13 +432,12 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
 
     if (text.endsWith(':'))
     {
-        auto colonColor = getApp()->getThemes()->messages.textColors.regular;
         const auto baseline = textBaseline(font, nametagBoundingRect);
 
         pixmapPainter.begin(&pixmap);
         pixmapPainter.translate(pad, pad);
 
-        pixmapPainter.setPen(QPen(colonColor));
+        pixmapPainter.setPen(QPen(colon));
         pixmapPainter.setFont(font);
 
         pixmapPainter.drawText(QPointF(nametagBoundingRect.right(), baseline),
@@ -352,6 +445,19 @@ QPixmap Paint::getPixmap(const QString &text, const QFont &font,
         pixmapPainter.end();
     }
 
+    if (frameKey && !pixmap.isNull())
+    {
+        auto &frames = paintFrames();
+        const auto &effects = this->getDropShadows();
+        const auto bytes =
+            static_cast<size_t>(pixmap.width()) * pixmap.height() * 4 +
+            sizeof(PaintFrame) + effects.size() * sizeof(PaintDropShadow) + 128;
+        if (bytes <= static_cast<size_t>(frames.maxCost()))
+        {
+            frames.insert(*frameKey, new PaintFrame{*style, effects, pixmap},
+                          static_cast<qsizetype>(bytes));
+        }
+    }
     return pixmap;
 }
 

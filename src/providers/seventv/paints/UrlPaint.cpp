@@ -15,6 +15,11 @@ UrlPaint::UrlPaint(QString name, QString id, ImagePtr image,
 {
 }
 
+unsigned UrlPaint::ticksUntilFrameChange() const
+{
+    return this->image_->ticksUntilFrameChange();
+}
+
 bool UrlPaint::animated() const
 {
     return image_->animated();

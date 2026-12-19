@@ -96,7 +96,7 @@ bool hasDeleteActionForMessage(Channel *channel, const QString &messageID)
         return false;
     }
 
-    const auto messages = channel->getMessageSnapshot();
+    const auto messages = channel->getModerationSnapshot();
     return std::any_of(messages.cbegin(), messages.cend(), [&](const auto &m) {
         return deleteActionTargetsMessage(m, messageID);
     });
@@ -487,6 +487,18 @@ MessagePtr parseNoticeMessage(Communi::IrcNoticeMessage *message)
                              calculateMessageTime(message).time());
 }
 
+// Twitch sends this separately from the subscription gift. Match only
+// service text, never an ordinary chat message or a subscriber's comment.
+bool isGiftDropsProgress(const QString &text)
+{
+    if (!text.contains(u"drops"_s, Qt::CaseInsensitive))
+        return false;
+    static const QRegularExpression progress(
+        uR"(^.+['’]s gift gave drops progress to [0-9][0-9,]* users?[!.]?$)"_s,
+        QRegularExpression::CaseInsensitiveOption);
+    return progress.match(parseTagString(text).trimmed()).hasMatch();
+}
+
 bool isWarningAcknowledgeNotice(const QString &text)
 {
     return text.startsWith(
@@ -536,6 +548,8 @@ void IrcMessageHandler::parseMessageInto(Communi::IrcMessage *message,
     if (command == u"NOTICE"_s)
     {
         auto *notice = dynamic_cast<Communi::IrcNoticeMessage *>(message);
+        if (notice && isGiftDropsProgress(notice->content()))
+            return;
         if (isRaidCanceledNotice(notice))
         {
             if (channel != nullptr)
@@ -1063,6 +1077,9 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
     auto tags = message->tags();
     auto parameters = message->parameters();
 
+    if (isGiftDropsProgress(tags.getOrEmpty("system-msg")))
+        return;
+
     QString msgType = tags.getOrEmpty("msg-id");
     bool mirrored = msgType == "sharedchatnotice";
     if (mirrored)
@@ -1336,6 +1353,8 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
 
 void IrcMessageHandler::handleNoticeMessage(Communi::IrcNoticeMessage *message)
 {
+    if (isGiftDropsProgress(message->content()))
+        return;
     auto msg = parseNoticeMessage(message);
     const auto isRaidCancelNotice =
         isRaidCanceledNotice(message) ||

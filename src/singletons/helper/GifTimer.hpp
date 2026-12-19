@@ -4,8 +4,10 @@
 
 #pragma once
 
-#include <pajlada/signals/signal.hpp>
 #include <QTimer>
+
+#include <cassert>
+#include <memory>
 
 namespace chatterino {
 
@@ -16,10 +18,21 @@ class GIFTimer
 public:
     void initialize();
 
-    pajlada::Signals::NoArgSignal signal;
-    long unsigned position()
+    void advance()
     {
-        return this->position_;
+        *this->clock_ += GIF_FRAME_LENGTH;
+    }
+
+    long unsigned position() const
+    {
+        return static_cast<long unsigned>(*this->clock_);
+    }
+
+    // Images can outlive the controller at shutdown. They retain only the
+    // clock value, never the timer or a callback into a destroyed object.
+    std::shared_ptr<const quint64> clock() const
+    {
+        return this->clock_;
     }
 
     void registerOpenOverlayWindow()
@@ -35,7 +48,7 @@ public:
 
 private:
     QTimer timer;
-    long unsigned position_{};
+    std::shared_ptr<quint64> clock_ = std::make_shared<quint64>(0);
     size_t openOverlayWindows_ = 0;
 };
 

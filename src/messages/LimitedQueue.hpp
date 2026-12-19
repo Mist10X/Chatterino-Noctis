@@ -17,13 +17,16 @@
 
 namespace chatterino {
 
-template <typename T>
+// An optional stored row can keep lightweight search keys beside T. It must
+// be constructible from T and readable as a const T &. Moving a row moves
+// its keys too, including on replacement, wraparound and capacity changes.
+template <typename T, typename Row = T>
 class LimitedQueue
 {
 public:
     LimitedQueue(size_t limit = 1000)
         : limit_(limit == 0 ? std::numeric_limits<size_t>::max() : limit)
-        , buffer_(limit == 0 ? 1000 : limit)
+        , buffer_(std::min<size_t>(1000, this->limit_))
     {
     }
 
@@ -127,7 +130,8 @@ public:
     {
         std::unique_lock lock(this->mutex_);
         this->limit_ = limit == 0 ? std::numeric_limits<size_t>::max() : limit;
-        this->buffer_.rset_capacity(limit == 0 ? std::max(size_t(1000), this->buffer_.size()) : limit);
+        this->buffer_.rset_capacity(std::min(
+            this->limit_, std::max(size_t(1000), this->buffer_.size())));
     }
 
     /// Modifiers
@@ -212,6 +216,55 @@ public:
         this->buffer_.clear();
         this->buffer_.insert(this->buffer_.end(), replacement.end() - keep,
                              replacement.end());
+        return true;
+    }
+
+    // Plan ordered insertions against one stable sequence. The callback
+    // sees const rows under the lock and must not emit signals or re-enter
+    // the queue. Returning false leaves the queue untouched.
+    using Insertions = std::vector<std::pair<size_t, T>>;
+    bool insertBatch(auto &&plan)
+    {
+        std::unique_lock lock(this->mutex_);
+        Insertions added;
+        if (!plan(std::as_const(this->buffer_), added))
+        {
+            return false;
+        }
+        if (added.empty())
+        {
+            return true;
+        }
+
+        const auto n = this->buffer_.size();
+        if (added.front().first == n)
+        {
+            this->reserveFor(added.size());
+            for (const auto &item : added)
+            {
+                this->buffer_.push_back(item.second);
+            }
+            return true;
+        }
+
+        // Move retained entries once, without rehashing or copying the
+        // pointed-to objects. A bounded ring keeps the newest rows.
+        boost::circular_buffer<Row> merged(this->capacityFor(added.size()));
+        size_t old = 0;
+        for (auto &[position, item] : added)
+        {
+            assert(old <= position && position <= n);
+            while (old < position)
+            {
+                merged.push_back(std::move(this->buffer_[old++]));
+            }
+            merged.push_back(std::move(item));
+        }
+        while (old < n)
+        {
+            merged.push_back(std::move(this->buffer_[old++]));
+        }
+        this->buffer_.swap(merged);
         return true;
     }
 
@@ -434,6 +487,33 @@ public:
         };
     }
 
+    // Inspect existing rows without copying the queue. Do not retain row
+    // references or call back into this queue from the visitor.
+    void visitRows(auto &&visit) const
+    {
+        std::shared_lock lock(this->mutex_);
+        for (const auto &row : this->buffer_)
+        {
+            visit(row);
+        }
+    }
+
+    // Include every matching older row and an unfiltered tail. The tail
+    // keeps its original order, including rows that also match the filter.
+    [[nodiscard]] std::vector<T> matchingAndTail(size_t tail,
+                                                 auto &&matches) const
+    {
+        std::shared_lock lock(this->mutex_);
+        std::vector<T> result;
+        tail = std::min(tail, this->buffer_.size());
+        result.reserve(tail);
+        const auto first = this->buffer_.end() - tail;
+        std::copy_if(this->buffer_.begin(), first, std::back_inserter(result),
+                     std::forward<decltype(matches)>(matches));
+        result.insert(result.end(), first, this->buffer_.end());
+        return result;
+    }
+
     // Actions
 
     /**
@@ -519,17 +599,27 @@ public:
 private:
     mutable std::shared_mutex mutex_;
 
+    size_t capacityFor(size_t count) const
+    {
+        const auto capacity = this->buffer_.capacity();
+        const auto needed =
+            std::min(this->limit_, this->buffer_.size() + count);
+        return needed <= capacity
+                   ? capacity
+                   : std::max(needed, std::min(this->limit_, capacity * 2));
+    }
+
     void reserveFor(size_t count)
     {
-        const auto needed = std::min(this->limit_, this->buffer_.size() + count);
-        if (needed > this->buffer_.capacity())
+        const auto capacity = this->capacityFor(count);
+        if (capacity > this->buffer_.capacity())
         {
-            this->buffer_.set_capacity(std::max(needed, std::min(this->limit_, this->buffer_.capacity() * 2)));
+            this->buffer_.set_capacity(capacity);
         }
     }
 
     size_t limit_;
-    boost::circular_buffer<T> buffer_;
+    boost::circular_buffer<Row> buffer_;
 };
 
 }  // namespace chatterino

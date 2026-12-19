@@ -18,11 +18,59 @@
 
 #include <QRegularExpression>
 
+#include <algorithm>
+#include <bitset>
 #include <cassert>
+#include <limits>
+#include <unordered_set>
 
 namespace {
 
 constexpr uint8_t MAX_RECURSION = 64;
+
+uint32_t lookupHash(QStringView value)
+{
+    return static_cast<uint32_t>(qHash(value));
+}
+
+constexpr size_t USER_TAG_COUNT = 1U << 15;
+
+uint16_t lookupUserTag(QStringView id)
+{
+    return static_cast<uint16_t>(lookupHash(id) % USER_TAG_COUNT);
+}
+
+uint16_t lookupAuthorHash(QStringView value)
+{
+    return static_cast<uint16_t>(lookupHash(value));
+}
+
+// A short history page should not require indexing all the IDs in a long
+// chat. The bit field is only a negative filter; hits require an exact ID.
+struct PageIDs {
+    explicit PageIDs(std::span<const chatterino::MessagePtr> page)
+    {
+        this->ids.reserve(page.size());
+        for (const auto &msg : page)
+        {
+            if (!msg->id.isEmpty())
+            {
+                this->ids.insert(msg->id);
+                this->candidates.set(lookupHash(msg->id) %
+                                     this->candidates.size());
+            }
+        }
+    }
+
+    bool possible(uint32_t hash) const
+    {
+        return !this->ids.empty() &&
+               this->candidates[hash % this->candidates.size()];
+    }
+
+    std::unordered_set<QString> ids;
+    std::bitset<8192> candidates;
+};
 
 struct RecursionGuard {
     constexpr RecursionGuard(uint8_t *count) noexcept
@@ -46,6 +94,20 @@ struct RecursionGuard {
 }  // namespace
 
 namespace chatterino {
+
+Channel::HistoryRow::HistoryRow(const MessagePtr &msg)
+    : message(msg)
+    , idHash(lookupHash(msg->id))
+    , authorHash(lookupAuthorHash(msg->loginName))
+    , userTag(lookupUserTag(msg->userID))
+    , moderationCandidate(msg->flags.has(MessageFlag::ModerationAction) ||
+                          !msg->timeoutUserID.isEmpty() ||
+                          !msg->timeoutUser.isEmpty())
+    , timeMs(msg->serverReceivedTime.isValid()
+                 ? msg->serverReceivedTime.toMSecsSinceEpoch()
+                 : std::numeric_limits<qint64>::min())
+{
+}
 
 //
 // Channel
@@ -158,9 +220,96 @@ std::vector<MessagePtr> Channel::getMessageSnapshot(size_t nItems) const
     return this->messages_.lastN(nItems);
 }
 
+std::vector<Channel::IndexedMessage> Channel::userMessageCandidates(
+    const QSet<QString> &users) const
+{
+    // One small filter per request. Keep the queue lock free of QString
+    // comparisons, badge providers and callbacks into the channel.
+    std::bitset<USER_TAG_COUNT> tags;
+    for (const auto &user : users)
+    {
+        tags.set(lookupUserTag(user));
+    }
+    const bool all = users.isEmpty();
+    std::vector<IndexedMessage> matches;
+    if (all)
+    {
+        matches.reserve(this->countMessages());
+    }
+    size_t index = 0;
+    this->messages_.visitRows([&](const HistoryRow &row) {
+        if (all || tags[row.userTag])
+        {
+            matches.emplace_back(index, row.message);
+        }
+        ++index;
+    });
+    return matches;
+}
+
+std::vector<MessagePtr> Channel::getModerationSnapshot() const
+{
+    return this->messages_.matchingAndTail(0, [](const HistoryRow &row) {
+        return row.moderationCandidate &&
+               (row.message->flags.has(MessageFlag::ModerationAction) ||
+                !row.message->timeoutUserID.isEmpty());
+    });
+}
+
+std::vector<MessagePtr> Channel::getUserHistory(
+    const QString &userId, HistorySelection selection) const
+{
+    if (userId.isEmpty())
+    {
+        return this->getMessageSnapshot();
+    }
+    const auto tag = lookupUserTag(userId);
+    return this->messages_.matchingAndTail(0, [&](const HistoryRow &row) {
+        if (row.userTag == tag && row.message->userID == userId)
+        {
+            return true;
+        }
+        // Older moderation notices may carry only the target login.
+        return selection == HistorySelection::UserCard &&
+               row.moderationCandidate && !row.message->timeoutUser.isEmpty() &&
+               (row.message->timeoutUserID.isEmpty() ||
+                row.message->timeoutUserID == userId);
+    });
+}
+
+Channel::HistoryPage Channel::filterHistoryPage(
+    std::span<const MessagePtr> messages) const
+{
+    HistoryPage page;
+    if (messages.empty())
+    {
+        return page;
+    }
+    PageIDs pending(messages);
+    this->messages_.visitRows([&](const HistoryRow &row) {
+        if (!page.hasChat && !row.message->flags.has(MessageFlag::System))
+        {
+            page.hasChat = true;
+        }
+        if (pending.possible(row.idHash))
+        {
+            pending.ids.erase(row.message->id);
+        }
+    });
+    page.unseen.reserve(pending.ids.size());
+    for (const auto &message : messages)
+    {
+        if (pending.ids.erase(message->id))
+        {
+            page.unseen.push_back(message);
+        }
+    }
+    return page;
+}
+
 std::vector<MessagePtrMut> Channel::getMessageSnapshotMut(size_t nItems) const
 {
-    return this->messages_.lastNBy<MessagePtrMut>(nItems, [](const auto &msg) {
+    return this->messages_.lastNBy<MessagePtrMut>(nItems, [](const MessagePtr &msg) {
         return std::const_pointer_cast<Message>(msg);
     });
 }
@@ -240,8 +389,16 @@ void Channel::addSystemMessage(const QString &contents)
 
 void Channel::addOrReplaceTimeout(MessagePtr message, const QDateTime &now)
 {
+    // Stacking examines the last 20 rows; disabling old messages needs
+    // only the rows of this author. Keep the two sets in chronological order.
+    const auto author = lookupAuthorHash(message->timeoutUser);
+    auto snapshot =
+        this->messages_.matchingAndTail(20, [&](const HistoryRow &row) {
+            return row.authorHash == author &&
+                   row.message->loginName == message->timeoutUser;
+        });
     addOrReplaceChannelTimeout(
-        this->getMessageSnapshot(), std::move(message), now,
+        snapshot, std::move(message), now,
         [this](auto /*idx*/, auto msg, auto replacement) {
             this->replaceMessage(msg, replacement);
         },
@@ -265,16 +422,14 @@ void Channel::addOrReplaceClearChat(MessagePtr message, const QDateTime &now)
 
 void Channel::disableAllMessages()
 {
-    for (const auto &message : this->getMessageSnapshot())
-    {
-        if (message->flags.hasAny({MessageFlag::System, MessageFlag::Timeout,
-                                   MessageFlag::Whisper}))
+    this->messages_.visitRows([](const HistoryRow &row) {
+        if (!row.message->flags.hasAny({MessageFlag::System,
+                                        MessageFlag::Timeout,
+                                        MessageFlag::Whisper}))
         {
-            continue;
+            row.message->flags.set(MessageFlag::Disabled);
         }
-
-        message->flags.set(MessageFlag::Disabled);
-    }
+    });
 }
 
 void Channel::addMessagesAtStart(const std::vector<MessagePtr> &_messages)
@@ -309,121 +464,141 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
         msg->freeze();
     }
 
-    auto snapshot = this->getMessageSnapshot();
-    if (snapshot.size() == 0)
-    {
-        // There are no messages in this channel yet so we can just insert them
-        // at the front in order
-        std::unordered_set<QString> seen;
-        std::vector<MessagePtr> unique;
-        unique.reserve(messages.size());
-        for (const auto &message : messages)
-            if (message->id.isEmpty() || seen.insert(message->id).second)
-                unique.push_back(message);
-        this->messages_.pushFront(unique);
-        this->filledInMessages.invoke(unique);
-        return;
-    }
-
     const auto persistedModeration = [](const MessagePtr &msg) {
         return msg->id.startsWith(QStringLiteral("eventsub-lift:")) ||
                msg->id.startsWith(QStringLiteral("eventsub-action:")) ||
                msg->id.startsWith(QStringLiteral("twitch-modlog:"));
     };
-    // Pages are usually much smaller than the channel. Only index their IDs.
-    std::unordered_set<QString> missingIds;
-    missingIds.reserve(messages.size());
-    for (const auto &msg : messages)
-    {
-        if (!msg->id.isEmpty())
-        {
-            missingIds.insert(msg->id);
-        }
-    }
-    const QDateTime *newestTime = nullptr;
-    size_t tailOccurrences = 0;
-    for (const auto &msg : snapshot)
-    {
-        tailOccurrences += msg == snapshot.back();
-        const auto &time = msg->serverReceivedTime;
-        if (time.isValid() && (!newestTime || time > *newestTime))
-        {
-            newestTime = &time;
-        }
-        // Persisted EventSub moderation notices have real, stable IDs even
-        // though they are presented as system messages.
-        if (!missingIds.empty() && !msg->id.isEmpty() &&
-            (!msg->flags.has(MessageFlag::System) || persistedModeration(msg)))
-        {
-            missingIds.erase(msg->id);
-        }
-    }
+    const auto tracked = [&](const MessagePtr &msg) {
+        return !msg->flags.has(MessageFlag::System) || persistedModeration(msg);
+    };
+    const auto anchor = [&](const MessagePtr &msg, bool moderation) {
+        return tracked(msg) ||
+               (moderation && (msg->channelNotice ==
+                                   Message::ChannelNotice::ChatDateDivider ||
+                               (msg->flags.has(MessageFlag::ModerationAction) &&
+                                msg->flags.hasAny(MessageFlag::Timeout,
+                                                  MessageFlag::Untimeout))));
+    };
 
+    PageIDs pending(messages);
     std::vector<MessagePtr> missing;
     missing.reserve(messages.size());
-    bool appendAtEnd = tailOccurrences == 1;
-    for (const auto &msg : messages)
-    {
-        if (!msg->id.isEmpty() && missingIds.erase(msg->id) == 0)
+    const bool inserted = this->messages_.insertBatch([&](const auto &rows,
+                                                          auto &added) {
+        size_t tailOccurrences = 0;
+        for (const auto &row : rows)
         {
-            continue;
-        }
-        missing.push_back(msg);
-        // An ID-less or untracked system row can share an existing pointer.
-        // Keep the original anchor-by-anchor semantics for those rows.
-        appendAtEnd = appendAtEnd && !msg->id.isEmpty() &&
-                      (!msg->flags.has(MessageFlag::System) || persistedModeration(msg)) &&
-                      msg->serverReceivedTime.isValid() &&
-                      (!newestTime || msg->serverReceivedTime >= *newestTime);
-    }
-    if (missing.empty())
-    {
-        return;
-    }
-    if (appendAtEnd && this->messages_.pushBackIfLast(snapshot.back(), missing))
-    {
-        this->filledInMessages.invoke(missing);
-        return;
-    }
-
-    // Common replay pages contain chronological ordinary messages. Consume
-    // the existing rows once, keeping system notices in their original slots
-    // and preserving the order of equal timestamps. A changed queue or a
-    // page with special anchors uses the per-anchor insertion path below.
-    const bool orderedPage =
-        tailOccurrences == 1 &&
-        std::ranges::all_of(missing, [&](const auto &msg) {
-            return !msg->id.isEmpty() && msg->serverReceivedTime.isValid() &&
-                   !msg->flags.has(MessageFlag::System) && !persistedModeration(msg);
-        }) &&
-        std::ranges::is_sorted(missing, {}, [](const auto &msg) {
-            return msg->serverReceivedTime;
-        });
-    if (orderedPage)
-    {
-        std::vector<MessagePtr> merged;
-        merged.reserve(snapshot.size() + missing.size());
-        auto incoming = missing.begin();
-        for (const auto &existing : snapshot)
-        {
-            if (existing->serverReceivedTime.isValid() &&
-                (!existing->flags.has(MessageFlag::System) ||
-                 persistedModeration(existing)))
+            tailOccurrences += row.message == rows.back().message;
+            if (pending.possible(row.idHash) && tracked(row.message))
             {
-                while (incoming != missing.end() &&
-                       (*incoming)->serverReceivedTime < existing->serverReceivedTime)
-                {
-                    merged.push_back(*incoming++);
-                }
+                pending.ids.erase(row.message->id);
             }
-            merged.push_back(existing);
         }
-        merged.insert(merged.end(), incoming, missing.end());
-        if (this->messages_.replaceIfUnchanged(snapshot, merged))
+        for (const auto &msg : messages)
+        {
+            if (msg->id.isEmpty() || pending.ids.erase(msg->id) != 0)
+            {
+                missing.push_back(msg);
+            }
+        }
+        if (missing.empty())
+        {
+            return true;
+        }
+        if (rows.empty())
+        {
+            // The ring retains the end of a first page larger than its limit.
+            for (const auto &message : missing)
+            {
+                added.emplace_back(0, message);
+            }
+            return true;
+        }
+
+        // The pointer-based fallback is needed only for ambiguous anchors.
+        // A date separator or a fresh system row without a stable ID is
+        // otherwise safe to merge in the same pass as the surrounding chat.
+        if (tailOccurrences != 1)
+        {
+            return false;
+        }
+        std::unordered_set<const Message *> untracked;
+        for (const auto &msg : missing)
+        {
+            if (!msg->serverReceivedTime.isValid())
+            {
+                return false;
+            }
+            if ((msg->id.isEmpty() || !tracked(msg)) &&
+                !untracked.insert(msg.get()).second)
+            {
+                return false;
+            }
+        }
+        if (!untracked.empty() &&
+            std::ranges::any_of(rows, [&](const auto &row) {
+                return untracked.contains(row.message.get());
+            }))
+        {
+            return false;
+        }
+
+        // Each type of row has its own cursor. Replayed bans and unbans
+        // must also stop at date dividers and local moderation notices.
+        // Equal times retain arrival order even if old rows are unordered.
+        // Find anchors in chronological order, but preserve page order
+        // for all rows targeting the same anchor, including unsorted pages.
+        std::vector<std::pair<qint64, size_t>> times;
+        times.reserve(missing.size());
+        for (size_t i = 0; i < missing.size(); ++i)
+        {
+            times.emplace_back(
+                missing[i]->serverReceivedTime.toMSecsSinceEpoch(), i);
+        }
+        if (!std::is_sorted(times.begin(), times.end()))
+        {
+            std::sort(times.begin(), times.end());
+        }
+        added.resize(missing.size());
+        size_t chat = 0;
+        size_t moderation = 0;
+        for (const auto &[time, index] : times)
+        {
+            const auto &msg = missing[index];
+            const bool notice = persistedModeration(msg);
+            auto &pos = notice ? moderation : chat;
+            while (pos < rows.size() && (rows[pos].timeMs <= time ||
+                                         !anchor(rows[pos].message, notice)))
+            {
+                ++pos;
+            }
+            added[index] = {pos, msg};
+        }
+        const auto earlier = [](const auto &a, const auto &b) {
+            return a.first < b.first;
+        };
+        if (!std::is_sorted(added.begin(), added.end(), earlier))
+        {
+            std::stable_sort(added.begin(), added.end(), earlier);
+        }
+        return true;
+    });
+
+    if (inserted)
+    {
+        if (!missing.empty())
         {
             this->filledInMessages.invoke(missing);
-            return;
         }
+        return;
+    }
+    auto snapshot = this->getMessageSnapshot();
+    if (snapshot.empty())
+    {
+        this->messages_.pushFront(missing);
+        this->filledInMessages.invoke(missing);
+        return;
     }
 
     // Keep track of the last message in the channel. We need this value
@@ -436,14 +611,7 @@ void Channel::fillInMissingMessages(const std::vector<MessagePtr> &messages)
         bool insertedFlag = false;
         for (const auto &snapshotMsg : snapshot)
         {
-            const auto notice = snapshotMsg->channelNotice;
-            const bool chronologicalNotice =
-                notice == Message::ChannelNotice::ChatDateDivider ||
-                (snapshotMsg->flags.has(MessageFlag::ModerationAction) &&
-                 snapshotMsg->flags.hasAny(MessageFlag::Timeout, MessageFlag::Untimeout));
-            if (snapshotMsg->flags.has(MessageFlag::System) &&
-                !persistedModeration(snapshotMsg) &&
-                !(persistedModeration(msg) && chronologicalNotice))
+            if (!anchor(snapshotMsg, persistedModeration(msg)))
             {
                 continue;
             }
@@ -576,17 +744,12 @@ MessagePtr Channel::findMessageByID(QStringView messageID)
         return nullptr;
     }
 
-    MessagePtr res;
-
-    if (auto msg = this->messages_.rfind([messageID](const MessagePtr &msg) {
-            return msg->id == messageID;
-        });
-        msg)
-    {
-        res = *msg;
-    }
-
-    return res;
+    const auto hash = lookupHash(messageID);
+    return this->messages_
+        .rfind([&](const HistoryRow &row) {
+            return row.idHash == hash && row.message->id == messageID;
+        })
+        .value_or(nullptr);
 }
 
 void Channel::applySimilarityFilters(const MessagePtr &message) const

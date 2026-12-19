@@ -688,10 +688,9 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
     }
 }
 
-MessagePaintResult MessageLayout::paint(const MessagePaintContext &ctx)
+void MessageLayout::paint(const MessagePaintContext &ctx,
+                          AnimationRegions *animations)
 {
-    MessagePaintResult result;
-
     QPixmap *pixmap = this->ensureBuffer(ctx.painter, ctx.canvasWidth,
                                          ctx.messageColors.hasTransparency);
 
@@ -706,8 +705,8 @@ MessagePaintResult MessageLayout::paint(const MessagePaintContext &ctx)
 
     ctx.painter.drawPixmap(QPoint{0, ctx.y}, *pixmap);
 
-    result.animatedRegion = this->container_.paintAnimatedElements(
-        ctx.painter, ctx.y, ctx.isCollapsed);
+    this->container_.paintAnimatedElements(ctx.painter, ctx.y, ctx.isCollapsed,
+                                           animations);
 
     if (this->message_->flags.has(MessageFlag::Disabled))
     {
@@ -795,8 +794,6 @@ MessagePaintResult MessageLayout::paint(const MessagePaintContext &ctx)
     }
 
     this->bufferValid_ = true;
-
-    return result;
 }
 
 QPixmap *MessageLayout::ensureBuffer(QPainter &painter, qreal width, bool clear)
