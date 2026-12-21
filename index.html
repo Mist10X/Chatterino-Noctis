@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Chatterino Noctis — клиент чата Twitch для Windows с 7TV, настройкой подсветок, карточками пользователей и инструментами модерации.">
+  <meta name="theme-color" content="#10121b">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Chatterino Noctis">
+  <meta property="og:description" content="Чат Twitch в своём окне. Скачай Chatterino Noctis для Windows.">
+  <meta property="og:url" content="https://mist10x.github.io/Chatterino-Noctis/">
+  <meta property="og:image" content="https://mist10x.github.io/Chatterino-Noctis/assets/chat.png">
+  <title>Chatterino Noctis — чат Twitch для Windows</title>
+  <link rel="icon" href="assets/noctis.png" type="image/png">
+  <link rel="canonical" href="https://mist10x.github.io/Chatterino-Noctis/">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">К содержанию</a>
+  <header class="header">
+    <div class="wrap bar">
+      <a class="brand" href="./" aria-label="Chatterino Noctis, главная">
+        <img src="assets/noctis.png" width="36" height="36" alt="">
+        <span>Chatterino <strong>Noctis</strong></span>
+      </a>
+      <nav aria-label="Разделы сайта">
+        <a href="#features">Возможности</a>
+        <a href="#start">Начало работы</a>
+        <a href="https://github.com/Mist10X/Chatterino-Noctis">GitHub</a>
+      </nav>
+      <a class="button compact secondary" href="#download">Скачать</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="heading">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="system-dot" aria-hidden="true"></span> Клиент чата Twitch для Windows</p>
+        <h1 id="heading">Chatterino<br><span>Noctis</span></h1>
+        <p class="intro">Любимые каналы в одном окне. Со смайликами 7TV, своими подсветками и инструментами для модераторов.</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/Mist10X/Chatterino-Noctis/releases/download/v2.3.0/ChatterinoNoctis-Setup-2.3.0.exe">Скачать для Windows</a>
+        </div>
+        <div class="hero-meta"><span>Версия 2.3.0</span><span>Windows 10 и 11 · x64</span><span>Бесплатно</span></div>
+      </div>
+      <figure class="hero-figure">
+        <div class="product-frame">
+          <img class="app-image" src="assets/chat.png" width="520" height="420" alt="Панель чата Noctis с уведомлениями об опросах и прогнозах">
+          <img class="poll-image" src="assets/poll.png" width="350" height="323" alt="Окно голосования с результатами опроса">
+        </div>
+        <figcaption>Интерфейс Chatterino Noctis · демонстрационные данные</figcaption>
+      </figure>
+    </section>
+
+    <section id="features" class="feature-section" aria-labelledby="features-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">Возможности</p>
+          <h2 id="features-heading">Чат, оформленный<br>по-твоему</h2>
+        </div>
+        <div class="feature-lines">
+          <article>
+            <h3>Каналы во вкладках</h3>
+            <p>Открывай несколько чатов в одном окне. С первого взгляда видно, кто сейчас в эфире и где есть новые подсвеченные сообщения.</p>
+          </article>
+          <article>
+            <h3>Свои подсветки</h3>
+            <p>Выбери слова и упоминания, которые хочешь замечать. Настрой цвет и звуковой сигнал под себя.</p>
+          </article>
+          <article>
+            <h3>Карточки пользователей</h3>
+            <p>Открой профиль по нику, чтобы посмотреть значки, роли и доступную историю сообщений в чате.</p>
+          </article>
+        </div>
+
+        <div class="showcase">
+          <div class="showcase-copy">
+            <p class="eyebrow">Оформление</p>
+            <h2>7TV прямо<br>в карточке</h2>
+            <p>Смотри коллекцию бейджей и пейнтов. Чтобы надеть свой бейдж или пейнт из Noctis, подключи аккаунт 7TV.</p>
+            <div class="switcher" role="group" aria-label="Примеры оформления" hidden>
+              <button type="button" class="switch selected" data-view="paint" aria-pressed="true" aria-controls="cosmetic-example">Пейнты</button>
+              <button type="button" class="switch" data-view="badge" aria-pressed="false" aria-controls="cosmetic-example">Бейджи</button>
+            </div>
+            <p class="small">В чатах также работают смайлики BetterTTV и FrankerFaceZ.</p>
+          </div>
+          <figure class="showcase-art" id="cosmetic-example">
+            <div class="cosmetic-crop">
+              <img src="assets/paint.png" width="776" height="720" loading="lazy"
+                   alt="Тестовая карточка пользователя с открытой коллекцией пейнтов 7TV">
+            </div>
+            <figcaption>Карточка пользователя · тестовые данные</figcaption>
+          </figure>
+        </div>
+
+        <article class="moderation">
+          <div>
+            <p class="eyebrow">Для модераторов</p>
+            <h2>Правила для своего чата</h2>
+          </div>
+          <div>
+            <p>Настраивай правила по словам, группируй их и проверяй в тестовом режиме. Антиспам может сначала предупредить о повторах, а затем применить выбранное действие.</p>
+            <p class="small">Антиспам помечен как «Тест». Доступ зависит от разрешения Noctis Server и прав на канале Twitch.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="download" class="wrap download" aria-labelledby="download-heading">
+      <div class="section-head">
+        <p class="eyebrow">Загрузка · Windows x64</p>
+        <h2 id="download-heading">Скачать Noctis</h2>
+        <p>Публичный релиз 2.3.0 на GitHub.</p>
+      </div>
+      <article class="download-card">
+        <div>
+          <div class="download-title"><h3>Установщик</h3><span class="file-meta">EXE · 30,8 МБ</span></div>
+          <p>Для обычной установки с ярлыком в меню «Пуск». Права администратора не нужны.</p>
+        </div>
+        <a class="button primary" href="https://github.com/Mist10X/Chatterino-Noctis/releases/download/v2.3.0/ChatterinoNoctis-Setup-2.3.0.exe">Скачать установщик</a>
+      </article>
+      <div class="release-links">
+        <a href="https://github.com/Mist10X/Chatterino-Noctis/releases/latest">Последний релиз и список изменений</a>
+        <a href="https://github.com/Mist10X/Chatterino-Noctis/releases/download/v2.3.0/SHA256SUMS.txt">Контрольные суммы</a>
+      </div>
+    </section>
+
+    <section id="start" class="wrap start" aria-labelledby="start-heading">
+      <div>
+        <p class="eyebrow">Начало работы</p>
+        <h2 id="start-heading">Установил.<br>Что дальше?</h2>
+      </div>
+      <div class="start-content">
+        <ol class="steps">
+          <li><div><h3>Открой канал</h3><p>Нажми «+» у вкладок и введи название канала Twitch.</p></div></li>
+          <li><div><h3>Войди в Twitch, чтобы писать</h3><p>Открой меню аккаунта в правом верхнем углу. После входа можно писать в чат и отвечать на сообщения.</p></div></li>
+          <li><div><h3>Настрой приложение под себя</h3><p>В настройках доступны русский и английский языки, оформление чата и правила подсветки.</p></div></li>
+        </ol>
+        <details>
+          <summary>Зачем нужен Noctis Server?</summary>
+          <p>Он помогает загружать историю чата и смайлики. Для доступа к базе банов и автоответам нужен одобренный доступ к серверу. Возможности модерации также зависят от прав Twitch на канале.</p>
+        </details>
+        <details>
+          <summary>Куда сообщить о проблеме?</summary>
+          <p>В приложении есть форма обратной связи для вошедших пользователей с доступом к серверу. Ещё можно открыть обращение на <a href="https://github.com/Mist10X/Chatterino-Noctis/issues">GitHub Issues</a>.</p>
+        </details>
+        <div class="guide-links">
+          <a class="text-link" href="https://github.com/Mist10X/Chatterino-Noctis/blob/main/README.ru.md#как-начать">Руководство по настройке</a>
+          <a class="text-link" href="https://github.com/Mist10X/Chatterino-Noctis/blob/main/README.ru.md#конфиденциальность">Конфиденциальность приложения</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-content">
+      <div>
+        <a class="brand" href="./"><img src="assets/noctis.png" alt="" width="34" height="34"><span>Chatterino <strong>Noctis</strong></span></a>
+        <p>Независимый проект Mist1X на основе Chatterino и Leafyrino.</p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Mist10X/Chatterino-Noctis">Исходный код</a>
+        <a href="https://github.com/Mist10X/Chatterino-Noctis/blob/main/LICENSE">Лицензия MIT</a>
+        <a href="https://github.com/Mist10X/Chatterino-Noctis/blob/main/CREDITS.md">Авторы</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
