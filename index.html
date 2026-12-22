@@ -15,6 +15,8 @@
   <link rel="canonical" href="https://mist10x.github.io/Chatterino-Noctis/">
   <link rel="stylesheet" href="style.css">
   <script src="site.js" defer></script>
+  <script src="chat-demo.js" defer></script>
+  <script src="release.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">К содержанию</a>
@@ -36,21 +38,54 @@
   <main id="main">
     <section class="hero wrap" aria-labelledby="heading">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="system-dot" aria-hidden="true"></span> Клиент чата Twitch для Windows</p>
+        <p class="eyebrow">Клиент чата Twitch для Windows</p>
         <h1 id="heading">Chatterino<br><span>Noctis</span></h1>
-        <p class="intro">Любимые каналы в одном окне. Со смайликами 7TV, своими подсветками и инструментами для модераторов.</p>
+        <p class="intro">Смотри стрим и держи чат под рукой. Переключай каналы, замечай упоминания и открывай карточки пользователей прямо из чата.</p>
         <div class="actions">
-          <a class="button primary" href="https://github.com/Mist10X/Chatterino-Noctis/releases/download/v2.3.0/ChatterinoNoctis-Setup-2.3.0.exe">Скачать для Windows</a>
+          <a class="button primary" data-release-installer href="https://github.com/Mist10X/Chatterino-Noctis/releases/latest">Скачать для Windows</a>
+          <a class="demo-link" href="#demo">Демо чата</a>
         </div>
-        <div class="hero-meta"><span>Версия 2.3.0</span><span>Windows 10 и 11 · x64</span><span>Бесплатно</span></div>
+        <div class="hero-meta"><span data-release-version>Последний релиз на GitHub</span><span>Windows 10 и 11 · x64</span><span>Бесплатно</span></div>
       </div>
-      <figure class="hero-figure">
-        <div class="product-frame">
-          <img class="app-image" src="assets/chat.png" width="520" height="420" alt="Панель чата Noctis с уведомлениями об опросах и прогнозах">
-          <img class="poll-image" src="assets/poll.png" width="350" height="323" alt="Окно голосования с результатами опроса">
+      <section class="chat-demo" id="demo" aria-label="Интерактивная демонстрация чата">
+        <div class="demo-window">
+          <div class="demo-title">
+            <img src="assets/noctis.png" width="21" height="21" alt="">
+            <span>Chatterino Noctis</span>
+            <span class="demo-label">Демо</span>
+          </div>
+          <div class="demo-tabs" role="group" aria-label="Демонстрационные каналы" data-demo-controls hidden>
+            <button type="button" class="demo-tab" data-demo-channel="stream" aria-pressed="true" aria-controls="demo-feed">
+              <span class="demo-avatar stream-avatar" aria-hidden="true">К</span>
+              <span>Игровой стрим</span>
+            </button>
+            <button type="button" class="demo-tab" data-demo-channel="talk" aria-pressed="false" aria-controls="demo-feed">
+              <span class="demo-avatar talk-avatar" aria-hidden="true">В</span>
+              <span>Вечерний чат</span>
+            </button>
+          </div>
+          <div class="demo-feed" id="demo-feed" data-highlights="on">
+            <ol class="demo-messages" aria-label="Пример сообщений чата" aria-live="off">
+              <li class="chat-line"><time datetime="21:47">21:47</time><span><b class="chat-nick mint">noctis_liska</b> я отошла на минуту, а тут уже финал?</span></li>
+              <li class="chat-line"><time datetime="21:47">21:47</time><span><b class="chat-nick violet">retro_kotik</b> он сказал последняя катка полчаса назад</span></li>
+              <li class="chat-line"><time datetime="21:47">21:47</time><span><b class="chat-nick sky">pixel_baton</b> верим 🙏</span></li>
+              <li class="chat-line"><time datetime="21:48">21:48</time><span><b class="chat-nick peach">grom_na_lune</b> КУДА ОН ПОЛЕТЕЛ</span></li>
+              <li class="chat-line is-mention"><time datetime="21:48">21:48</time><span><b class="chat-nick rose">mira_sunset</b> <span class="chat-mention">@север</span> ты это видел?</span></li>
+              <li class="chat-line"><time datetime="21:48">21:48</time><span><b class="chat-nick sky">pixel_baton</b> записывайте клип</span></li>
+              <li class="chat-line"><time datetime="21:48">21:48</time><span><b class="chat-nick mint">noctis_liska</b> вот это красиво 😭</span></li>
+            </ol>
+          </div>
+          <div class="demo-controls" data-demo-controls hidden>
+            <button type="button" class="chat-control" id="demo-pause" aria-controls="demo-feed">
+              <span class="pause-icon" aria-hidden="true"></span><span data-pause-label>Пауза</span>
+            </button>
+            <button type="button" class="chat-control highlight-control" id="demo-highlights" aria-pressed="true" aria-controls="demo-feed">
+              <span class="highlight-icon" aria-hidden="true"></span> Подсветка
+            </button>
+          </div>
         </div>
-        <figcaption>Интерфейс Chatterino Noctis · демонстрационные данные</figcaption>
-      </figure>
+        <p class="demo-caption">Демонстрация интерфейса. Ники и сообщения вымышлены.</p>
+      </section>
     </section>
 
     <section id="features" class="feature-section" aria-labelledby="features-heading">
@@ -61,14 +96,17 @@
         </div>
         <div class="feature-lines">
           <article>
+            <div class="feature-example channel-example" aria-hidden="true"><span>К</span><span>В</span><span>И</span></div>
             <h3>Каналы во вкладках</h3>
             <p>Открывай несколько чатов в одном окне. С первого взгляда видно, кто сейчас в эфире и где есть новые подсвеченные сообщения.</p>
           </article>
           <article>
+            <div class="feature-example mention-example" aria-hidden="true"><span class="highlight-icon"></span><span>@твой_ник</span></div>
             <h3>Свои подсветки</h3>
             <p>Выбери слова и упоминания, которые хочешь замечать. Настрой цвет и звуковой сигнал под себя.</p>
           </article>
           <article>
+            <div class="feature-example profile-example" aria-hidden="true"><span class="profile-icon">N</span><span><i></i><i></i></span></div>
             <h3>Карточки пользователей</h3>
             <p>Открой профиль по нику, чтобы посмотреть значки, роли и доступную историю сообщений в чате.</p>
           </article>
@@ -111,18 +149,18 @@
       <div class="section-head">
         <p class="eyebrow">Загрузка · Windows x64</p>
         <h2 id="download-heading">Скачать Noctis</h2>
-        <p>Публичный релиз 2.3.0 на GitHub.</p>
+        <p data-release-status aria-live="polite">Публичный релиз доступен на GitHub.</p>
       </div>
       <article class="download-card">
         <div>
-          <div class="download-title"><h3>Установщик</h3><span class="file-meta">EXE · 30,8 МБ</span></div>
+          <div class="download-title"><h3>Установщик</h3><span class="file-meta" data-release-size>EXE</span></div>
           <p>Для обычной установки с ярлыком в меню «Пуск». Права администратора не нужны.</p>
         </div>
-        <a class="button primary" href="https://github.com/Mist10X/Chatterino-Noctis/releases/download/v2.3.0/ChatterinoNoctis-Setup-2.3.0.exe">Скачать установщик</a>
+        <a class="button primary" data-release-installer href="https://github.com/Mist10X/Chatterino-Noctis/releases/latest">Скачать установщик</a>
       </article>
       <div class="release-links">
         <a href="https://github.com/Mist10X/Chatterino-Noctis/releases/latest">Последний релиз и список изменений</a>
-        <a href="https://github.com/Mist10X/Chatterino-Noctis/releases/download/v2.3.0/SHA256SUMS.txt">Контрольные суммы</a>
+        <a data-release-checksums hidden href="https://github.com/Mist10X/Chatterino-Noctis/releases/latest">Контрольные суммы</a>
       </div>
     </section>
 
