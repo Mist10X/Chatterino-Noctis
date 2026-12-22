@@ -67,7 +67,7 @@ h1 span { color: var(--accent); }
 .hero-meta span + span::before { content: "·"; padding-right: .75rem; color: #9591b3; }
 
 
-.native-demo { min-width: 0; }
+.native-demo { width: min(100%, 42rem); min-width: 0; justify-self: center; }
 .native-demo video {
   display: block; width: 100%; height: auto; background: #14141c;
   box-shadow: 0 1.6rem 3.75rem #06070c96, 0 0 2.2rem #8e75d129;
