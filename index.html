@@ -9,13 +9,13 @@
   <meta property="og:title" content="Chatterino Noctis">
   <meta property="og:description" content="Чат Twitch в своём окне. Скачай Chatterino Noctis для Windows.">
   <meta property="og:url" content="https://mist10x.github.io/Chatterino-Noctis/">
-  <meta property="og:image" content="https://mist10x.github.io/Chatterino-Noctis/assets/chat.png">
+  <meta property="og:image" content="https://mist10x.github.io/Chatterino-Noctis/assets/noctis-window-230.png">
   <title>Chatterino Noctis — чат Twitch для Windows</title>
   <link rel="icon" href="assets/noctis.png" type="image/png">
   <link rel="canonical" href="https://mist10x.github.io/Chatterino-Noctis/">
-  <link rel="stylesheet" href="assets/style.544267f20ec8.css">
+  <link rel="stylesheet" href="assets/main.7eeb2d55b6b6.css">
   <script src="assets/site.6861eac03445.js" defer></script>
-  <script src="assets/chat-demo.251b968b5bab.js" defer></script>
+  <script src="assets/window-demo.e378741f42bf.js" defer></script>
   <script src="assets/release.96fa9cdd8e2d.js" defer></script>
 </head>
 <body>
@@ -47,45 +47,17 @@
         </div>
         <div class="hero-meta"><span data-release-version>Последний релиз на GitHub</span><span>Windows 10 и 11 · x64</span><span>Бесплатно</span></div>
       </div>
-      <section class="chat-demo" id="demo" aria-label="Интерактивная демонстрация чата">
-        <div class="demo-window">
-          <div class="demo-title">
-            <img src="assets/noctis.png" width="21" height="21" alt="">
-            <span>Chatterino Noctis</span>
-            <span class="demo-label">Демо</span>
-          </div>
-          <div class="demo-tabs" role="group" aria-label="Демонстрационные каналы" data-demo-controls hidden>
-            <button type="button" class="demo-tab" data-demo-channel="stream" aria-pressed="true" aria-controls="demo-feed">
-              <span class="demo-avatar stream-avatar" aria-hidden="true">К</span>
-              <span>Игровой стрим</span>
-            </button>
-            <button type="button" class="demo-tab" data-demo-channel="talk" aria-pressed="false" aria-controls="demo-feed">
-              <span class="demo-avatar talk-avatar" aria-hidden="true">В</span>
-              <span>Вечерний чат</span>
-            </button>
-          </div>
-          <div class="demo-feed" id="demo-feed" data-highlights="on">
-            <ol class="demo-messages" aria-label="Пример сообщений чата" aria-live="off">
-              <li class="chat-line"><time datetime="21:47">21:47</time><span><b class="chat-nick mint">noctis_liska</b> я отошла на минуту, а тут уже финал?</span></li>
-              <li class="chat-line"><time datetime="21:47">21:47</time><span><b class="chat-nick violet">retro_kotik</b> он сказал последняя катка полчаса назад</span></li>
-              <li class="chat-line"><time datetime="21:47">21:47</time><span><b class="chat-nick sky">pixel_baton</b> верим 🙏</span></li>
-              <li class="chat-line"><time datetime="21:48">21:48</time><span><b class="chat-nick peach">grom_na_lune</b> КУДА ОН ПОЛЕТЕЛ</span></li>
-              <li class="chat-line is-mention"><time datetime="21:48">21:48</time><span><b class="chat-nick rose">mira_sunset</b> <span class="chat-mention">@север</span> ты это видел?</span></li>
-              <li class="chat-line"><time datetime="21:48">21:48</time><span><b class="chat-nick sky">pixel_baton</b> записывайте клип</span></li>
-              <li class="chat-line"><time datetime="21:48">21:48</time><span><b class="chat-nick mint">noctis_liska</b> вот это красиво 😭</span></li>
-            </ol>
-          </div>
-          <div class="demo-controls" data-demo-controls hidden>
-            <button type="button" class="chat-control" id="demo-pause" aria-controls="demo-feed">
-              <span class="pause-icon" aria-hidden="true"></span><span data-pause-label>Пауза</span>
-            </button>
-            <button type="button" class="chat-control highlight-control" id="demo-highlights" aria-pressed="true" aria-controls="demo-feed">
-              <span class="highlight-icon" aria-hidden="true"></span> Подсветка
-            </button>
-          </div>
-        </div>
-        <p class="demo-caption">Демонстрация интерфейса. Ники и сообщения вымышлены.</p>
-      </section>
+      <figure class="native-demo" id="demo">
+        <video id="noctis-window" width="980" height="530" preload="none" muted playsinline loop
+               poster="assets/noctis-window-230.png" aria-label="Запись главного окна Chatterino Noctis с вымышленными сообщениями">
+          <source src="assets/noctis-window-230.mp4" type="video/mp4">
+          <img src="assets/noctis-window-230.png" alt="Главное окно Chatterino Noctis с вкладками каналов, чатом и строкой ввода">
+        </video>
+        <figcaption class="native-caption">
+          <span>Окно Noctis с вымышленными сообщениями</span>
+          <button type="button" id="window-demo-toggle" aria-controls="noctis-window" hidden>Запустить демо</button>
+        </figcaption>
+      </figure>
     </section>
 
     <section id="features" class="feature-section" aria-labelledby="features-heading">
