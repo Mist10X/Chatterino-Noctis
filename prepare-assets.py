@@ -7,7 +7,10 @@ import re
 
 ROOT = Path(__file__).resolve().parent
 PAGE = ROOT / "index.html"
-ASSETS = ("style.css", "main.css", "site.js", "release.js", "window-demo.js")
+ASSETS = (
+    "style.css", "main.css", "usercard.css", "usercard-chat.css", "usercard-data.js",
+    "site.js", "release.js", "window-demo.js",
+)
 
 
 def prepare() -> None:

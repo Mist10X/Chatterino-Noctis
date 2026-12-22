@@ -1,0 +1,127 @@
+@font-face {
+  font-family: "Noctis Montserrat";
+  src: url("usercard/NoctisMontserrat-SemiBold.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+}
+
+.showcase-art { container-type: inline-size; }
+.usercard {
+  --card-profile: #1a1b23;
+  --card-chat: #14151b;
+  --card-control: #20212a;
+  --card-text: #e4dff2;
+  --card-muted: #a7a3b1;
+  --card-accent: #b59be5;
+  --card-line: #32323f;
+  --card-scroll-thumb: #51495e;
+  --usercard-chat-height: 32.7rem;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-height: 32.8rem;
+  border: 1px solid #474252;
+  border-radius: 20px;
+  color: var(--card-text);
+  background: var(--card-profile);
+  box-shadow: 0 1.2rem 2.7rem #100e1eaa;
+  overflow: hidden;
+  font: 600 .84rem/1.35 "Noctis Montserrat", "Segoe UI", sans-serif;
+}
+.usercard button, .usercard a { -webkit-tap-highlight-color: transparent; }
+.usercard :focus-visible { outline: 2px solid #beabf6; outline-offset: -2px; }
+.usercard-profile {
+  position: relative; min-width: 0; padding: 1.04rem 1.08rem .95rem;
+  background: linear-gradient(180deg, #30283e 0, #211f31 2.1rem, var(--card-profile) 6.35rem);
+}
+.usercard-identity {
+  display: flex; align-items: flex-end; gap: 1.15rem;
+  margin: 1.93rem .5rem .96rem;
+}
+.usercard-avatar { flex: none; width: 4.25rem; height: 4.25rem; border-radius: 50%; object-fit: cover; }
+.usercard-name { margin-bottom: .15rem; overflow-wrap: anywhere; font-size: 1.38rem; font-weight: 600; }
+.usercard-pin { position: absolute; inset: 1.16rem 1.06rem auto auto; }
+.usercard-painted {
+  display: inline-block; color: #80dbc6; background: var(--usercard-name-paint, linear-gradient(155deg, #83d8c9, #2cbc94));
+  background-color: #80dbc6;
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+}
+.usercard-cosmetics { min-width: 0; margin: 0 .26rem .65rem; }
+.usercard-strip { display: flex; align-items: center; gap: .4rem; min-height: 1.55rem; margin-bottom: .22rem; }
+.usercard-featured { display: flex; align-items: center; flex: 0 1 auto; gap: .19rem; min-width: 0; }
+.usercard-featured img { width: clamp(1rem, 5.35cqw, 1.38rem); min-width: 0; height: auto; aspect-ratio: 1; object-fit: contain; }
+.usercard-toggle {
+  display: inline-flex; align-items: center; justify-content: center; gap: .28rem; flex: none;
+  min-height: 1.43rem; padding: 0 .35rem; border: 1px solid #504761;
+  border-radius: 6px; background: #252232; color: #cdbbed; font-size: .76rem; cursor: pointer;
+}
+.usercard-toggle:hover { background: #342b46; }
+.usercard-chevron { width: .32rem; height: .32rem; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg); }
+.usercard-toggle[aria-expanded="true"] .usercard-chevron { transform: translateY(1px) rotate(225deg); }
+.usercard-inventory { min-width: 0; }
+.usercard-inventory-tabs { display: flex; align-items: stretch; gap: .2rem; min-width: 0; margin-bottom: .28rem; }
+.usercard-inventory-tabs button {
+  min-width: 0; min-height: 1.67rem; padding: .13rem .38rem;
+  border: 1px solid transparent; border-radius: 6px; background: none;
+  color: var(--card-muted); cursor: pointer; font-size: .76rem; white-space: nowrap;
+}
+.usercard-inventory-tabs b { color: #77ccbc; font-weight: 600; }
+.usercard-inventory-tabs button:hover { color: var(--card-text); background: #272334; }
+.usercard-inventory-tabs [aria-selected="true"] { background: #362d48; border-color: #6a5687; color: #f0e9fb; }
+.usercard-inventory-panel { max-height: 6.9rem; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--card-scroll-thumb) transparent; border-radius: 5px; }
+.usercard-badge-grid { display: grid; grid-template-columns: repeat(auto-fit, 1.37rem); gap: .31rem .23rem; justify-content: start; padding: .03rem .06rem; }
+.usercard-badge-grid img { width: 100%; aspect-ratio: 1; object-fit: contain; }
+.usercard-7tv-grid { grid-template-columns: repeat(auto-fit, 2.12rem); gap: .28rem; }
+.usercard-badge-choice, .usercard-paint-choice {
+  border: 1px solid transparent; border-radius: 6px;
+  background: #20212a; color: var(--card-text); cursor: pointer;
+}
+.usercard-badge-choice { display: grid; place-items: center; padding: .23rem; }
+.usercard-badge-choice img { width: 1.55rem; height: 1.55rem; }
+.usercard-paint-list { display: grid; gap: .23rem; padding-right: .25rem; }
+.usercard-paint-choice { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: .45rem; min-height: 1.9rem; padding: .22rem .5rem; text-align: left; font-size: .72rem; }
+.usercard-paint-choice .usercard-painted { justify-self: start; font-size: .86rem; }
+.usercard-badge-choice:hover, .usercard-paint-choice:hover { background: #2a2637; }
+.usercard-badge-choice[aria-pressed="true"], .usercard-paint-choice[aria-pressed="true"] { border-color: #9476c4; background: #342b47; }
+.usercard-facts {
+  display: grid; gap: .21rem; margin: 0 0 .5rem; padding: .59rem .67rem;
+  border: 1px solid var(--card-line); border-radius: 8px; background: var(--card-control); list-style: none;
+}
+.usercard-facts li { display: flex; align-items: center; gap: .43rem; min-width: 0; }
+.usercard-facts img, .usercard-fact-icon { flex: none; width: 1rem; height: 1rem; opacity: .63; }
+.usercard-fact-icon { position: relative; display: grid; place-items: center; color: var(--card-muted); }
+.usercard-fact-icon::before, .usercard-fact-icon::after { content: ""; position: absolute; }
+.usercard-fact-calendar::before { width: .89rem; height: .69rem; border: 1.5px solid currentColor; border-radius: .16rem; }
+.usercard-fact-calendar::after { width: .44rem; height: .29rem; border: solid currentColor; border-width: 0 1.5px 1.5px; inset-block-start: .02rem; }
+.usercard-fact-history::before { width: .9rem; height: .68rem; border: 1.5px solid currentColor; border-radius: .18rem; }
+.usercard-fact-history::after { width: .43rem; height: .23rem; border: solid currentColor; border-width: 1px 0; }
+.usercard-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .42rem; }
+.usercard-actions > * {
+  display: flex; align-items: center; gap: .24rem; min-width: 0; min-height: 2.06rem;
+  padding: .22rem .44rem; border: 1px solid var(--card-line); border-radius: 7px;
+  color: var(--card-text); background: var(--card-control); text-decoration: none; cursor: pointer;
+}
+.usercard-actions span { color: #c2addf; }
+.usercard-actions img { flex: none; opacity: .8; }
+.usercard-actions [data-usercard-copy] img { filter: invert(1); }
+.usercard-actions a:hover, .usercard-actions button:not(:disabled):hover { background: #2b2638; border-color: #655681; }
+.usercard-actions button:disabled { color: var(--card-muted); cursor: default; opacity: .65; }
+.usercard-status { position: absolute; inset: auto .8rem .35rem auto; max-width: calc(100% - 1.6rem); padding: .34rem .5rem; border-radius: 6px; background: #433653; color: var(--card-text); font-size: .74rem; }
+
+@container (max-width: 37rem) {
+  .usercard { grid-template-columns: 1fr; min-height: auto; }
+  .usercard-profile { min-height: 29rem; }
+}
+@container (max-width: 19rem) {
+  .usercard-profile { padding-inline: .74rem; }
+  .usercard-featured { gap: .13rem; }
+  .usercard-inventory-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .14rem; }
+  .usercard-inventory-tabs button { padding-inline: .24rem; font-size: .68rem; }
+  .usercard-inventory-tabs b { display: none; }
+  .usercard-facts { font-size: .77rem; }
+  .usercard-actions { grid-template-columns: minmax(0, .85fr) minmax(0, 1.3fr) minmax(0, .85fr); gap: .26rem; }
+  .usercard-actions > * { font-size: .74rem; padding-inline: .34rem; }
+}
+@media (forced-colors: active) {
+  .usercard-painted { background: none; color: LinkText; -webkit-text-fill-color: currentColor; }
+}

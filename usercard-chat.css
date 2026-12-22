@@ -1,0 +1,208 @@
+.usercard-chat-pane {
+  --usercard-chat-edge: #30303d;
+  --usercard-chat-muted: #a7a5bc;
+  --usercard-chat-surface: #14151b;
+
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-inline-size: 0;
+  block-size: var(--usercard-chat-height, 30rem);
+  border-inline-start: 1px solid var(--usercard-chat-edge);
+  color: #eeeaf5;
+  background: var(--usercard-chat-surface);
+  font-size: .875rem;
+  line-height: 1.35;
+}
+
+.usercard-chat-tabs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);
+  gap: 1px;
+  min-inline-size: 0;
+  padding-inline: .35rem;
+  border-block-end: 1px solid var(--usercard-chat-edge);
+  background: #17181f;
+}
+
+.usercard-chat-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 0;
+  min-block-size: 2.25rem;
+  padding: .3rem .42rem;
+  border: 0;
+  border-block-end: 2px solid transparent;
+  background: transparent;
+  color: #c9b0ee;
+  font: inherit;
+  font-weight: 580;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.usercard-chat-tab:hover {
+  background: #20202b;
+  color: #eee5ff;
+}
+
+.usercard-chat-tab[aria-selected="true"] {
+  border-block-end-color: #9c87d6;
+  color: #efe7fc;
+}
+
+.usercard-chat-tab:focus-visible,
+.usercard-chat-panel:focus-visible {
+  outline: 2px solid #bca3f0;
+  outline-offset: -2px;
+}
+
+.usercard-chat-tab-channel {
+  justify-content: flex-start;
+  gap: .3rem;
+}
+
+.usercard-chat-tab-channel img {
+  flex: 0 0 18px;
+  inline-size: 18px;
+  block-size: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.usercard-chat-tab-prefix {
+  color: var(--usercard-chat-muted);
+}
+
+.usercard-chat-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usercard-chat-panel {
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-color: #4a465a var(--usercard-chat-surface);
+  scrollbar-width: thin;
+}
+
+.usercard-chat-panel[hidden] {
+  display: none;
+}
+
+.usercard-chat-panel-status {
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  text-align: center;
+}
+
+.usercard-chat-panel-status p {
+  max-inline-size: 23ch;
+  margin: 0;
+  color: var(--usercard-chat-muted);
+}
+
+.usercard-chat-messages {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.usercard-chat-messages li {
+  min-block-size: 1.6rem;
+  padding: .17rem .47rem;
+  border-block-end: 1px solid #ffffff05;
+  overflow-wrap: anywhere;
+}
+
+.usercard-chat-messages li:nth-child(even) {
+  background: #181920;
+}
+
+.usercard-chat-messages li:hover {
+  background: #20212b;
+}
+
+.usercard-chat-messages time {
+  display: inline-block;
+  margin-inline-end: .12rem;
+  color: var(--usercard-chat-muted);
+  font-size: .78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.usercard-chat-author {
+  white-space: nowrap;
+}
+
+.usercard-chat-author img {
+  display: inline-block;
+  margin-inline-end: -.06rem;
+  vertical-align: -.2em;
+  object-fit: contain;
+}
+
+.usercard-chat-name {
+  color: #80e6d3;
+  font-weight: 700;
+}
+
+@supports (background-clip: text) {
+  .usercard-chat-name {
+    background: var(--usercard-current-paint, linear-gradient(105deg, #7aefd2, #32c3bc 44%, #ae8bea 75%, #79ecd2));
+    background-color: #80e6d3;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+.usercard-chat-emote {
+  display: inline-block;
+  vertical-align: -.4em;
+  object-fit: contain;
+}
+
+.usercard-chat-day {
+  padding: .26rem .47rem;
+  border-block: 1px solid var(--usercard-chat-edge);
+  background: #191a23;
+  color: var(--usercard-chat-muted);
+  font-size: .78rem;
+  text-align: center;
+}
+
+@container (max-width: 37rem) {
+  .usercard-chat-pane {
+    block-size: var(--usercard-chat-mobile-height, 21rem);
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--usercard-chat-edge);
+  }
+}
+
+@container (max-width: 23rem) {
+  .usercard-chat-tab {
+    padding-inline: .29rem;
+    font-size: .8rem;
+  }
+
+  .usercard-chat-tab-channel {
+    gap: .22rem;
+  }
+
+  .usercard-chat-tab-prefix {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+}
+
+@media (forced-colors: active) {
+  .usercard-chat-name {
+    background: none;
+    color: LinkText;
+  }
+}
