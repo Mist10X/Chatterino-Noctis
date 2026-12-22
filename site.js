@@ -1,8 +1,8 @@
 const switcher = document.querySelector(".switcher");
 const example = document.querySelector("#cosmetic-example img");
 const views = {
-  paint: ["assets/paint.png", "Тестовая карточка пользователя с открытой коллекцией пейнтов 7TV"],
-  badge: ["assets/badge.png", "Тестовая карточка пользователя с открытой коллекцией бейджей 7TV"],
+  paint: ["assets/mist1x_x-paints.png", "Карточка Mist1X_X с открытой коллекцией пейнтов 7TV"],
+  badge: ["assets/mist1x_x-badges.png", "Карточка Mist1X_X с открытой коллекцией бейджей 7TV"],
 };
 
 if (switcher && example) {
