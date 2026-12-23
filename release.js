@@ -1,68 +1,55 @@
 (() => {
-  const project = "Mist10X/Chatterino-Noctis";
-  const releasePage = `https://github.com/${project}/releases/latest`;
-  const api = `https://api.github.com/repos/${project}/releases/latest`;
+  const downloadRoot = new URL("assets/downloads/", document.baseURI);
+  const manifestUrl = new URL("latest.json", downloadRoot);
   const installers = document.querySelectorAll("a[data-release-installer]");
   const versions = document.querySelectorAll("[data-release-version]");
   const sizes = document.querySelectorAll("[data-release-size]");
   const statuses = document.querySelectorAll("[data-release-status]");
   const checksums = document.querySelectorAll("a[data-release-checksums]");
 
-  function getDownload(release, tag, name) {
-    const url = `https://github.com/${project}/releases/download/${tag}/${name}`;
-    const asset = release.assets.find(entry => entry?.name === name);
-    if (asset?.browser_download_url !== url || asset.state !== "uploaded" ||
-        !Number.isSafeInteger(asset.size) || asset.size <= 0) {
-      return null;
-    }
-    return { url, size: asset.size };
-  }
-
   function readRelease(release) {
-    const tag = release?.tag_name;
-    if (typeof tag !== "string" || !/^v\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(tag) ||
-        release.draft !== false || release.prerelease !== false ||
-        release.html_url !== `https://github.com/${project}/releases/tag/${tag}` ||
-        !Array.isArray(release.assets)) {
-      throw new Error("Missing or unexpected release metadata");
+    const version = release?.version;
+    const expectedInstaller = `ChatterinoNoctis-Setup-${version}.exe`;
+    const expectedChecksums = `SHA256SUMS-${version}.txt`;
+    if (typeof version !== "string" || !/^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(version) ||
+        release.installer !== expectedInstaller || release.checksums !== expectedChecksums ||
+        !Number.isSafeInteger(release.size) || release.size < 1000000 || release.size > 100000000 ||
+        typeof release.sha256 !== "string" || !/^[a-f\d]{64}$/i.test(release.sha256)) {
+      throw new Error("Invalid mirrored release metadata");
     }
-    const version = tag.slice(1);
-    const installer = getDownload(release, tag, `ChatterinoNoctis-Setup-${version}.exe`);
-    if (!installer) throw new Error("Missing Windows installer");
-    return { version, installer, checksum: getDownload(release, tag, "SHA256SUMS.txt") };
+    return { version, installer: expectedInstaller, checksums: expectedChecksums, size: release.size };
   }
 
   async function loadRelease() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4500);
     try {
-      const response = await fetch(api, {
+      const response = await fetch(manifestUrl, {
         signal: controller.signal,
         credentials: "omit",
-        referrerPolicy: "no-referrer",
+        cache: "no-cache",
         redirect: "error",
-        headers: { Accept: "application/vnd.github+json" },
       });
-      if (!response.ok) throw new Error("Release request failed");
-      const { version, installer, checksum } = readRelease(await response.json());
+      if (!response.ok) throw new Error("Mirror metadata request failed");
+      const release = readRelease(await response.json());
       const megabytes = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 })
-        .format(installer.size / 1000000);
-      for (const link of installers) link.href = installer.url;
-      for (const node of versions) node.textContent = `Версия ${version}`;
+        .format(release.size / 1000000);
+      const installerUrl = new URL(`${release.installer}?v=${encodeURIComponent(release.version)}`, downloadRoot);
+      const checksumUrl = new URL(`${release.checksums}?v=${encodeURIComponent(release.version)}`, downloadRoot);
+      for (const link of installers) {
+        link.href = installerUrl.href;
+        link.download = release.installer;
+      }
+      for (const node of versions) node.textContent = `Версия ${release.version}`;
       for (const node of sizes) node.textContent = `EXE · ${megabytes} МБ`;
-      for (const node of statuses) node.textContent = "Установщик последнего релиза на GitHub.";
-      if (checksum) {
-        for (const link of checksums) {
-          link.href = checksum.url;
-          link.hidden = false;
-        }
+      for (const node of statuses) node.textContent = "Установщик скачивается прямо с сайта Noctis.";
+      for (const link of checksums) {
+        link.href = checksumUrl.href;
+        link.download = release.checksums;
+        link.hidden = false;
       }
     } catch {
-      for (const link of installers) link.href = releasePage;
-      for (const node of versions) node.textContent = "Последний релиз на GitHub";
-      for (const node of statuses) {
-        node.textContent = "Не удалось загрузить номер версии. Установщик есть на странице релиза GitHub.";
-      }
+      // The HTML points to the last mirrored installer, so it remains usable offline.
     } finally {
       clearTimeout(timeout);
     }
