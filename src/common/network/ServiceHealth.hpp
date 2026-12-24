@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Application.hpp"
+#include "common/network/DirectFirstPolicy.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "singletons/Settings.hpp"
@@ -48,7 +49,8 @@ inline void success(Service service)
 inline bool relevant(const NetworkResult &result)
 {
     const int status = result.status().value_or(0);
-    return status == 408 || status >= 500 ||
+    return noctis::interruptedDownload(status, result.error()) ||
+           status == 408 || status >= 500 ||
            (status == 0 && result.error() != QNetworkReply::NoError &&
             result.error() != QNetworkReply::OperationCanceledError);
 }

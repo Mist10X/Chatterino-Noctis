@@ -116,6 +116,10 @@ inline QString specificJournalActionLabel(const QString &icon,
 struct Appeal {
     QString id, userId, login, name, text, status;
     QDateTime created;
+    QString moderator, resolution;
+    QDateTime resolved;
+
+    bool operator==(const Appeal &) const = default;
 };
 
 struct AppealPage {
@@ -151,9 +155,30 @@ inline std::optional<AppealPage> parseAppeals(const QJsonObject &root,
             a.status != status || !row.value("text").isString() || seen.contains(a.id))
             return std::nullopt;
         seen.insert(a.id);
+        a.moderator = row.value("moderator_login").toString();
+        a.resolution = row.value("resolution_text").toString();
+        a.resolved = QDateTime::fromString(row.value("resolved_at").toString(), Qt::ISODateWithMs);
+        if (status == "pending" && !row.value("resolved_at").isNull() &&
+            !row.value("resolved_at").isUndefined())
+            return std::nullopt;
         page.items.push_back(std::move(a));
     }
     return page;
+}
+
+// A fresh GET by user_id can return a different request for the same
+// viewer. Only the exact request that the moderator read can be resolved.
+inline bool matchesPendingRequest(const QJsonObject &root, const QString &room,
+                                  const Appeal &expected)
+{
+    const auto page = parseAppeals(root, room, "pending");
+    return page && page->cursor.isEmpty() && page->items.size() == 1 &&
+           page->items.front() == expected;
+}
+
+inline QString appealDraftKey(const Appeal &appeal)
+{
+    return appeal.userId + u'/' + appeal.id;
 }
 
 inline bool confirmedAppealResolution(const QJsonObject &root, const QString &room,

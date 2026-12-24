@@ -32,6 +32,7 @@
 #include "singletons/WindowManager.hpp"
 #include "util/Helpers.hpp"
 #include "util/QStringHash.hpp"
+#include "widgets/buttons/TitlebarButton.hpp"
 #include "widgets/helper/ChannelView.hpp"
 #include "widgets/helper/ChannelAvatarLabel.hpp"
 #include "widgets/dialogs/GifPickerDialog.hpp"
@@ -502,7 +503,26 @@ EmotePopup::EmotePopup(QWidget *parent)
     titleLayout->addWidget(this->titleAvatar_);
     titleLayout->addWidget(this->titleChannel_, 1);
     if (!this->setCustomTitlebarContent(this->titleRow_))
+    {
+        this->setWindowFlag(Qt::WindowMinMaxButtonsHint, false);
         layout->addWidget(this->titleRow_);
+    }
+    else
+    {
+        // Keep the frame's hit testing and close button, without reserving
+        // space for the main window's other two caption controls.
+        for (auto *child : this->findChildren<QWidget *>(Qt::FindDirectChildrenOnly))
+        {
+            if (auto *caption = dynamic_cast<TitleBarButton *>(child))
+            {
+                const auto style = caption->getButtonStyle();
+                if (style == TitleBarButtonStyle::Minimize ||
+                    style == TitleBarButtonStyle::Maximize ||
+                    style == TitleBarButtonStyle::Unmaximize)
+                    caption->hide();
+            }
+        }
+    }
 
     this->searchRow_ = new QWidget(this->getLayoutContainer());
     this->searchRow_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);

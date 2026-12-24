@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QList>
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <memory>
@@ -78,7 +79,11 @@ struct Bundle {
 
 QByteArray ownerKey();
 std::optional<Bundle> verify(const QByteArray &envelope, const QByteArray &key);
-bool validActionId(const QString &id);
+inline bool validActionId(const QString &id)
+{
+    static const QRegularExpression re(QStringLiteral("\\A[a-z][a-z0-9-]{0,39}\\z"));
+    return re.match(id).hasMatch();
+}
 enum class Operation { Skip, Timeout, Untimeout, Reply, Ban, DeleteMessage };
 struct Decision {
     Operation operation=Operation::Skip;

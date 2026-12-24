@@ -8,6 +8,8 @@
 #include "providers/seventv/SeventvPaintLookupQueue.hpp"
 #include "providers/seventv/SeventvPersonalEmotes.hpp"
 
+#include "common/network/DirectFirstPolicy.hpp"
+#include "common/network/RetryAfterDelay.hpp"
 #include "common/network/SeventvRelayMedia.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "messages/Emote.hpp"
@@ -30,6 +32,81 @@
 using namespace chatterino;
 using namespace chatterino::seventv::eventapi;
 using namespace std::chrono_literals;
+
+TEST(SeventvReadPolicy, OneLostPaintDoesNotRouteOtherReadsThroughTheServer)
+{
+    noctis::DirectRouteCooldown routes;
+    const auto paint = routes.key(QUrl("https://7tv.io/v3/gql"));
+    const auto url = QUrl("https://7tv.io/v3/users/twitch/10");
+    const auto set = routes.key(QUrl("https://7tv.io/v3/emote-sets/global"));
+    const auto channel = routes.key(url);
+    const auto chatter = routes.key(url, true);
+    EXPECT_NE(paint, channel);
+    EXPECT_NE(channel, chatter);
+    EXPECT_NE(channel, set);
+    EXPECT_EQ(channel, routes.key(QUrl("https://7tv.io/v3/users/twitch/2222")));
+    ASSERT_TRUE(routes.shouldTry(paint, 100, 1));
+    routes.failed(paint, 100, 1);
+    EXPECT_TRUE(routes.shouldTry(paint, 101, 1));
+    routes.failed(paint, 200, 1);
+    EXPECT_FALSE(routes.shouldTry(paint, 201, 1));
+    EXPECT_TRUE(routes.shouldTry(channel, 201, 1));
+    EXPECT_TRUE(routes.shouldTry(chatter, 201, 1));
+    EXPECT_TRUE(routes.shouldTry(set, 201, 1));
+    routes.failed(paint, 5000, 1);  // late completion must not extend cooldown
+    EXPECT_TRUE(routes.shouldTry(paint, 10200, 1));
+    EXPECT_FALSE(routes.shouldTry(paint, 10200, 1));
+    routes.reached(paint, 1);
+    EXPECT_TRUE(routes.shouldTry(paint, 10201, 1));
+}
+
+TEST(SeventvReadPolicy, WorkingCdnAndNetworkChangesResetIsolatedFailures)
+{
+    noctis::DirectRouteCooldown routes;
+    const auto emote = routes.key(QUrl("https://cdn.7tv.app/emote/abc/2x.webp"));
+    const auto badge = routes.key(QUrl("https://cdn.7tv.app/badge/xyz/3x.webp"));
+    EXPECT_NE(emote, badge);
+    ASSERT_TRUE(routes.shouldTry(emote, 1, 1));
+    routes.failed(emote, 10, 1);
+    routes.failed(emote, 8500, 1);
+    EXPECT_TRUE(routes.shouldTry(emote, 8501, 1));
+    for (int i = 0; i < 50; ++i)
+    {
+        routes.reached(emote, 1);
+        routes.failed(emote, 8600 + i, 1);
+        EXPECT_TRUE(routes.shouldTry(emote, 8600 + i, 1));
+    }
+    routes.failed(emote, 8750, 1);
+    EXPECT_FALSE(routes.shouldTry(emote, 8751, 1));
+    EXPECT_TRUE(routes.shouldTry(badge, 8751, 1));
+    EXPECT_TRUE(routes.shouldTry(emote, 8751, 2));
+    routes.failed(emote, 8752, 1);
+    routes.failed(emote, 8753, 2);
+    EXPECT_TRUE(routes.shouldTry(emote, 8754, 2));
+}
+
+TEST(SeventvReadPolicy, InterruptedImageAndBackoff)
+{
+    using E = QNetworkReply;
+    EXPECT_TRUE(noctis::interruptedDownload(200, E::RemoteHostClosedError));
+    EXPECT_TRUE(noctis::interruptedDownload(200, E::ProtocolFailure));
+    EXPECT_FALSE(noctis::interruptedDownload(200, E::NoError));
+    EXPECT_FALSE(noctis::interruptedDownload(200, E::OperationCanceledError));
+    for (int code : {401, 403, 404, 429})
+    {
+        EXPECT_FALSE(noctis::interruptedDownload(code, E::RemoteHostClosedError));
+        EXPECT_FALSE(noctis::directTransportUnavailable(code, E::RemoteHostClosedError));
+    }
+    const QUrl cdn("https://cdn.7tv.app/emote/0123456789abcdef01234567/2x.webp");
+    EXPECT_TRUE(noctis::retrySevenTVDecode(cdn, 200));
+    EXPECT_FALSE(noctis::retrySevenTVDecode(cdn, 404));
+    EXPECT_FALSE(noctis::retrySevenTVDecode(QUrl("https://example.test/invalid.webp"), 200));
+    EXPECT_EQ(noctis::channelEmoteRetryMs(""), 2000);
+    EXPECT_EQ(noctis::channelEmoteRetryMs("60"), 60000);
+    EXPECT_EQ(noctis::channelEmoteRetryMs("1"), 2000);
+    EXPECT_EQ(noctis::channelEmoteRetryMs("121"), -1);
+    EXPECT_EQ(noctis::channelEmoteRetryMs("Wed, 21 Oct 2099 07:28:00 GMT"), -1);
+}
 
 TEST(SeventvCacheWriter, SerializesSnapshotsOffGuiAndDrainsLastWrite)
 {
@@ -108,8 +185,8 @@ TEST(SeventvEventAPI, MissingCreatorDoesNotDelayNewEmote)
     line.messageText = "shy";
     line.elements.emplace_back(std::make_unique<TextElement>("shy", MessageElementFlag::Text));
     const auto resolve = [&](int seconds) {
-        return seventv::detail::resolveLateEmote(line, current->begin()->second,
-                                                 line.serverReceivedTime.addSecs(seconds));
+        return seventv::detail::resolveLateEmotes(line, *current,
+                                                 line.serverReceivedTime.addSecs(seconds), 20000);
     };
     auto fixed = resolve(3);
     ASSERT_TRUE(fixed);
@@ -118,7 +195,33 @@ TEST(SeventvEventAPI, MissingCreatorDoesNotDelayNewEmote)
     EXPECT_EQ(fixed->elements.front()->type(), EmoteElement::TYPE);
     EXPECT_EQ(line.elements.front()->type(), TextElement::TYPE);
     EXPECT_FALSE(resolve(21));
-    line.messageText = "not shy";
+    chatterino::Message mixed;
+    mixed.id = "same-message";
+    mixed.userID = "7";
+    mixed.serverReceivedTime = line.serverReceivedTime;
+    mixed.messageText = "well shy shy ok notshy";
+    auto plain = std::make_unique<TextElement>(mixed.messageText, MessageElementFlag::Text);
+    plain->setTrailingSpace(false);
+    mixed.elements.emplace_back(std::move(plain));
+    const auto late = mixed.serverReceivedTime.addSecs(45);
+    auto repaired = seventv::detail::resolveLateEmotes(mixed, *current, late);
+    ASSERT_TRUE(repaired);
+    EXPECT_EQ(repaired->id, mixed.id);
+    EXPECT_EQ(repaired->messageText, mixed.messageText);
+    ASSERT_EQ(repaired->elements.size(), 4u);
+    EXPECT_EQ(repaired->elements[0]->type(), TextElement::TYPE);
+    EXPECT_EQ(repaired->elements[1]->type(), EmoteElement::TYPE);
+    EXPECT_EQ(repaired->elements[2]->type(), EmoteElement::TYPE);
+    EXPECT_EQ(repaired->elements[3]->type(), TextElement::TYPE);
+    EXPECT_FALSE(repaired->elements[3]->hasTrailingSpace());
+    EXPECT_FALSE(seventv::detail::resolveLateEmotes(*repaired, *current, late));
+    EXPECT_FALSE(seventv::detail::resolveLateEmotes(mixed, *current, late.addSecs(46)));
+    mixed.flags.set(MessageFlag::Disabled);
+    EXPECT_FALSE(seventv::detail::resolveLateEmotes(mixed, *current, late));
+    mixed.flags.unset(MessageFlag::Disabled);
+    mixed.elements[0]->setLink({Link::UserInfo, "shy"});
+    EXPECT_FALSE(seventv::detail::resolveLateEmotes(mixed, *current, late));
+    line.messageText = "notshy"; // a suffix is not a stand-alone code
     EXPECT_FALSE(resolve(3));
     line.messageText = "shy";
     line.flags.set(MessageFlag::RecentMessage);

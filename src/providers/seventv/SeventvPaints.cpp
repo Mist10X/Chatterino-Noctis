@@ -1,4 +1,5 @@
 #include "providers/seventv/SeventvPaints.hpp"
+#include "common/network/DirectFirstPolicy.hpp"
 
 #include "Application.hpp"
 #include "common/network/NetworkRequest.hpp"
@@ -649,6 +650,7 @@ void SeventvPaints::lookUpChatters()
     query += '}';
 
     NetworkRequest(QUrl(LOOKUP_URL), NetworkRequestType::Post)
+        .attribute(noctis::DirectReadAttribute, true)
         .caller(this)
         .json(QJsonObject{{QStringLiteral("query"), query}})
         // 7TV's GQL doesn't answer POSTs over HTTP/2 from Qt

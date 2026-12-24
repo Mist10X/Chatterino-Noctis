@@ -34,7 +34,8 @@ class TwitchChannel;
 class RewardQueueDialog : public DraggablePopup
 {
 public:
-    RewardQueueDialog(TwitchChannel *channel, QWidget *parent = nullptr);
+    RewardQueueDialog(TwitchChannel *channel, QWidget *parent = nullptr,
+                      QWidget *embedded = nullptr, std::function<bool()> allowed = {});
 
     static void showDialog(TwitchChannel *channel, QWidget *parent = nullptr);
 
@@ -44,6 +45,8 @@ protected:
     void showEvent(QShowEvent *event) override;
 
 private:
+    QWidget *contentRoot_{};
+    std::function<bool()> allowed_;
     void refreshStyle();
     void applySizeConstraints();
     void reload(bool quiet = false);

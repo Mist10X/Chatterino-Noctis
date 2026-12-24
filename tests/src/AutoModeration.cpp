@@ -1,3 +1,4 @@
+#include "providers/twitch/BulkModeration.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
 #include "providers/twitch/AutoModerationJournal.hpp"
 #include <QTemporaryDir>
@@ -137,6 +138,49 @@ TEST(AutoModeration, SpamConfigIsOptInAndRoundTrips)
     EXPECT_FALSE(AntiSpamConfig::decode(invalid));
 }
 
+TEST(AutoModeration, SpamIgnoresOnlyLaughterAndKeepsConsecutiveSemantics)
+{
+    for (const bool consecutive : {true, false})
+    {
+        SpamDetector detector;
+        AntiSpamConfig cfg;
+        cfg.consecutive = consecutive;
+        cfg.ignoreCase = cfg.ignoreSpaces = false;
+        cfg.warn = cfg.punish = true;
+        cfg.warnAt = 2;
+        cfg.punishAt = 3;
+        SpamProgress progress;
+        int serial = 0;
+        const auto hit = [&](const QString &text) {
+            ++serial;
+            return detector.observe(cfg, "1/2", QString::number(serial), text, serial, &progress);
+        };
+        EXPECT_EQ(hit("haha 67"), SpamResult::None);
+        for (const auto &laugh : {QStringLiteral("ХАХАХАХАХА"), QStringLiteral("АхаХАХ!!!"),
+                                  QStringLiteral("ха ха-ха))"), QStringLiteral("ха\u200Bха"),
+                                  QStringLiteral("hAhAhA"), QStringLiteral("XAXA")})
+        {
+            for (int i = 0; i < 6; ++i)
+            {
+                EXPECT_EQ(hit(laugh), SpamResult::None);
+                EXPECT_EQ(progress.step, SpamStep::Laughter);
+                EXPECT_EQ(progress.count, 0);
+            }
+        }
+        if (consecutive)
+            EXPECT_EQ(hit("haha 67"), SpamResult::None);
+        EXPECT_EQ(hit("haha 67"), SpamResult::Warn);
+        EXPECT_EQ(hit("haha 67"), SpamResult::Punish);
+        EXPECT_EQ(hit(QStringLiteral("ахаха, текст")), SpamResult::None);
+        EXPECT_EQ(hit(QStringLiteral("ахаха, текст")), SpamResult::Warn);
+        EXPECT_EQ(hit("@hahaha"), SpamResult::None);
+        EXPECT_EQ(hit("@hahaha"), SpamResult::Warn);
+    }
+
+    Config c{"111", true, true, {}, {{Kind::Words, "haha"}}};
+    EXPECT_TRUE(match(c, "HAHA", {})); // An explicit moderation rule still takes priority.
+}
+
 TEST(AutoModeration, SpamWindowsCountFreshUniqueMessagesPerAuthorAndRoom)
 {
     SpamDetector detector;
@@ -175,6 +219,30 @@ TEST(AutoModeration, SpamWindowsCountFreshUniqueMessagesPerAuthorAndRoom)
     EXPECT_EQ(hit("f", "X", 6), SpamResult::None);
     EXPECT_EQ(hit("g", "X", 30007), SpamResult::None);
     EXPECT_EQ(hit("h", "X", 30008), SpamResult::Warn);
+}
+
+TEST(AutoModeration, WordRulesIgnoreMentionsUnlessExplicitlyTargeted)
+{
+    Config c{"111", true, false, {}, {{Kind::Words, "67", {}, 600, "", true, WordDeleteAction, {}}}};
+    for (const auto &source : {QStringLiteral("message"), QStringLiteral("held")})
+    {
+        EXPECT_FALSE(match(c, "@Viewer67 hi", {}, nullptr, source));
+        EXPECT_FALSE(match(c, "hi @67user, (@name_67)!", {}, nullptr, source));
+        EXPECT_TRUE(match(c, "@viewer67 hi 67!", {}, nullptr, source));
+        EXPECT_TRUE(match(c, "hello 1670", {}, nullptr, source));
+        EXPECT_TRUE(match(c, "mail@site67.org", {}, nullptr, source));
+        EXPECT_TRUE(match(c, "https://example.org/@name67", {}, nullptr, source));
+    }
+    c.rules[0].matchMode = MatchMode::AllWords;
+    c.rules[0].trigger = "67 hello";
+    EXPECT_FALSE(match(c, "hello @67", {}));
+    EXPECT_TRUE(match(c, "hello @67 67", {}));
+    c.rules[0].matchMode = MatchMode::Substring;
+    c.rules[0].trigger = "@viewer67";
+    EXPECT_TRUE(match(c, "@Viewer67 hi", {}));
+    c.rules[0].matchMode = MatchMode::Exact;
+    EXPECT_TRUE(match(c, "@Viewer67", {}));
+    EXPECT_FALSE(match(c, "Viewer67", {}));
 }
 
 TEST(AutoModeration, LiteralWordsAndRewardRouting)
@@ -503,3 +571,94 @@ TEST(AutoModeration, BurstRetainsRecentKeysAndRateLimitIsPerRoom)
     EXPECT_TRUE(gate.take("room2"));
     EXPECT_FALSE(gate.take("room1"));
 }
+
+
+namespace {
+using namespace chatterino;
+class BulkModeration : public ::testing::Test
+{
+protected:
+    QDateTime now = QDateTime::currentDateTimeUtc();
+    std::vector<MessagePtr> log;
+    auto msg(QString user, QString text, int age, QString badge = {})
+    {
+        auto m = std::make_shared<Message>();
+        m->userID = user;
+        m->loginName = "person67_" + user;
+        m->channelName = "example";
+        m->id = QString::number(log.size() + 1);
+        m->messageText = text;
+        m->serverReceivedTime = now.addSecs(-age);
+        if (!badge.isEmpty()) m->twitchBadges.emplace_back(badge, "1");
+        log.push_back(m);
+        return m;
+    }
+    auto hits(const QString &q, int count = 10, bool whole = true)
+    {
+        return bulkmoderation::select(log, "example", "100", "99", q, whole, 5, count, now);
+    }
+};
+TEST_F(BulkModeration, MostRecentUniqueAuthorsEvenWithOutOfOrderEvents)
+{
+    msg("1", "spoiler", 100);
+    msg("2", "spoiler", 30);
+    auto newest = msg("1", "SPOILER!", 5);
+    msg("3", "spoiler", 92);
+    log.push_back(newest);
+    auto rows = hits("spoiler", 2);
+    ASSERT_EQ(rows.size(), 2);
+    EXPECT_EQ(rows[0].message, newest->id);
+    EXPECT_EQ(rows[1].user, "2");
+    EXPECT_EQ(hits("spoiler").size(), 3);
+}
+TEST_F(BulkModeration, OnlyBodyLiteralMatchingWithoutMentionsOrQuotedText)
+{
+    auto m = msg("1", "@test67 @67 спойлеры 167", 6);
+    m->searchText = "67";
+    m->replyParent = msg("2", "67", 700);
+    EXPECT_TRUE(hits("67").empty());
+    EXPECT_TRUE(hits("test67", 10, false).empty());
+    EXPECT_TRUE(hits("спойлер").empty());
+    EXPECT_EQ(hits("СпОйЛеР", 10, false).size(), 1);
+    EXPECT_TRUE(hits(".*").empty());
+    msg("3", "а, СПОЙЛЕР! 67", 2);
+    EXPECT_EQ(hits("спойлер").size(), 1);
+    EXPECT_EQ(hits("67").size(), 1);
+}
+TEST_F(BulkModeration, SkipsOtherChannelsOldDisabledReplayedAndProtected)
+{
+    for (auto flag : {MessageFlag::SharedMessage, MessageFlag::RecentMessage, MessageFlag::Disabled,
+                      MessageFlag::System, MessageFlag::AutoMod, MessageFlag::Whisper, MessageFlag::Subscription})
+        msg("2", "word", 21)->flags.set(flag);
+    msg("3", "word", 15)->channelName = "different";
+    msg("4", "word", 301);
+    msg("5", "word", 1)->id.clear();
+    msg("99", "word", 7);
+    msg("100", "word", 8);
+    for (auto badge : {"broadcaster", "moderator", "vip", "admin", "staff", "lead_moderator"})
+    {
+        msg(badge, "word", 7, badge);
+    }
+    msg("6", "word", 10);
+    msg("6", "unrelated", 5, "vip");
+    EXPECT_TRUE(hits("word").empty());
+    auto m = msg("7", "word", 3);
+    const auto rows = hits("word");
+    ASSERT_EQ(rows.size(), 1);
+    EXPECT_TRUE(bulkmoderation::unchanged(rows[0], m, "example", "100", "99"));
+    m->flags.set(MessageFlag::Disabled);
+    EXPECT_FALSE(bulkmoderation::unchanged(rows[0], m, "example", "100", "99"));
+}
+TEST_F(BulkModeration, InvalidInputNeverBroadensTheSearchOrTurnsTimeoutIntoBan)
+{
+    msg("1", "test", 0);
+    EXPECT_TRUE(hits(" ").empty());
+    EXPECT_TRUE(hits("test", 0).empty());
+    EXPECT_TRUE(hits("test", 51).empty());
+    EXPECT_EQ(bulkmoderation::seconds(10, 60), 600);
+    EXPECT_EQ(bulkmoderation::seconds(14, 86400), 1209600);
+    EXPECT_FALSE(bulkmoderation::seconds(15, 86400));
+    EXPECT_FALSE(bulkmoderation::seconds(0, 60));
+    EXPECT_FALSE(bulkmoderation::seconds(3, 0));
+}
+} // namespace

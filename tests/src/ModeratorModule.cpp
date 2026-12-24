@@ -1,4 +1,4 @@
-#include "providers/twitch/ModeratorModule.hpp"
+#include "providers/twitch/SignedMatcher.hpp"
 #include "providers/twitch/ModeratorReplyFeatures.hpp"
 #include "Test.hpp"
 #include <QJsonArray>

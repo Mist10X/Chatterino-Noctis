@@ -119,6 +119,7 @@
 #include <QAbstractButton>
 #include <QThread>
 #include <QCommandLineParser>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -145,6 +146,7 @@
 #include <QResizeEvent>
 #include <QTableWidget>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QCursor>
@@ -164,6 +166,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTextBrowser>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -1726,6 +1729,8 @@ int main(int argc, char **argv)
                         "card's chat view (synthetic, no avatar download)")},
         {{QStringLiteral("show-moderation")},
          QStringLiteral("Show the moderation strip as for a moderator")},
+        {{QStringLiteral("usercard-moderation-state-check")},
+         QStringLiteral("Check local timeout choices and moderation states offline")},
         {{QStringLiteral("toast-demo")},
          QStringLiteral("Render two highlight cards on a plain widget")},
         {{QStringLiteral("whats-new-sizing-check")},
@@ -1836,6 +1841,88 @@ int main(int argc, char **argv)
 #ifndef LEAFYRINO_BASELINE_USERCARD_PREVIEW
     installMenuStyle();
     noctistooltip::install();
+    if (parser.isSet(QStringLiteral("usercard-moderation-state-check")))
+    {
+        const auto savedButtons = app.settings.timeoutButtons.getValue();
+        const auto savedReasons = app.settings.timeoutButtonReasons.getValue();
+        const std::vector<TimeoutButton> repeated{
+            {"m", 10}, {"m", 10}, {"m", 10}, {"m", 10},
+            {"m", 10}, {"h", 1}, {"h", 12}, {"h", 2}};
+        QJsonArray checks;
+        bool ok = true;
+        const auto check = [&](const char *name, bool pass) {
+            checks.append(QJsonObject{{"name", name}, {"ok", pass}});
+            ok &= pass;
+        };
+        const auto run = [&](const std::vector<QString> &reasons) {
+            auto configured = repeated;
+            if (!reasons.empty())
+                configured.push_back({"m", 60});  // Same duration and reason as 1h.
+            app.settings.timeoutButtons.setValue(configured);
+            app.settings.timeoutButtonReasons.setValue(reasons);
+            Split split(nullptr);
+            UserInfoPopup card(false, &split, true);
+            card.setAttribute(Qt::WA_DeleteOnClose, false);
+            card.setAttribute(Qt::WA_DontShowOnScreen);
+            card.setOverrideScale(parser.value(QStringLiteral("scale")).toFloat());
+            UserInfoPreviewData data;
+            data.userId = "4242";
+            data.login = "fixture_viewer";
+            data.displayName = "Fixture_Viewer";
+            data.messages = std::make_shared<Channel>("fixture_room", Channel::Type::None);
+            card.setOfflinePreviewData(data);
+            card.show();
+            card.previewModerationStrip(false);
+            owntimeout::pump(90);
+            auto *counts = card.findChild<QLabel *>("UsercardModerationCounts");
+            auto *status = card.findChild<QLabel *>("UsercardPunishmentStatus");
+            const auto format = [](const QString &bans, const QString &timeouts) {
+                return uiText("Bans: %1 · Timeouts: %2").arg(bans, timeouts);
+            };
+            check("Loading moderation history must not imply zero punishments",
+                  counts && counts->isVisibleTo(&card) && counts->text() == format("—", "—") &&
+                  status && status->isVisibleTo(&card) && status->text() == uiText("Checking..."));
+            card.previewModerationTimeout(QDateTime::currentDateTimeUtc().addSecs(600));
+            check("A confirmed timeout can appear while counts are still loading",
+                  status && (status->text() == uiText("Timeout · %1").arg(formatUiTime(600)) ||
+                             status->text() == uiText("Timeout · %1").arg(formatUiTime(599))) &&
+                  counts && counts->text() == format("—", "—"));
+            card.previewModerationStrip(true);
+            owntimeout::pump(90);
+            check("A confirmed unrestricted preview replaces the countdown and restores zero counts",
+                  counts && counts->text() == format("0", "0") &&
+                  status && status->text() == uiText("Not banned"));
+            QList<int> durations;
+            QStringList descriptions;
+            for (const auto *button : card.findChildren<QWidget *>("UsercardTimeoutButton"))
+                if (button->isVisibleTo(&card))
+                {
+                    durations.append(button->property("durationSeconds").toInt());
+                    descriptions.append(button->accessibleName());
+                }
+            if (reasons.empty())
+                check("Five identical ten-minute buttons collapse without reordering other durations",
+                      durations == QList<int>{600, 3600, 43200, 7200});
+            else
+                check("Equal durations with distinct saved reasons remain separate",
+                      durations == QList<int>{600, 600, 3600, 43200, 7200} &&
+                      descriptions.at(0).contains("spam") && descriptions.at(1).contains("spoiler"));
+            check("Opening the card leaves all original shortcuts and reasons untouched",
+                  app.settings.timeoutButtons.getValue() == configured &&
+                  app.settings.timeoutButtonReasons.getValue() == reasons);
+            const auto path = parser.value(QStringLiteral("screenshot"));
+            if (!path.isEmpty())
+                card.grab().save(reasons.empty() ? path : path + QStringLiteral(".reasons.png"));
+        };
+        run({});
+        run({"spam", "spoiler", "spam", "spam", "spoiler"});
+        app.settings.timeoutButtons.setValue(savedButtons);
+        app.settings.timeoutButtonReasons.setValue(savedReasons);
+        QFile output(parser.value(QStringLiteral("report")));
+        if (output.open(QIODevice::WriteOnly))
+            output.write(QJsonDocument(QJsonObject{{"checks", checks}, {"ok", ok}}).toJson());
+        return ok ? 0 : 30;
+    }
 #    ifdef NOCTIS_PUBLIC_RELAY
     if (parser.isSet(QStringLiteral("feedback-checks")))
     {
@@ -3096,14 +3183,61 @@ int main(int argc, char **argv)
         dialog->show();
         owntimeout::pump(750);
         auto *tabs = dialog->findChild<QTabWidget *>();
-        bool ok = tabs && tabs->count() == 3;
+        bool ok = true;
         QJsonArray checks;
         const auto report = [&](QString name, bool pass) {
             checks.push_back(QJsonObject{{"name", name}, {"ok", pass}}); ok &= pass;
         };
-        report("Workspace retains its test label", dialog->windowTitle() == uiText("Moderation workspace (test)"));
+        report("Moderation workspace has its final title and five sections",
+               tabs && tabs->count() == 5 && dialog->windowTitle() == uiText("Moderation workspace"));
+        report("Workspace uses one integrated caption",
+               dialog->windowFlags().testFlag(Qt::FramelessWindowHint) &&
+               dialog->findChildren<QWidget *>("NoctisDialogHeader").size() == 1);
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        {
+            const auto hwnd = reinterpret_cast<HWND>(dialog->winId());
+            RECT frame{};
+            POINT origin{};
+            report("Windows adds no caption above the moderation workspace",
+                   IsWindow(hwnd) && GetWindowRect(hwnd, &frame) &&
+                   ClientToScreen(hwnd, &origin) && origin.y == frame.top &&
+                   (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION);
+        }
+#endif
+        report("Workspace header offers close only",
+               dialog->findChild<QToolButton *>("DialogClose") &&
+               !dialog->findChild<QToolButton *>("DialogMinimize") &&
+               !dialog->findChild<QToolButton *>("DialogMaximize"));
         report("Journal starts compact and remains resizable",
-               dialog->height() <= 530 && dialog->maximumHeight() > dialog->height());
+               dialog->height() <= 580 && dialog->maximumHeight() > dialog->height());
+        const auto reviewFits = [](QWidget *page) {
+            auto *queue = page->findChild<QTableWidget *>("AppealQueue");
+            auto *history = page->findChild<QTextEdit *>("AppealHistoryText");
+            auto *reply = page->findChild<QLineEdit *>("AppealResolution");
+            auto *templates = page->findChild<QComboBox *>("AppealTemplates");
+            if (!queue || !history || !reply || !templates ||
+                queue->mapTo(page, queue->rect().topRight()).x() >=
+                    history->mapTo(page, QPoint{}).x() ||
+                history->viewport()->height() < history->fontMetrics().lineSpacing())
+                return false;
+            QList<QWidget *> controls{queue, history, reply, templates};
+            for (auto *button : page->findChildren<QPushButton *>())
+                if (button->isVisible())
+                    controls.append(button);
+            QList<QRect> occupied;
+            for (auto *widget : controls)
+            {
+                const QRect box(widget->mapTo(page, QPoint{}), widget->size());
+                if (!widget->isVisible() || !page->rect().contains(box))
+                    return false;
+                for (const auto &other : occupied)
+                    if (other.intersects(box))
+                        return false;
+                occupied.append(box);
+            }
+            return true;
+        };
         if (tabs)
         {
             for (int i = 0; i < tabs->count(); ++i)
@@ -3112,6 +3246,108 @@ int main(int argc, char **argv)
                 owntimeout::pump(80);
                 auto *table = tabs->widget(i)->findChild<QTableWidget *>();
                 const auto tab = tabs->tabText(i);
+                if (i == 3)
+                {
+                    auto *page = tabs->widget(i);
+                    report("Rewards are embedded in the workspace",
+                           page->objectName() == QStringLiteral("ModerationRewards") ||
+                               page->findChild<QWidget *>("ModerationRewards"));
+                    const auto path = parser.value(QStringLiteral("screenshot"));
+                    if (!path.isEmpty()) dialog->grab().save(path + QStringLiteral(".%1.png").arg(i));
+                    continue;
+                }
+                if (i == 2)
+                {
+                    auto *page = tabs->widget(i);
+                    auto *status = page->findChild<QComboBox *>("UnbanRequestStatus");
+                    auto *resolution = page->findChild<QLineEdit *>("AppealResolution");
+                    report("Unban requests offer history and constrained reply templates",
+                           status && status->count() == 5 && status->currentData().toString() == "pending" &&
+                               resolution && resolution->maxLength() == 500 &&
+                               page->findChild<QComboBox *>("AppealTemplates"));
+                    owntimeout::pump(350);
+                    auto *queue = page->findChild<QTableWidget *>("AppealQueue");
+                    auto *search = page->findChild<QLineEdit *>("AppealSearch");
+                    auto *name = page->findChild<QLabel *>("AppealName");
+                    auto *sections = page->findChild<QTabBar *>("AppealHistoryTabs");
+                    auto *history = page->findChild<QTextEdit *>("AppealHistoryText");
+                    auto *earlier = page->findChild<QPushButton *>("AppealEarlier");
+                    const bool ready = queue && queue->rowCount() == 3 && search && name &&
+                                       sections && sections->count() == 3 && history &&
+                                       history->isReadOnly() && earlier && resolution;
+                    report("Appeal history, queue and reply use the same legible antialiased font",
+                           ready && history->font().pointSizeF() >= 11.5 &&
+                           history->font().weight() >= QFont::DemiBold &&
+                           history->font().styleStrategy() == QFont::PreferAntialias &&
+                           history->font().family() == dialog->font().family() &&
+                           queue->font().pointSizeF() == history->font().pointSizeF() &&
+                           resolution->font().pointSizeF() == history->font().pointSizeF());
+                    report("Appeal review has a left queue and separate non-overlapping controls",
+                           ready && reviewFits(page));
+                    if (ready)
+                    {
+                        const auto reviewing = [&](const QString &login) {
+                            return name->text().contains(login, Qt::CaseInsensitive) &&
+                                   history->toPlainText().contains(login, Qt::CaseInsensitive);
+                        };
+                        report("First request opens with literal chat text, without enabling decisions in preview",
+                               queue->currentRow() == 0 && sections->currentIndex() == 0 &&
+                               reviewing("ExampleUser") && history->toPlainText().contains("<chat>") &&
+                               earlier->isVisible() && earlier->isEnabled() && !resolution->isEnabled());
+                        earlier->click();
+                        owntimeout::pump(350);
+                        report("Overlapping history pages preserve unique messages and stop at the end",
+                               history->toPlainText().count("Older #1") == 1 &&
+                               history->toPlainText().count("<chat>") == 1 &&
+                               (!earlier->isVisible() || !earlier->isEnabled()));
+                        sections->setCurrentIndex(1);
+                        owntimeout::pump(350);
+                        report("Past punishments are separate from chat",
+                               history->toPlainText().contains("ModExample") &&
+                               !history->toPlainText().contains("<chat>"));
+                        const auto actionPath = parser.value(QStringLiteral("screenshot"));
+                        if (!actionPath.isEmpty())
+                            dialog->grab().save(actionPath + QStringLiteral(".actions.png"));
+                        sections->setCurrentIndex(2);
+                        owntimeout::pump(350);
+                        report("Moderator notes are separate from chat and punishments",
+                               history->toPlainText().contains("NoteExample") &&
+                               !history->toPlainText().contains("<chat>"));
+                        sections->setCurrentIndex(0);
+                        queue->setCurrentCell(1, 0);
+                        owntimeout::pump(350);
+                        report("Switching requests replaces both the applicant and their history",
+                               reviewing("ExampleSender") &&
+                               !history->toPlainText().contains("ExampleUser", Qt::CaseInsensitive) &&
+                               !history->toPlainText().contains("Older #1") &&
+                               !history->toPlainText().contains("NoteExample"));
+                        search->setText("no_such_applicant");
+                        owntimeout::pump(350);
+                        report("An empty queue hides the previous applicant and prevents a decision",
+                               (!name->isVisible() || !name->text().contains("ExampleSender", Qt::CaseInsensitive)) &&
+                               (!history->isVisible() || history->toPlainText().isEmpty()) &&
+                               (!resolution->isVisible() || !resolution->isEnabled()));
+                        search->setText("thirdviewer");
+                        owntimeout::pump(350);
+                        report("The queue selects the visible applicant when filtering by login",
+                               reviewing("ThirdViewer") && !history->toPlainText().contains("ExampleSender", Qt::CaseInsensitive));
+                        search->clear();
+                        queue->setCurrentCell(1, 0);
+                        owntimeout::pump(35);
+                        queue->setCurrentCell(0, 0);
+                        owntimeout::pump(350);
+                        report("A late reply cannot replace the restored first applicant",
+                               reviewing("ExampleUser") && !history->toPlainText().contains("ExampleSender", Qt::CaseInsensitive) &&
+                               !history->toPlainText().contains("ThirdViewer", Qt::CaseInsensitive));
+                    }
+                }
+                if (i == 4)
+                {
+                    report("Moderator totals contain exactly two unique bans, no role changes or untimeouts",
+                        table && table->rowCount() == 1 && table->columnCount() == 7 &&
+                        table->item(0, 1)->text() == "2" && table->item(0, 2)->text() == "0" &&
+                        table->item(0, 6)->text() == "2");
+                }
                 report(tab + " fixture rows", table && table->rowCount() > 0);
                 bool columnsReachable = table && table->horizontalScrollBar()->maximum() == 0;
                 if (table && !columnsReachable && dialog->width() < 720)
@@ -3124,7 +3360,7 @@ int main(int argc, char **argv)
                 report(tab + " columns fit or are reachable on a narrow screen", columnsReachable);
                 if (i == 0)
                 {
-                    report("The previous message header fits its column",
+                    report("The message context header fits its column",
                         table && table->columnWidth(4) >= table->horizontalHeader()->sectionSizeHint(4));
                     report("Action journal follows advancing and empty pages, deduplicating actions",
                         table && table->rowCount() == 4 &&
@@ -3132,16 +3368,18 @@ int main(int argc, char **argv)
                     report("Action journal shows the localized VIP role action",
                         table && table->rowCount() == 4 &&
                             table->item(2, 1)->text() == uiText("VIP granted"));
-                    report("Last chat column matches only original chat before the action",
+                    report("Context is limited to punishments and excludes held, foreign or mismatched chat",
                         table && table->rowCount() == 4 &&
-                            table->horizontalHeaderItem(4)->text() == uiText("Previous message") &&
-                            table->item(0, 4)->text() == QStringLiteral("Earlier chat message from ExampleUser") &&
-                            table->item(1, 4)->text() == QStringLiteral("Earlier chat recovered from page six") &&
-                            table->item(2, 4)->text() == uiText("No earlier chat message found."));
+                            table->horizontalHeaderItem(4)->text() == uiText("Message context") &&
+                            table->item(0, 4)->text().contains(QStringLiteral("Earlier chat message from ExampleUser")) &&
+                            table->item(1, 4)->text() == QStringLiteral("—") &&
+                            table->item(2, 4)->text() == QStringLiteral("—"));
                 }
                 bool fit = true;
                 for (auto *button : tabs->widget(i)->findChildren<QPushButton *>())
                 {
+                    if (button->width() < button->minimumSizeHint().width())
+                        qWarning() << "Button overflow" << button->text() << button->size() << button->minimumSizeHint();
                     fit &= button->width() >= button->minimumSizeHint().width();
                     if (i > 0 && (button->text() == uiText("Allow") || button->text() == uiText("Deny") ||
                         button->text() == uiText("Approve unban") || button->text() == uiText("Deny request")))
@@ -3152,6 +3390,77 @@ int main(int argc, char **argv)
                 if (!path.isEmpty()) dialog->grab().save(path + QStringLiteral(".%1.png").arg(i));
             }
         }
+        if (tabs)
+        {
+            auto *enter = dialog->findChild<QPushButton *>("OpenBulkModeration");
+            auto *page = dialog->findChild<QWidget *>("BulkModerationPage");
+            auto *term = dialog->findChild<QLineEdit *>("BulkQuery");
+            auto *find = dialog->findChild<QPushButton *>("BulkFind");
+            auto *action = dialog->findChild<QComboBox *>("BulkAction");
+            auto *view = dialog->findChild<QTableWidget *>("BulkMatches");
+            auto *apply = dialog->findChild<QPushButton *>("BulkApply");
+            auto *typed = dialog->findChild<QLineEdit *>("BulkConfirmChannel");
+            auto *cancel = dialog->findChild<QPushButton *>("BulkCancel");
+            auto *back = dialog->findChild<QPushButton *>("BulkBack");
+            const auto path = parser.value(QStringLiteral("screenshot"));
+            report("Bulk action sits apart from the five tabs", enter && enter->isVisible() &&
+                enter->width() >= enter->minimumSizeHint().width() && !enter->geometry().intersects(tabs->tabBar()->geometry()));
+            if (enter && page && term && find && action && view && apply && typed && cancel && back)
+            {
+                enter->click();
+                owntimeout::pump(60);
+                report("No blank bulk search or implicit action", page->isVisible() &&
+                    !find->isEnabled() && !apply->isEnabled() && !tabs->isVisible());
+                term->setText(uiText("Spoiler in the next scene").section(u' ', 0, 0));
+                find->click();
+                owntimeout::pump(120);
+                report("Bulk selection deduplicates users", view->rowCount() == 4 &&
+                    view->item(0, 0)->text() == "melon" && apply->isEnabled() && !typed->isVisible());
+                if (view->rowCount() == 4)
+                {
+                    if (!path.isEmpty()) dialog->grab().save(path + ".bulk.png");
+                    term->setText("no match here");
+                    report("Changing a query discards all targets", view->rowCount() == 0 && !apply->isEnabled());
+                    term->setText(uiText("Spoiler in the next scene").section(u' ', 0, 0));
+                    find->click();
+                    action->setCurrentIndex(2);
+                    apply->click();
+                    owntimeout::pump(90);
+                    typed->setText("wrong_room");
+                    report("Permanent ban needs channel confirmation", typed->isVisible() &&
+                        !apply->isEnabled() && !term->isEnabled() && !view->isEnabled());
+                    typed->setText("example_channel");
+                    report("Correct channel arms only the pending confirmation", apply->isEnabled());
+                    cancel->click();
+                    action->setCurrentIndex(0);
+                    view->item(2, 0)->setCheckState(Qt::Unchecked);
+                    apply->click();
+                    report("Double click does not execute a bulk action", !apply->isEnabled());
+                    owntimeout::pump(460);
+                    apply->click();
+                    owntimeout::pump(690);
+                    report("Only checked unrestricted users are processed once", !apply->isVisible() &&
+                        view->item(0, 3)->text() == uiText("Applied") &&
+                        view->item(1, 3)->text() == uiText("Already restricted") &&
+                        view->item(2, 3)->text() == uiText("Excluded") &&
+                        view->item(3, 3)->text() == uiText("Applied"));
+                    if (!path.isEmpty()) dialog->grab().save(path + ".results.png");
+                    find->click();
+                    apply->click();
+                    owntimeout::pump(460);
+                    apply->click();
+                    cancel->click();
+                    owntimeout::pump(250);
+                    report("Stop cancels even a delayed status reply", view->item(0, 3)->text() == uiText("Not sent") &&
+                        view->item(3, 3)->text() == uiText("Not sent") && back->isEnabled());
+                }
+                back->click();
+                owntimeout::pump(30);
+                report("Returns to the same section without stale targets", tabs->isVisible() && view->rowCount() == 0);
+            }
+            else report("Missing bulk controls", false);
+        }
+
         {
             const auto previousScale = app.settings.uiScale.getValue();
             app.settings.uiScale.setValue(1.5F);
@@ -3205,35 +3514,79 @@ int main(int argc, char **argv)
             report("Selected chat text has separate space above the journal status",
                 readable(status) && detail && detail->isVisible() && belowTable(detail) && aboveStatus(detail) &&
                     detail->viewport()->height() >= detail->fontMetrics().lineSpacing() &&
-                    detail->toPlainText() == QStringLiteral("Earlier chat message from ExampleUser") &&
+                    detail->toPlainText().contains(QStringLiteral("Earlier chat message from ExampleUser")) &&
+                    detail->toPlainText().contains(QStringLiteral("Earlier chat recovered from page six")) &&
+                    !detail->toPlainText().contains(QStringLiteral("local copy")) &&
+                    !detail->toPlainText().contains(QStringLiteral("must not appear")) &&
                     prompt && !prompt->isVisible());
             if (!path.isEmpty())
                 compact->grab().save(path + QStringLiteral(".compact-selected.png"));
+            if (tabs && tabs->count() > 2)
+            {
+                tabs->setCurrentIndex(2);
+                owntimeout::pump(350);
+                compact->resize(compact->minimumSize());
+                owntimeout::pump(80);
+                report("The compact scaled appeal review keeps the queue, history and reply controls apart",
+                       reviewFits(tabs->widget(2)));
+                if (!path.isEmpty())
+                    compact->grab().save(path + QStringLiteral(".compact-appeals.png"));
+            }
             app.settings.uiScale.setValue(previousScale);
         }
         bool linkLabeled = false;
         for (auto *button : dialog->findChildren<QPushButton *>())
             linkLabeled |= button->text() == uiText("Twitch Mod View");
         report("Twitch link is labeled as an external moderation view", linkLabeled);
-        report("Journal batches independent senders without exceeding three in flight",
-               dialog->property("ModerationWorkspaceFixturePeakRequests").toInt() == 3 &&
-               dialog->property("ModerationWorkspaceFixturePeakBatch").toInt() == 2);
+        const int peakBatch = dialog->property("ModerationWorkspaceFixturePeakBatch").toInt();
+        const int priorOperations = dialog->property("ModerationWorkspaceFixtureContextOperations").toInt();
+        report("Journal only requests history for two punishments, including six pages for the first",
+               dialog->property("ModerationWorkspaceFixturePeakRequests").toInt() == 2 &&
+               peakBatch >= 1 && peakBatch <= 2 && priorOperations == 7);
         if (tabs)
             tabs->setCurrentIndex(0);
         auto *journal = tabs ? tabs->widget(0)->findChild<QTableWidget *>() : nullptr;
+        auto *filters = dialog->findChild<QPushButton *>("JournalFilters");
+        auto *kind = dialog->findChild<QComboBox *>("JournalKind");
+        report("Journal offers collapsible action filters", filters && filters->isCheckable() && kind);
+        if (filters && kind && journal && journal->rowCount() == 4)
+        {
+            if (!filters->isChecked())
+                filters->click();
+            owntimeout::pump(60);
+            const auto matchesFilter = [&](int index, const QString &label) {
+                kind->setCurrentIndex(index);
+                owntimeout::pump(100);
+                if (journal->rowCount() != 4 || kind->currentIndex() != index)
+                    return false;
+                for (int row = 0; row < journal->rowCount(); ++row)
+                {
+                    const bool matches = index == 0 || journal->item(row, 1)->text() == label;
+                    if (journal->isRowHidden(row) == matches)
+                        return false;
+                }
+                return true;
+            };
+            report("Ban filter shows only bans", kind->isVisible() && matchesFilter(1, uiText("Ban")));
+            report("Timeout filter excludes untimeouts", matchesFilter(2, uiText("Timeout")));
+            report("Resetting filters restores all rows", matchesFilter(0, {}));
+            filters->click();
+            owntimeout::pump(60);
+            report("Filters collapse without modifying the journal", !kind->isVisible());
+        }
         QPushButton *refresh = nullptr;
         if (tabs)
             for (auto *button : tabs->widget(0)->findChildren<QPushButton *>())
                 if (button->text() == uiText("Refresh"))
                     refresh = button;
-        const auto priorOperations = dialog->property("ModerationWorkspaceFixtureContextOperations").toInt();
         if (refresh)
             refresh->click();
         owntimeout::pump(520);
         report("Refreshing reuses verified predecessors without replaying older pages",
                refresh && journal && journal->rowCount() == 4 &&
-               journal->item(1, 4)->text() == QStringLiteral("Earlier chat recovered from page six") &&
-               dialog->property("ModerationWorkspaceFixtureContextOperations").toInt() - priorOperations == 2);
+               journal->item(0, 4)->text().contains(QStringLiteral("Earlier chat message from ExampleUser")) &&
+               journal->item(1, 4)->text() == QStringLiteral("—") &&
+               dialog->property("ModerationWorkspaceFixtureContextOperations").toInt() == priorOperations);
         QFile output(parser.value(QStringLiteral("report")));
         if (output.open(QIODevice::WriteOnly)) output.write(QJsonDocument(QJsonObject{{"checks", checks}, {"ok", ok}}).toJson());
         return ok ? 0 : 55;

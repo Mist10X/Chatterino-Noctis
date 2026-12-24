@@ -8,7 +8,10 @@
 
 #include "Application.hpp"
 #include "common/Literals.hpp"
+#include "common/network/DirectFirstPolicy.hpp"
 #include "common/network/NetworkResult.hpp"
+#include "common/network/RetryAfterDelay.hpp"
+#include <QRandomGenerator>
 #include "common/QLogging.hpp"
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
@@ -57,7 +60,6 @@ using namespace seventv::eventapi;
 // These declarations won't throw an exception.
 const QString CHANNEL_HAS_NO_EMOTES("This channel has no 7TV channel emotes.");
 const QString EMOTE_LINK_FORMAT("https://7tv.app/emotes/%1");
-constexpr int CHANNEL_EMOTE_TIMEOUT_RETRY_DELAY_MS = 2000;
 constexpr int CHANNEL_EMOTE_TIMEOUT_MAX_ATTEMPTS = 3;
 constexpr std::chrono::minutes SEVENTV_DECODED_FRAME_CACHE_LIFETIME{4};
 
@@ -240,20 +242,22 @@ void maybeRetryTimeoutRequest(const QString &channelId,
 
     const auto status = result.status().value_or(0);
     const bool temporaryFailure =
-        status == 429 || status >= 500 ||
+        noctis::interruptedDownload(status, result.error()) ||
+        status == 408 || status == 429 || status >= 500 ||
         (status == 0 &&
          (result.error() == QNetworkReply::TimeoutError ||
           result.error() == QNetworkReply::HostNotFoundError ||
           result.error() == QNetworkReply::RemoteHostClosedError ||
           result.error() == QNetworkReply::TemporaryNetworkFailureError ||
           result.error() == QNetworkReply::ConnectionRefusedError));
-    if (temporaryFailure &&
+    const int delay = noctis::channelEmoteRetryMs(result.retryAfter());
+    if (temporaryFailure && delay >= 0 &&
         attempt < CHANNEL_EMOTE_TIMEOUT_MAX_ATTEMPTS)
     {
         qCWarning(chatterinoSeventv)
             << "Temporary failure fetching 7TV channel emotes for" << channelId
             << "- retrying attempt" << (attempt + 1);
-        QTimer::singleShot(CHANNEL_EMOTE_TIMEOUT_RETRY_DELAY_MS,
+        QTimer::singleShot(delay + QRandomGenerator::global()->bounded(750),
                            [retry = std::forward<RetryFn>(retry)]() mutable {
                                retry();
                            });

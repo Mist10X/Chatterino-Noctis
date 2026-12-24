@@ -41,26 +41,4 @@ bool permitted(const Policy *policy, const QString &account,
                const QString &roleAccount, const QSet<QString> &moderated,
                const QString &channel, bool fresh, bool currentModerator);
 
-struct MatchRule {
-    QStringList triggers;
-    bool exact = true;
-    bool allWords = false;
-    QList<QStringList> wordSets;
-};
-
-// Sandboxed, signed matching logic; cannot actually send a message, touch
-// credentials, files, network, native code or UI. Returns a local rule index.
-class Matcher {
-public:
-    explicit Matcher(const QByteArray &source);
-    ~Matcher();
-    Matcher(const Matcher &) = delete;
-    Matcher &operator=(const Matcher &) = delete;
-    bool valid() const;
-    std::optional<size_t> match(const QString &text,
-                               const std::vector<MatchRule> &rules);
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-}  // namespace chatterino::moderator
+} // namespace chatterino::moderator

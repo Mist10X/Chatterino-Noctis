@@ -14,11 +14,15 @@
 #include "messages/MessageBuilder.hpp"
 #include "messages/MessageElement.hpp"
 #include "providers/twitch/AutoModeration.hpp"
-#include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutomationEventFields.hpp"
 #include "providers/twitch/eventsub/Controller.hpp"
+#include "providers/twitch/eventsub/HeldQueue.hpp"
+#include "providers/twitch/JournalDeletion.hpp"
+#include "common/UiLanguage.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "providers/twitch/eventsub/MessageHandlers.hpp"
 #include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
+#include "providers/twitch/LiveRestriction.hpp"
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
@@ -32,6 +36,7 @@
 #include "util/PostToThread.hpp"
 
 #include <boost/json.hpp>
+#include <QCoreApplication>
 #include <QTimer>
 #include <QVariant>
 #include <QVector>
@@ -46,6 +51,26 @@ namespace {
 
 using namespace chatterino;
 using namespace chatterino::eventsub;
+
+void notifyAutoModSubscription(const SubscriptionRequest &request,
+                               const QString &session, heldqueue::Link state)
+{
+    const bool holds = request.subscriptionType == "automod.message.hold";
+    if (!holds && request.subscriptionType != "automod.message.update")
+        return;
+    for (const auto &[key, room] : request.conditions)
+    {
+        if (key != "broadcaster_user_id")
+            continue;
+        // Never capture the request's authentication fields or notify while
+        // holding the EventSub controller's subscription mutex.
+        QTimer::singleShot(0, QCoreApplication::instance(),
+                           [roomId = room, actor = request.ownerTwitchUserID, session, holds, state] {
+            heldqueue::link(roomId, actor, session, holds, state);
+        });
+        return;
+    }
+}
 
 namespace channel_moderate = lib::payload::channel_moderate::v2;
 
@@ -182,6 +207,8 @@ void Connection::onSessionWelcome(
     qCDebug(LOG) << "On session welcome:" << payload.id.c_str();
 
     this->sessionID = QString::fromStdString(payload.id);
+    for (const auto &request : this->subscriptions)
+        notifyAutoModSubscription(request, this->sessionID, heldqueue::Link::Ready);
 }
 
 void Connection::onNotification(const lib::messages::Metadata &metadata,
@@ -205,6 +232,9 @@ void Connection::onClose(std::unique_ptr<lib::Listener> self,
     {
         return;
     }
+
+    for (const auto &request : this->subscriptions)
+        notifyAutoModSubscription(request, this->sessionID, heldqueue::Link::Interrupted);
 
     app->getEventSub()->reconnectConnection(std::move(self), reconnectURL,
                                             this->subscriptions);
@@ -295,6 +325,22 @@ void Connection::onChannelModerate(
     std::visit(
         [&](auto &&action) {
             using Action = std::remove_cvref_t<decltype(action)>;
+            if constexpr (std::is_same_v<Action, channel_moderate::Delete>)
+            {
+                if (!payload.event.isFromSharedChat() && !this->twitchUserID.isEmpty())
+                {
+                    runInGuiThread([channelPtr, now, actor = this->twitchUserID,
+                                    room = payload.event.broadcasterUserID.qt(),
+                                    uid = action.userID.qt(),
+                                    moderator = payload.event.moderatorUserID.qt(),
+                                    messageId = action.messageID.qt(), body = action.messageBody.qt()] {
+                        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+                        const auto *source = dynamic_cast<TwitchChannel *>(channelPtr.get());
+                        if (source && source->roomId() == room && account && account->getUserId() == actor)
+                            journalDeletion::remember(actor, room, uid, moderator, messageId, body, now);
+                    });
+                }
+            }
             static_assert(CanMakeModMessage<Action> ||
                               CanHandleModMessage<Action> ||
                               std::is_same_v<Action, std::string>,
@@ -351,6 +397,9 @@ void Connection::onChannelModerate(
                             source->roomId() != room)
                             return;
                         msg->id = id;
+                        if (!id.isEmpty() && source->hasModRights() && !record.contains("source"))
+                            liveRestriction::observe(accountId, room, record.value("targetId").toString(),
+                                {liveRestriction::Kind::Lift, liftHistory::time(record), {}});
                         const auto name = liftHistory::fileName(accountId, room);
                         if (!id.isEmpty() && !name.isEmpty() && !getApp()->isTest())
                         {
@@ -435,8 +484,12 @@ void Connection::onChannelModerate(
                             {"actor", event.moderatorUserLogin.qt()}, {"actorName", event.moderatorUserName.qt()},
                             {"targetId", action.userID.qt()}, {"target", action.userLogin.qt()},
                             {"targetName", action.userName.qt()}};
+                        QDateTime timeoutEnd;
                         if constexpr (std::is_base_of_v<channel_moderate::Timeout, Action>)
                         {
+                            timeoutEnd = QDateTime::fromMSecsSinceEpoch(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    action.expiresAt.time_since_epoch()).count(), Qt::UTC);
                             const std::chrono::system_clock::time_point stamp{
                                 std::chrono::milliseconds{now.toMSecsSinceEpoch()}};
                             const auto duration = std::chrono::round<std::chrono::seconds>(action.expiresAt - stamp).count();
@@ -445,12 +498,17 @@ void Connection::onChannelModerate(
                         }
                         if (event.isFromSharedChat())
                             record.insert("source", event.sourceBroadcasterUserLogin->qt());
-                        runInGuiThread([channelPtr, accountId, room, record] {
+                        runInGuiThread([channelPtr, accountId, room, record, timeoutEnd] {
                             const auto account = getApp()->getAccounts()->twitch.getCurrent();
                             const auto *source = dynamic_cast<TwitchChannel *>(channelPtr.get());
                             if (getApp()->isTest() || !source || !account || account->isAnon() ||
                                 account->getUserId() != accountId || source->roomId() != room)
                                 return;
+                            if (source->hasModRights() && !record.contains("source"))
+                                liveRestriction::observe(accountId, room, record.value("targetId").toString(),
+                                    {record.value("kind").toString() == u"ban" ? liveRestriction::Kind::Ban
+                                                                               : liveRestriction::Kind::Timeout,
+                                     liftHistory::time(record), timeoutEnd});
                             const auto name = liftHistory::fileName(accountId, room);
                             if (!name.isEmpty() &&
                                 !liftHistory::append(getApp()->getPaths().cacheFilePath(name), record, QDateTime::currentDateTimeUtc()))
@@ -489,7 +547,21 @@ void Connection::onAutomodMessageHold(
     const auto author = payload.event.userLogin.qt();
     const auto messageId = payload.event.messageID.qt();
     const auto text = payload.event.message.text.qt();
-    runInGuiThread([channel, message, messageAlert, room, sender, author, messageId, text, held, time] {
+    const auto reason = std::visit([](const auto &value) -> QString {
+        using Reason = std::remove_cvref_t<decltype(value)>;
+        if constexpr (std::is_same_v<Reason, lib::automod::AutomodReason>)
+            return uiText("%1 level %2").arg(uiText(value.category.qt()), QString::number(value.level));
+        else if constexpr (std::is_same_v<Reason, lib::automod::BlockedTermReason>)
+            return uiText("blocked term usage");
+        else
+            return uiText(QString::fromStdString(value).replace(u'_', u' '));
+    }, payload.event.reason);
+    runInGuiThread([channel, message, messageAlert, room, sender, author, messageId, text, held,
+                    time, reason, actor = this->twitchUserID] {
+        if (!actor.isEmpty() && channel->roomId() == room && !messageId.isEmpty() &&
+            !heldqueue::hold(room, actor, message->id,
+                             {message, sender, text, reason, held.isValid() ? held : time}))
+            return; // A redelivery must not trigger another alert or automoderation.
         MessageBuilder::triggerHighlights(channel.get(), messageAlert);
         if (held.isValid())
             observeAutoModerationHeldMessage(*channel, room, sender, author,
@@ -508,14 +580,11 @@ void Connection::onAutomodMessageHold(
     });
 }
 void Connection::onAutomodMessageUpdate(
-    const lib::messages::Metadata & /*metadata*/,
+    const lib::messages::Metadata &metadata,
     const lib::payload::automod_message_update::v2::Payload &payload)
 {
-    auto *channel = dynamic_cast<TwitchChannel *>(
-        getApp()
-            ->getTwitch()
-            ->getChannelOrEmpty(payload.event.broadcasterUserLogin.qt())
-            .get());
+    const auto channel = std::dynamic_pointer_cast<TwitchChannel>(
+        getApp()->getTwitch()->getChannelOrEmpty(payload.event.broadcasterUserLogin.qt()));
     if (!channel || channel->isEmpty())
     {
         qCDebug(LOG)
@@ -527,7 +596,15 @@ void Connection::onAutomodMessageUpdate(
     // Gray out approve/deny button upon "ALLOWED" and "DENIED" statuses
     // They are versions of automod_message_(denied|approved) but for mods.
     auto id = "automod_" + payload.event.messageID.qt();
-    runInGuiThread([channel, id] {
+    const auto &event = payload.event;
+    const heldqueue::Decision decision{
+        id, QString::fromStdString(event.moderatorUserID),
+        QString::fromStdString(event.moderatorUserLogin),
+        QString::fromStdString(event.status).toLower(), chronoToQDateTime(metadata.messageTimestamp)};
+    runInGuiThread([channel, id, decision, actor = this->twitchUserID,
+                    room = event.broadcasterUserID.qt()] {
+        if (!actor.isEmpty() && channel->roomId() == room)
+            heldqueue::resolve(room, actor, id, decision);
         channel->disableMessage(id);
     });
 }
@@ -715,11 +792,13 @@ void Connection::markRequestSubscribed(const SubscriptionRequest &request)
     this->twitchUserID = request.ownerTwitchUserID;
 
     this->subscriptions.emplace(request);
+    notifyAutoModSubscription(request, this->sessionID, heldqueue::Link::Ready);
 }
 
 void Connection::markRequestUnsubscribed(const SubscriptionRequest &request)
 {
     this->subscriptions.erase(request);
+    notifyAutoModSubscription(request, this->sessionID, heldqueue::Link::Unsubscribed);
 
     if (this->subscriptions.empty())
     {

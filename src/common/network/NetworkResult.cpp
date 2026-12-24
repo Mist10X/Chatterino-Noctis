@@ -100,7 +100,7 @@ const QByteArray &NetworkResult::etag() const
 QString NetworkResult::formatError() const
 {
     if (this->status_ && (this->error_ == QNetworkReply::NoError ||
-                          this->error_ > QNetworkReply::UnknownNetworkError))
+                          (*this->status_ >= 400 && this->error_ > QNetworkReply::UnknownNetworkError)))
     {
         return QString::number(*this->status_);
     }

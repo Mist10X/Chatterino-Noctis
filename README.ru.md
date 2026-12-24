@@ -51,13 +51,13 @@
 
 ## Сборка из исходников
 
-Сборка под Windows описана в [BUILDING_ON_WINDOWS.md](BUILDING_ON_WINDOWS.md). Установщик, переносной архив и контрольные суммы собирает [`tools/release/build-release.ps1`](tools/release/build-release.ps1) (нужен [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+Сборка под Windows описана в [BUILDING_ON_WINDOWS.md](BUILDING_ON_WINDOWS.md). Публичные исходники собираются самостоятельно. Следующий шаг упаковки официального релиза требует сборки с Noctis Automation, соответствующего архива исходников Qt и [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ```powershell
 $version = Read-Host 'Версия из src/common/Mist1XVersion.hpp'
-.\tools\release\build-release.ps1 -Version $version -Exe 'build\bin\Chatterino Noctis.exe' -Runtime '<папка с Qt/OpenSSL/VC runtime>' -Out '<папка для результата>'
+.\tools\release\build-release.ps1 -Version $version -Exe 'build\bin\Chatterino Noctis.exe' -Runtime '<папка с Qt/OpenSSL/VC runtime>' -QtSourceBundle '<архив исходников Qt>' -Out '<папка для результата>'
 ```
 
 ## Лицензия
 
-MIT, как и у проектов-основ. Тексты лицензий — в [LICENSE](LICENSE) и [LICENSES](LICENSES). Описание проекта-основы — в [README-Leafyrino.md](README-Leafyrino.md).
+Открытый код клиента распространяется под [MIT](LICENSE). В официальные сборки входит Noctis Automation для автоответов и автомодерации. Для закрытых частей модуля и его интеграции действуют [отдельные условия](LICENSES/NoctisAutomation.txt). Клиент из публичных исходников работает без этих функций и не загружает код модуля. Лицензии прежних версий и сторонних компонентов сохранены. См. [LICENSES](LICENSES) и [README-Leafyrino.md](README-Leafyrino.md).

@@ -10,6 +10,9 @@
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/PublicContentPath.hpp"
 #include "common/network/NetworkResult.hpp"
+#include "common/network/RetryAfterDelay.hpp"
+#include "common/network/SeventvRelayMedia.hpp"
+#include "common/network/DirectFirstPolicy.hpp"
 #include "common/QLogging.hpp"
 #include "controllers/emotes/EmoteController.hpp"
 #include "debug/AssertInGuiThread.hpp"
@@ -72,24 +75,6 @@ bool isTransientImageError(const NetworkResult &result)
         default:
             return false;
     }
-}
-
-std::chrono::milliseconds imageRetryAfter(const QByteArray &header)
-{
-    const auto value = header.trimmed();
-    bool numeric = false;
-    auto seconds = value.toLongLong(&numeric);
-    if (!numeric)
-    {
-        auto date = QString::fromLatin1(value);
-        if (date.endsWith(u" GMT"))
-            date.replace(date.size() - 3, 3, QStringLiteral("+0000"));
-        const auto time = QDateTime::fromString(date, Qt::RFC2822Date);
-        if (!time.isValid()) return {};
-        seconds = (QDateTime::currentDateTimeUtc().msecsTo(time) + 999) / 1000;
-    }
-    // A longer Retry-After needs no periodic timer. Demand checks the deadline.
-    return std::chrono::seconds(std::clamp<qint64>(seconds, 0, 315360000));
 }
 
 void queueImageLayout()
@@ -703,6 +688,7 @@ void Image::loadIfNeeded()
         return;
     }
 
+    const bool retry = this->loadRetry_.pending();
     if (!this->url_.string.startsWith(u":/"))
     {
         if (this->shouldLoad_)
@@ -718,7 +704,8 @@ void Image::loadIfNeeded()
     }
 
     this->shouldLoad_ = false;
-    this->actuallyLoad();
+    // A previous 200 may have been cached before the decoder rejected it.
+    this->actuallyLoad(retry && !noctis::seventvMediaRelayPath(QUrl(this->url_.string)).isEmpty());
 #ifndef DISABLE_IMAGE_EXPIRATION_POOL
     ImageExpirationPool::instance().addImagePtr(this->shared_from_this());
 #endif
@@ -829,7 +816,8 @@ void Image::actuallyLoad(bool refreshCache)
         const auto decodeFailed = [&] {
             if (result.cachedFile().isEmpty())
             {
-                onFailure(false);
+                onFailure(noctis::retrySevenTVDecode(QUrl(shared->url().string),
+                                                     result.status().value_or(0)));
                 return;
             }
             QFile::remove(result.cachedFile());
@@ -896,7 +884,9 @@ void Image::actuallyLoad(bool refreshCache)
             reader, shared->url(),
             makeConditionedOptional(needsLimit, limitedSize));
 
-        if (parsed.isEmpty() || (!result.cachedFile().isEmpty() && parsed.size() != expectedFrames))
+        if (parsed.isEmpty() || (parsed.size() != expectedFrames &&
+            (!result.cachedFile().isEmpty() || noctis::retrySevenTVDecode(
+                QUrl(shared->url().string), result.status().value_or(0)))))
         {
             decodeFailed();
             return;
@@ -907,8 +897,9 @@ void Image::actuallyLoad(bool refreshCache)
         const int status = result.status().value_or(0);
         const bool temporary = status == 408 || status == 429 || status == 500 ||
                                status == 502 || status == 503 || status == 504;
-        onFailure(temporary || isTransientImageError(result),
-                  temporary ? imageRetryAfter(result.retryAfter()) : std::chrono::milliseconds{});
+        onFailure(temporary || isTransientImageError(result) ||
+                      noctis::interruptedDownload(status, result.error()),
+                  temporary ? noctis::retryAfterDelay(result.retryAfter()) : std::chrono::milliseconds{});
         return true;
     };
 

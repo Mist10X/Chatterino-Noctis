@@ -39,6 +39,7 @@
 #include "providers/translation/Translator.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/LocalChatMute.hpp"
 #include "providers/twitch/TwitchMention.hpp"
 #include "providers/twitch/TwitchEmotes.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
@@ -2556,6 +2557,13 @@ FilterSetPtr ChannelView::getFilterSet() const
 
 bool ChannelView::shouldIncludeMessage(const MessagePtr &m) const
 {
+    if (this->context_ == Context::None)
+    {
+        const auto *twitch = dynamic_cast<const TwitchChannel *>(this->underlyingChannel_.get());
+        if (twitch && localchatmute::hides(*twitch, *m))
+            return false;
+    }
+
     if (!this->whisperPeer_.isEmpty() &&
         m->flags.has(MessageFlag::Whisper) &&
         m->whisperPeer != this->whisperPeer_)

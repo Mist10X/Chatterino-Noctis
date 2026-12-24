@@ -158,6 +158,57 @@ void MyClient::onMessage(const QByteArray &msg)
 
 }  // namespace
 
+namespace chatterino {
+struct BasicPubSubRouteTestAccess {
+    static void directUnavailable(MyManager &manager, std::chrono::seconds ago)
+    {
+        auto &routing = manager.relayRouting_;
+        const auto now = LiveUpdateRelayRouting::Clock::now();
+        routing.failed(-1, routing.choose(manager.host_, now).generation, now - ago);
+    }
+    static void recheck(MyManager &manager)
+    {
+        manager.checkRelayRoutes();
+    }
+};
+}  // namespace chatterino
+
+TEST(BasicPubSub, RelayReturnsToDirectOnlyAfterSuccessfulConnection)
+{
+    mock::BaseApplication app;
+    for (const bool available : {false, true})
+    {
+        const auto direct = available ? "wss://127.0.0.1:9050/echo?route=direct"
+                                      : "wss://127.0.0.1:1/echo?route=direct";
+        MyManager manager(direct, 1, [](int) -> std::optional<LiveUpdateRelayDestination> {
+            return LiveUpdateRelayDestination{
+                {.url = QUrl("wss://127.0.0.1:9050/echo?route=relay"),
+                 .headers = {{"X-Noctis-Key", "fixture"}}}, 11};
+        });
+        BasicPubSubRouteTestAccess::directUnavailable(manager, 0s);
+        const DummySubscription sub{1, "keep-me"};
+        manager.sub(sub);
+        QTest::qWait(450);
+        EXPECT_EQ(manager.diag.connectionsOpened, 1);
+        EXPECT_EQ(manager.popMessage(), QString::fromUtf8(sub.encodeSubscribe()));
+        BasicPubSubRouteTestAccess::directUnavailable(manager, 31s);
+        BasicPubSubRouteTestAccess::recheck(manager);
+        QTest::qWait(850);
+        EXPECT_EQ(manager.diag.connectionsOpened, available ? 2 : 1);
+        EXPECT_EQ(manager.diag.connectionsClosed, available ? 1 : 0);
+        if (available)
+            EXPECT_EQ(manager.popMessage(), QString::fromUtf8(sub.encodeSubscribe()));
+        manager.inspectRoutes();
+        QTest::qWait(250);
+        EXPECT_EQ(manager.popMessage(), available ? QString("/echo?route=direct")
+                                                  : QString("/echo?route=relay"));
+        EXPECT_EQ(manager.popMessage(), available ? QString() : QString("fixture"));
+        EXPECT_FALSE(manager.popMessage());
+        manager.stop();
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+    }
+}
+
 TEST(BasicPubSub, RelayRouteSelection)
 {
     const QUrl direct(QStringLiteral("wss://provider.example/events"));

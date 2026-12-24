@@ -1,3 +1,6 @@
+#include "providers/twitch/LocalChatMute.hpp"
+#include "providers/twitch/JournalDeletion.hpp"
+#include "providers/twitch/eventsub/HeldQueue.hpp"
 // SPDX-FileCopyrightText: 2026 Contributors to Chatterino <https://chatterino.com>
 //
 // SPDX-License-Identifier: MIT
@@ -14,6 +17,9 @@
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "providers/repetitions/RepeatedMessageDetector.hpp"
 #include "providers/twitch/ModerationWorkspaceData.hpp"
+#include "providers/twitch/api/AppealActions.hpp"
+#include "providers/twitch/api/UsercardModeration.hpp"
+#include "providers/twitch/LiveRestriction.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
@@ -643,6 +649,153 @@ TEST(ChannelViewTest, RepetitionDetectionRespectsOriginalRestrictions)
     EXPECT_FALSE(detector.check(check));
 }
 
+TEST(ChannelViewTest, TwitchAppealActionsValidateScopeAndAdvanceEachKind)
+{
+    using TwitchGql::AppealHistory;
+    const auto connection = [](QString kind, QString id, QString cursor, bool more) {
+        const QJsonObject node{{"id", id}, {"timestamp", "2026-12-10T01:02:03.123Z"},
+                              {"type", kind}, {"localizedLabel", QJsonObject{{"fallbackString", "Event"}}}};
+        return QJsonObject{{"__typename", "ModLogsTargetedActionsConnection"},
+            {"edges", QJsonArray{QJsonObject{{"cursor", cursor}, {"node", node}}}},
+            {"pageInfo", QJsonObject{{"hasNextPage", more}}}};
+    };
+    QJsonObject logs;
+    for (const auto *name : {"BAN", "TIMEOUT", "UNBAN", "UNTIMEOUT", "WARN",
+                              "ACKNOWLEDGE_WARNING", "UNBAN_REQUEST_CREATED",
+                              "UNBAN_REQUEST_APPROVED", "UNBAN_REQUEST_DENIED"})
+        logs.insert(name, connection(name, name, name, false));
+    logs.insert("BAN", connection("BAN", "ban1", "cursor1", true));
+    logs.insert("TIMEOUT", connection("TIMEOUT", "timeout1", "cursor2", true));
+    const auto response = [&]() {
+        return QJsonObject{{"data", QJsonObject{{"reviewTarget", QJsonObject{{"id", "42"}}},
+            {"reviewChannel", QJsonObject{{"id", "27"}}}, {"viewerCardModLogs", logs}}}};
+    };
+    const auto parse = [&](const QString &cursor = {}) {
+        return TwitchGql::parseAppealPage(response(), "27", "42", cursor, AppealHistory::Actions);
+    };
+    auto first = parse();
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->data.actions.size(), 9);
+    EXPECT_FALSE(first->incomplete);
+    EXPECT_TRUE(first->data.hasNextPage);
+    EXPECT_EQ(first->data.actions.front().targetId, "42");
+    EXPECT_EQ(first->data.actions.front().text, "Event");
+    EXPECT_FALSE(TwitchGql::parseAppealPage(response(), "27", "43", {}, AppealHistory::Actions));
+    EXPECT_FALSE(TwitchGql::parseAppealPage(response(), "28", "42", {}, AppealHistory::Actions));
+    EXPECT_FALSE(parse(first->data.nextCursor));
+    logs.insert("TIMEOUT", connection("TIMEOUT", "timeout2", "cursor3", false));
+    EXPECT_FALSE(parse(first->data.nextCursor));
+    logs.insert("BAN", connection("BAN", "ban2", "cursor4", false));
+    auto last = parse(first->data.nextCursor);
+    ASSERT_TRUE(last);
+    EXPECT_FALSE(last->data.hasNextPage);
+    EXPECT_EQ(last->data.actions.size(), 2);
+    logs.insert("WARN", QJsonObject{{"__typename", "ModLogsTargetedActionsError"}});
+    auto partial = parse();
+    ASSERT_TRUE(partial);
+    EXPECT_TRUE(partial->incomplete);
+    EXPECT_EQ(partial->data.actions.size(), 8);
+    logs.insert("BAN", connection("TIMEOUT", "foreign", "cursor4", false));
+    EXPECT_FALSE(parse());
+    logs.insert("BAN", connection("BAN", "broken", "", true));
+    EXPECT_FALSE(parse());
+    logs.insert("BAN", connection("BAN", "ban3", "next", false));
+    auto error = response();
+    error.insert("errors", QJsonArray{QJsonObject{{"message", "denied"}}});
+    EXPECT_FALSE(TwitchGql::parseAppealPage(error, "27", "42", {}, AppealHistory::Actions));
+    auto basic = TwitchGql::parseAppealPage(response(), "27", "42", {}, AppealHistory::BasicActions);
+    ASSERT_TRUE(basic);
+    EXPECT_TRUE(basic->incomplete);
+    EXPECT_EQ(basic->data.actions.size(), 2);
+}
+
+TEST(ChannelViewTest, TwitchAppealCommentsBelongToThisChannelOnly)
+{
+    QJsonObject node{{"id", "note"}, {"timestamp", "2026-12-10T01:02:03Z"},
+                     {"text", "Moderator note"}, {"channel", QJsonObject{{"id", "27"}}},
+                     {"author", QJsonObject{{"id", "16"}, {"login", "mod"}}}};
+    const auto parse = [&](const QString &cursor = {}) {
+        const QJsonObject connection{{"__typename", "ModLogsCommentConnection"},
+            {"edges", QJsonArray{QJsonObject{{"cursor", "next"}, {"node", node}}}},
+            {"pageInfo", QJsonObject{{"hasNextPage", true}}}};
+        const QJsonObject data{{"reviewTarget", QJsonObject{{"id", "42"}}},
+            {"reviewChannel", QJsonObject{{"id", "27"}}},
+            {"viewerCardModLogs", QJsonObject{{"comments", connection}}}};
+        return TwitchGql::parseAppealPage(QJsonObject{{"data", data}}, "27", "42", cursor,
+                                          TwitchGql::AppealHistory::Comments);
+    };
+    auto first = parse();
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->data.actions.size(), 1);
+    EXPECT_EQ(first->data.actions.front().moderatorLogin, "mod");
+    EXPECT_EQ(first->data.actions.front().text, "Moderator note");
+    EXPECT_EQ(first->data.nextCursor, "next");
+    EXPECT_FALSE(parse("next"));
+    node.insert("channel", QJsonObject{{"id", "28"}});
+    EXPECT_FALSE(parse());
+    node.remove("channel");
+    EXPECT_FALSE(parse());
+}
+
+TEST(ChannelViewTest, TwitchUsercardSummaryRequiresSelectedAccountAndPreservesPartialResults)
+{
+    const auto connection = [](QString id) {
+        return QJsonObject{{"__typename", "ModLogsTargetedActionsConnection"},
+            {"count", QJsonValue::Null},
+            {"edges", QJsonArray{QJsonObject{{"node", QJsonObject{{"id", id}}}}}},
+            {"pageInfo", QJsonObject{{"hasNextPage", true}}}};
+    };
+    const QJsonObject logs{{"bans", connection("ban1")}, {"timeouts", connection("timeout1")}};
+    const QJsonObject data{{"currentUser", QJsonObject{{"id", "41"}}},
+                           {"viewerCardModLogs", logs}, {"chatRoomBanStatus", QJsonValue::Null}};
+    QJsonObject response{{"data", data}};
+    const auto ok = TwitchGql::parseCardModeration(QJsonArray{response}, "41");
+    ASSERT_TRUE(ok.complete());
+    EXPECT_EQ(ok.counts.bans, 1);
+    EXPECT_TRUE(ok.counts.moreBans);
+    EXPECT_FALSE(ok.status->permanentlyBanned);
+    const auto wrong = TwitchGql::parseCardModeration(response, "7");
+    EXPECT_FALSE(wrong.status);
+    EXPECT_FALSE(wrong.counts.bans);
+    EXPECT_EQ(wrong.error, TwitchGql::CardError::Login);
+    response.insert("errors", QJsonArray{
+        QJsonObject{{"message", "forbidden"}, {"path", QJsonArray{"chatRoomBanStatus"}}},
+        QJsonObject{{"message", "forbidden"}, {"path", QJsonArray{"viewerCardModLogs", "bans"}}}});
+    const auto partial = TwitchGql::parseCardModeration(response, "41");
+    EXPECT_EQ(partial.error, TwitchGql::CardError::Permission);
+    EXPECT_FALSE(partial.status);
+    EXPECT_FALSE(partial.counts.bans);
+    EXPECT_EQ(partial.counts.timeouts, 1);
+    EXPECT_TRUE(partial.counts.moreTimeouts);
+    EXPECT_FALSE(TwitchGql::parseCardModeration(QJsonArray{response, response}, "41").status);
+}
+
+TEST(ChannelViewTest, TwitchUsercardLiveRestrictionsAreFreshScopedAndOrdered)
+{
+    using namespace liveRestriction;
+    const auto now = QDateTime::fromString("2026-12-24T02:11:00Z", Qt::ISODate);
+    const auto expires = now.addSecs(600);
+    observe("17", "500", "33", {Kind::Timeout, now, expires}, now);
+    const auto timeout = lookup("17", "500", "33", now);
+    ASSERT_TRUE(timeout);
+    EXPECT_EQ(timeout->until, expires);
+    EXPECT_FALSE(lookup("17", "501", "33", now));
+    EXPECT_FALSE(lookup("18", "500", "33", now));
+    EXPECT_FALSE(lookup("17", "500", "32", now));
+    EXPECT_FALSE(lookup("17", "500", "33", now.addSecs(61)));
+    observe("17", "500", "33", {Kind::Lift, now.addSecs(1), {}}, now);
+    observe("17", "500", "33", {Kind::Ban, now, {}}, now);
+    const auto lift = lookup("17", "500", "33", now.addSecs(1));
+    ASSERT_TRUE(lift);
+    EXPECT_EQ(lift->kind, Kind::Lift);
+    observe("17", "500", "34", {Kind::Timeout, now, now.addSecs(5)}, now);
+    EXPECT_FALSE(lookup("17", "500", "34", now.addSecs(5)));
+    observe("17", "500", "35", {Kind::Timeout, now, {}}, now);
+    EXPECT_FALSE(lookup("17", "500", "35", now));
+    disconnectRoom("500");
+    EXPECT_FALSE(lookup("17", "500", "33", now.addSecs(2)));
+}
+
 TEST(ChannelViewTest, TwitchUsercardCountsAreAuthoritativeOrUnavailable)
 {
     const auto connection = [](int count, bool more) {
@@ -1107,4 +1260,209 @@ TEST(ModerationWorkspace, JournalActionLabelsUseTypedActionsAndCompleteRolePhras
               "VIP role changed");
     EXPECT_TRUE(specificJournalActionLabel({}, "OTHER", "Message mentioning a VIP added earlier.", actor, target).isEmpty());
     EXPECT_TRUE(specificJournalActionLabel({}, "OTHER", "FixtureMod added DifferentUser as a VIP.", actor, target).isEmpty());
+}
+
+TEST(ModerationWorkspace, DeletedTextRequiresExactTwitchEvidenceAndMatchingIdentities)
+{
+    using namespace chatterino::journalDeletion;
+    const auto now = QDateTime::fromMSecsSinceEpoch(100000);
+    const QString id = QStringLiteral("f01cf152-6386-46ce-b732-54496e72e8d0");
+    const QString body = QStringLiteral("exactly what was deleted");
+    remember("account", "room", "author", "mod", id, body, now);
+    EXPECT_EQ(confirmedBody("account", "room", "author", "mod", 100001, {}, id), body);
+    EXPECT_EQ(confirmedBody("account", "room", "author", "mod", 100001, body, {}), body);
+    EXPECT_EQ(confirmedBody("account", "room", "author", "mod", 100001, {}, QStringLiteral("log\n") + body), body);
+    EXPECT_TRUE(confirmedBody("account", "room", "author", "mod", 100000, {}, "deleted").isEmpty());
+    EXPECT_TRUE(confirmedBody("account", "room", "author", "mod", 107000, body, id).isEmpty());
+    EXPECT_TRUE(confirmedBody("other", "room", "author", "mod", 100000, body, id).isEmpty());
+    EXPECT_TRUE(confirmedBody("account", "other", "author", "mod", 100000, body, id).isEmpty());
+    EXPECT_TRUE(confirmedBody("account", "room", "other", "mod", 100000, body, id).isEmpty());
+    EXPECT_TRUE(confirmedBody("account", "room", "author", "other", 100000, body, id).isEmpty());
+    const QString another = QStringLiteral("bc96c515-e01b-4676-b7c0-88152076aa19");
+    remember("account", "room", "author", "mod", another, "different text", now);
+    EXPECT_TRUE(confirmedBody("account", "room", "author", "mod", 100000, id, another).isEmpty());
+}
+
+TEST(ModerationWorkspace, TwitchDeletionLogPreservesItsBodyForVerification)
+{
+    const auto fragments = [](const QString &text) {
+        return QJsonObject{{"fragments", QJsonArray{QJsonObject{{"text", text}}}}};
+    };
+    const QJsonObject node{{"id", "action"}, {"createdAt", "2026-12-01T10:00:00Z"},
+                           {"icon", "DELETE"}, {"content", fragments("log")},
+                           {"contentBody", fragments("message in log")}};
+    const QJsonObject logs{{"edges", QJsonArray{QJsonObject{{"node", node}}}}};
+    const QJsonObject channel{{"moderationActionLogs", logs}};
+    const auto page = chatterino::TwitchGql::parseModerationActionLogPage(
+        QJsonObject{{"data", QJsonObject{{"channel", channel}}}}, {});
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->actions.size(), 1);
+    const auto &entry = page->actions.front();
+    EXPECT_EQ(entry.kind, chatterino::GqlModerationActionKind::Delete);
+    const auto body = [](const auto &action) -> QString {
+        if constexpr (requires { action.detail; })
+            return action.detail;
+        return action.text.section(u'\n', 1);
+    };
+    EXPECT_EQ(body(entry), QStringLiteral("message in log"));
+}
+
+TEST(ModerationWorkspace, HeldReorderedOrRepeatedEvents)
+{
+    chatterino::heldqueue::Feed queue;
+    EXPECT_TRUE(queue.add("one", {}));
+    EXPECT_FALSE(queue.add("one", {}));
+    EXPECT_EQ(queue.order.size(), 1);
+    EXPECT_TRUE(queue.finish("one", {}));  // Helix first
+    EXPECT_FALSE(queue.add("one", {}));
+    EXPECT_TRUE(queue.pending.isEmpty());
+    EXPECT_TRUE(queue.order.isEmpty());
+    EXPECT_TRUE(queue.history.isEmpty());
+    const chatterino::heldqueue::Decision decision{
+        "one", "33", "mod", "approved", QDateTime::currentDateTimeUtc()};
+    EXPECT_TRUE(queue.finish("one", decision));
+    EXPECT_FALSE(queue.finish("one", decision));
+    ASSERT_EQ(queue.history.size(), 1);
+    EXPECT_EQ(queue.history.front().moderatorId, QStringLiteral("33"));
+    EXPECT_FALSE(queue.finish("two", {"two", {}, {}, "expired", {}}));
+    EXPECT_FALSE(queue.add("two", {}));
+    EXPECT_EQ(queue.history.size(), 1);
+    EXPECT_TRUE(queue.finish("three", {"three", "34", "other", "denied", {}}));
+    EXPECT_FALSE(queue.add("three", {}));
+    EXPECT_EQ(queue.history.size(), 2);
+}
+
+TEST(ModerationWorkspace, HeldIsolationAndDisconnect)
+{
+    namespace held = chatterino::heldqueue;
+    const auto room = QStringLiteral("held-fixture-room");
+    const auto actor = QStringLiteral("held-fixture-account");
+    held::link(room, actor, "s1", true, held::Link::Ready);
+    EXPECT_FALSE(held::snapshot(room, actor).connected());
+    held::link(room, actor, "s1", false, held::Link::Ready);
+    EXPECT_TRUE(held::snapshot(room, actor).connected());
+    held::hold(room, actor, "automod_one", {});
+    EXPECT_EQ(held::pendingCount(room, actor), 1);
+    EXPECT_EQ(held::pendingCount(room, "other-account"), 0);
+    EXPECT_EQ(held::pendingCount("other-room", actor), 0);
+    held::resolve(room, "other-account", "automod_one");
+    EXPECT_EQ(held::pendingCount(room, actor), 1);
+    held::link(room, actor, "s1", false, held::Link::Interrupted);
+    EXPECT_TRUE(held::snapshot(room, actor).interrupted);
+    EXPECT_FALSE(held::snapshot(room, actor).connected());
+    EXPECT_EQ(held::pendingCount(room, actor), 0);
+    held::link(room, actor, "s2", false, held::Link::Ready);
+    held::hold(room, actor, "automod_two", {});
+    held::link(room, actor, "s1", false, held::Link::Unsubscribed);
+    EXPECT_TRUE(held::snapshot(room, actor).connected());
+    EXPECT_EQ(held::pendingCount(room, actor), 1);
+    held::link(room, actor, "s2", false, held::Link::Unsubscribed);
+    held::link(room, actor, "s1", true, held::Link::Unsubscribed);
+    EXPECT_EQ(held::pendingCount(room, actor), 0);
+}
+
+TEST(ModerationWorkspace, HeldQueueBounded)
+{
+    chatterino::heldqueue::Feed queue;
+    for (int i = 0; i <= 500; ++i)
+        ASSERT_TRUE(queue.add(QString::number(i), {}));
+    EXPECT_EQ(queue.pending.size(), 500);
+    EXPECT_EQ(queue.order.size(), 500);
+    EXPECT_TRUE(queue.interrupted);
+    EXPECT_FALSE(queue.pending.contains("0"));
+    EXPECT_TRUE(queue.pending.contains("500"));
+}
+
+TEST(ModerationWorkspace, ResolutionPreflightBindsExactPendingRequestAndDraft)
+{
+    using namespace moderationWorkspace;
+    QJsonObject row{{"id", "req1"}, {"broadcaster_id", "12"}, {"user_id", "24"},
+        {"user_login", "viewer"}, {"user_name", "Viewer"}, {"text", "review this"},
+        {"status", "pending"}, {"resolved_at", QJsonValue::Null},
+        {"created_at", "2026-12-01T10:00:00Z"}};
+    auto root = [&] { return QJsonObject{{"data", QJsonArray{row}}, {"pagination", QJsonObject{}}}; };
+    const auto page = parseAppeals(root(), "12", "pending");
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->items.size(), 1);
+    const auto a = page->items.front();
+    EXPECT_TRUE(matchesPendingRequest(root(), "12", a));
+    EXPECT_FALSE(matchesPendingRequest(root(), "13", a));
+    row["id"] = "req2";
+    EXPECT_FALSE(matchesPendingRequest(root(), "12", a));
+    auto b = a;
+    b.id = "req2";
+    EXPECT_NE(appealDraftKey(a), appealDraftKey(b));
+    b = a;
+    b.userId = "25";
+    EXPECT_NE(appealDraftKey(a), appealDraftKey(b));
+    row["id"] = "req1";
+    row["text"] = "edited";
+    EXPECT_FALSE(matchesPendingRequest(root(), "12", a));
+    row["text"] = "review this";
+    row["resolved_at"] = "2026-12-01T11:00:00Z";
+    EXPECT_FALSE(matchesPendingRequest(root(), "12", a));
+    row["status"] = "denied";
+    row["moderator_login"] = "othermod";
+    row["resolution_text"] = "declined";
+    EXPECT_FALSE(matchesPendingRequest(root(), "12", a));
+    const auto history = parseAppeals(root(), "12", "denied");
+    ASSERT_TRUE(history);
+    ASSERT_EQ(history->items.size(), 1);
+    EXPECT_EQ(history->items.front().moderator, "othermod");
+    EXPECT_EQ(history->items.front().resolution, "declined");
+    EXPECT_TRUE(history->items.front().resolved.isValid());
+}
+
+TEST(LocalChatMute, StreamMuteRequiresExactLiveBroadcastAfterRestart)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("local-chat-mutes.json");
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    {
+        localchatmute::Store mutes(path);
+        EXPECT_FALSE(mutes.mute("100", "200", {}, 5, now));
+        EXPECT_FALSE(mutes.muteUntilStreamEnd("100", "200", {}, "400", now));
+        EXPECT_FALSE(mutes.muteUntilStreamEnd("100", "200", "300", {}, now));
+        EXPECT_FALSE(mutes.muteUntilStreamEnd("100", "100", "300", "400", now));
+        EXPECT_FALSE(mutes.muteUntilStreamEnd("100", "200", "300", "invalid", now));
+        ASSERT_TRUE(mutes.muteUntilStreamEnd("100", "200", "300", "400", now));
+        ASSERT_TRUE(mutes.mute("100", "201", "300", 5, now));
+    }
+    {
+        localchatmute::Store mutes(path);
+        EXPECT_FALSE(mutes.hides("100", "200", "300", now, now));
+        EXPECT_FALSE(mutes.hides("100", "200", "300", now, now, u"401"));
+        EXPECT_FALSE(mutes.hides("100", "200", "301", now, now, u"400"));
+        EXPECT_FALSE(mutes.hides("101", "200", "300", now, now, u"400"));
+        EXPECT_FALSE(mutes.hides("100", "200", "300", now - 1, now, u"400"));
+        mutes.observeStream("300", "400", true);
+        mutes.observeStream("301", {});
+        EXPECT_TRUE(mutes.hides("100", "200", "300", now, now + 86'400'000, u"400"));
+        mutes.observeStream("300", "401");
+        EXPECT_FALSE(mutes.hides("100", "200", "300", now, now, u"400"));
+        EXPECT_TRUE(mutes.hides("100", "201", "300", now, now));
+    }
+    localchatmute::Store restored(path);
+    EXPECT_FALSE(restored.hides("100", "200", "300", now, now, u"400"));
+    EXPECT_TRUE(restored.hides("100", "201", "300", now, now));
+}
+
+TEST(LocalChatMute, StreamEndClearsOnlyThisChannelAndAllowsEarlyUnmute)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("local-chat-mutes.json");
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    {
+        localchatmute::Store mutes(path);
+        ASSERT_TRUE(mutes.muteUntilStreamEnd("anonymous", "200", "300", "400", now));
+        ASSERT_TRUE(mutes.muteUntilStreamEnd("anonymous", "200", "1300", "401", now));
+        mutes.observeStream("300", {});
+    }
+    localchatmute::Store mutes(path);
+    EXPECT_FALSE(mutes.hides("anonymous", "200", "300", now, now, u"400"));
+    EXPECT_TRUE(mutes.hides("anonymous", "200", "1300", now, now, u"401"));
+    ASSERT_TRUE(mutes.unmute("anonymous", "200", "1300"));
+    EXPECT_FALSE(mutes.hides("anonymous", "200", "1300", now, now, u"401"));
 }

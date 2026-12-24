@@ -49,7 +49,7 @@ WizardStyle=modern
 ; Close a running copy before replacing its files (it is in the same folder).
 CloseApplications=yes
 RestartApplications=no
-LicenseFile={#StagingDir}\LICENSE.txt
+LicenseFile={#StagingDir}\LICENSES\Setup.txt
 InfoAfterFile={#StagingDir}\Что нового.txt
 RestartIfNeededByRun=no
 

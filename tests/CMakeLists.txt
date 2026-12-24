@@ -51,15 +51,10 @@ set(test_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/ModerationAction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/Scrollbar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/ChannelView.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/ReplyQuestionConflicts.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/AutoModeration.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/ModeratorExtension.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/EventReplies.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/EventReplyInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/NoctisDefaults.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/PublicContentPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/PublicModsAccess.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/ModeratorModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/Commands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/FlagsEnum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/MessageLayoutContainer.cpp
@@ -93,6 +88,23 @@ set(test_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/lib/Snapshot.hpp
     )
 
+if(TARGET NoctisAutomation)
+    list(APPEND test_SOURCES
+        ${CMAKE_CURRENT_LIST_DIR}/src/AutoModeration.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/src/ModeratorExtension.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/src/ReplyQuestionConflicts.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/src/EventReplies.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/src/ModeratorModule.cpp)
+    set_source_files_properties(
+        src/IrcMessageHandler.cpp
+        src/AutoModeration.cpp
+        src/ModeratorExtension.cpp
+        src/ReplyQuestionConflicts.cpp
+        src/EventReplies.cpp
+        src/ModeratorModule.cpp
+        PROPERTIES INCLUDE_DIRECTORIES "${NOCTIS_AUTOMATION_SOURCE}"
+                   COMPILE_DEFINITIONS NOCTIS_WITH_AUTOMATION=1)
+endif()
 add_executable(${PROJECT_NAME} ${test_SOURCES})
 
 if(CHATTERINO_SANITIZER_SUPPORT)

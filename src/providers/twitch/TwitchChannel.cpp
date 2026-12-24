@@ -4,6 +4,7 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/LocalChatMute.hpp"
 #include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/ChatSendTracker.hpp"
 #include <QScopedValueRollback>
@@ -58,6 +59,7 @@
 #include "providers/twitch/eventsub/Controller.hpp"
 #include "providers/twitch/eventsub/MessageBuilder.hpp"
 #include "providers/twitch/eventsub/ModerationLiftHistory.hpp"
+#include "providers/twitch/LiveRestriction.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/PubSubManager.hpp"
@@ -1424,14 +1426,14 @@ void TwitchChannel::refreshBadgesProviders()
 }
 
 namespace {
-void repairRecentSevenTVCode(TwitchChannel &channel, const EmotePtr &emote)
+void repairRecentSevenTVCodes(TwitchChannel &channel, const EmoteMap &map, qint64 maxAgeMs)
 {
     const auto now = QDateTime::currentDateTimeUtc();
-    const auto messages = channel.getMessageSnapshot(64);
+    const auto messages = channel.getMessageSnapshot(128);
     size_t index = channel.countMessages() - messages.size();
     for (const auto &message : messages)
     {
-        auto updated = seventv::detail::resolveLateEmote(*message, emote, now);
+        auto updated = seventv::detail::resolveLateEmotes(*message, map, now, maxAgeMs);
         if (updated && channel.replaceMessage(index, message, updated))
         {
             if (message->replyThread)
@@ -1550,7 +1552,6 @@ void TwitchChannel::refreshSevenTVChannelEmotes(bool manualRefresh, bool backgro
                             shared->addOrReplaceLiveUpdatesAddRemove(false,"7TV",{},LiveUpdateEmote{emote});
                         for (const auto &emote : added)
                         {
-                            repairRecentSevenTVCode(*shared, emote);
                             shared->addOrReplaceLiveUpdatesAddRemove(true,"7TV",{},LiveUpdateEmote{emote});
                         }
                     }
@@ -1575,6 +1576,9 @@ void TwitchChannel::setFfzEmotes(std::shared_ptr<const EmoteMap> &&map)
 void TwitchChannel::setSeventvEmotes(std::shared_ptr<const EmoteMap> &&map)
 {
     this->seventvEmotes_.set(std::move(map));
+    const auto installed = this->seventvEmotes();
+    if (installed && !installed->empty())
+        repairRecentSevenTVCodes(*this, *installed, 90000);
 }
 
 void TwitchChannel::addQueuedRedemption(const QString &rewardId,
@@ -1740,6 +1744,8 @@ void TwitchChannel::updateStreamStatus(
         {
             this->onLiveStatusChanged(true, isInitialUpdate);
         }
+        if (!stream.id.isEmpty())
+            localchatmute::store().observeStream(this->roomId(), stream.id, isInitialUpdate);
         categorytracker::observe(this->roomId(), stream.id, stream.gameId, stream.gameName,
                                  QDateTime::fromString(stream.startedAt, Qt::ISODate));
         ChannelStats::observeStreamStatus(*this);
@@ -1749,6 +1755,7 @@ void TwitchChannel::updateStreamStatus(
     else
     {
         const bool changed = this->setLive(false);
+        localchatmute::store().observeStream(this->roomId(), {}, isInitialUpdate);
         if (changed)
         {
             this->onLiveStatusChanged(false, isInitialUpdate);
@@ -3043,7 +3050,12 @@ void TwitchChannel::addSeventvEmote(
         return;
     }
 
-    repairRecentSevenTVCode(*this, *emote);
+    if (*emote)
+    {
+        EmoteMap changed;
+        changed.emplace((*emote)->name, *emote);
+        repairRecentSevenTVCodes(*this, changed, 20000);
+    }
     this->addOrReplaceLiveUpdatesAddRemove(true, "7TV", dispatch.actorName,
                                            LiveUpdateEmote{*emote});
 }
@@ -3065,7 +3077,12 @@ void TwitchChannel::updateSeventvEmote(
         return;
     }
 
-    repairRecentSevenTVCode(*this, *updated);
+    if (*updated)
+    {
+        EmoteMap changed;
+        changed.emplace((*updated)->name, *updated);
+        repairRecentSevenTVCodes(*this, changed, 20000);
+    }
     auto builder = MessageBuilder(liveUpdatesUpdateEmoteMessage, "7TV",
                                   dispatch.actorName, (*updated)->name.string,
                                   dispatch.oldEmoteName, *updated);
@@ -3339,6 +3356,7 @@ void TwitchChannel::markDisconnected()
     }
 
     invalidateAutoModerationTimeouts(*this);
+    liveRestriction::disconnectRoom(this->roomId());
     this->leadModLookupAttempted_ = false;
     this->lastLeadModRefreshAt_ = QDateTime();
     this->setLeadMod(false, false);
@@ -3388,7 +3406,7 @@ void TwitchChannel::loadRecentMessages()
                     msg->flags.has(MessageFlag::Highlighted);
                 const auto showInMentions =
                     msg->flags.has(MessageFlag::ShowInMentions);
-                if (highlighted && showInMentions)
+                if (highlighted && showInMentions && !localchatmute::hides(*tc, *msg))
                 {
                     msgs.push_back(msg);
                 }

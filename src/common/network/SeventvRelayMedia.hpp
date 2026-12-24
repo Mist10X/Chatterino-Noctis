@@ -19,6 +19,13 @@ inline QString seventvMediaRelayPath(const QUrl &url)
     return media.match(path).hasMatch() ? QStringLiteral("/media") + path : QString{};
 }
 
+// A successful HTTP transfer can still contain unreadable or partial
+// image data. Only the supported 7TV CDN files get a fresh download.
+inline bool retrySevenTVDecode(const QUrl &url, int status)
+{
+    return status == 200 && !seventvMediaRelayPath(url).isEmpty();
+}
+
 // A gateway error can come from the direct network path. Try the approved
 // 7TV relay for these public files while honoring explicit Retry-After.
 inline bool seventvMediaGatewayUnavailable(const QUrl &url, int status,

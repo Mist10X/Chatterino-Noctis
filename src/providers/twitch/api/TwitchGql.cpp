@@ -2,7 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include "providers/twitch/api/AppealActions.hpp"
+#include "providers/twitch/api/UsercardModeration.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "providers/twitch/api/TimedChatRestriction.hpp"
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/twitch/PredictionStake.hpp"
 
@@ -1392,6 +1395,19 @@ GqlModerationActionLogEntry moderationActionFromNode(const QJsonObject &edge)
 
     action.kind =
         moderationActionKind(action.category, action.icon, action.text);
+    if (action.kind == GqlModerationActionKind::Delete ||
+        action.kind == GqlModerationActionKind::Ban ||
+        action.kind == GqlModerationActionKind::Timeout)
+    {
+        // Keep both fields of the punishment log. contentBody is not proof of
+        // the deleted text on its own; the journal checks it against EventSub.
+        const auto body = textFromFragments(bodyFragments);
+        if (!body.isEmpty() && body != action.text)
+        {
+            action.text += u'\n';
+            action.text += body;
+        }
+    }
 
     if (auto moderator = userAfterByText(contentFragments))
     {
@@ -2360,6 +2376,16 @@ void TwitchGql::getUsercardMessagesBySender(
     std::function<void(GqlUsercardMessagePage)> successCallback,
     std::function<void(const QString &)> failureCallback)
 {
+    getAppealMessages(channelId, senderId, cursor, oauthToken, caller,
+                      std::move(successCallback), std::move(failureCallback), true);
+}
+
+void TwitchGql::getAppealMessages(
+    const QString &channelId, const QString &senderId, const QString &cursor,
+    const QString &oauthToken, const QObject *caller,
+    std::function<void(GqlUsercardMessagePage)> successCallback,
+    std::function<void(const QString &)> failureCallback, bool tv)
+{
     QJsonObject variables;
     variables.insert("channelID", channelId);
     variables.insert("senderID", senderId);
@@ -2368,10 +2394,10 @@ void TwitchGql::getUsercardMessagesBySender(
         variables.insert("cursor", cursor);
     }
 
-    makeTvPersistedGqlRequest(
-        "ViewerCardModLogsMessagesBySender",
-        "eb4e9869e1bb0b3ed553e1ed657fa09f8553781093569c3a5813ad09ee9c0776",
-        variables, oauthToken)
+    const auto operation = QStringLiteral("ViewerCardModLogsMessagesBySender");
+    const auto hash = QStringLiteral("eb4e9869e1bb0b3ed553e1ed657fa09f8553781093569c3a5813ad09ee9c0776");
+    (tv ? makeTvPersistedGqlRequest(operation, hash, variables, oauthToken)
+        : makePersistedGqlRequest(operation, hash, variables, oauthToken))
         .caller(caller)
         .onSuccess(
             [successCallback, failureCallback, senderId, cursor](const NetworkResult &result) {
@@ -2578,12 +2604,19 @@ std::optional<GqlUsercardModerationCounts> TwitchGql::parseUsercardModerationCou
         }
         if (const auto edges = node.value("edges");
             (node.value("count").isNull() || node.value("count").isUndefined()) &&
-            edges.isArray() && edges.toArray().isEmpty() &&
-            more.isBool() && !more.toBool())
+            edges.isArray() && more.isBool())
         {
-            // A successful terminal empty page establishes zero even when
-            // Twitch omits the nullable count. Missing or denied data doesn't.
-            count = 0;
+            // Some connections omit count. Only identifiable, distinct Twitch
+            // records establish a lower bound. Never infer zero on a partial page.
+            QSet<QString> ids;
+            for (const auto &edge : edges.toArray())
+            {
+                const auto id = edge.toObject().value("node").toObject().value("id").toString();
+                if (id.isEmpty() || ids.contains(id)) return std::nullopt;
+                ids.insert(id);
+            }
+            if (ids.isEmpty() && more.toBool()) return std::nullopt;
+            count = int(ids.size());
         }
         if (count < 0 || (count >= 99 && !more.isBool()))
         {
@@ -2609,6 +2642,372 @@ std::optional<GqlUsercardModerationCounts> TwitchGql::parseUsercardModerationCou
         counts.moreTimeouts = timeouts->second;
     }
     return counts;
+}
+
+namespace {
+
+using TwitchGql::AppealHistory;
+using ActionKind = GqlModerationActionKind;
+
+struct AppealField {
+    const char *type;
+    ActionKind kind;
+};
+
+constexpr AppealField APPEAL_FIELDS[] = {
+    {"BAN", ActionKind::Ban}, {"TIMEOUT", ActionKind::Timeout},
+    {"UNBAN", ActionKind::Unban}, {"UNTIMEOUT", ActionKind::Untimeout},
+    {"WARN", ActionKind::Other}, {"ACKNOWLEDGE_WARNING", ActionKind::Other},
+    {"UNBAN_REQUEST_CREATED", ActionKind::Other},
+    {"UNBAN_REQUEST_APPROVED", ActionKind::Other},
+    {"UNBAN_REQUEST_DENIED", ActionKind::Other},
+};
+
+QJsonObject appealFields(AppealHistory history, const QString &cursor)
+{
+    if (history == AppealHistory::Comments)
+        return {{"comments", cursor}};
+    const auto previous = QJsonDocument::fromJson(cursor.toUtf8()).object();
+    QJsonObject fields;
+    for (const auto &field : APPEAL_FIELDS)
+    {
+        if (history == AppealHistory::BasicActions && field.kind != ActionKind::Ban &&
+            field.kind != ActionKind::Timeout)
+            continue;
+        const auto value = previous.value(field.type).toString();
+        if (cursor.isEmpty() || !value.isEmpty())
+            fields.insert(field.type, value);
+    }
+    return fields;
+}
+
+void readAppealLabel(GqlModerationActionLogEntry &action, const QJsonObject &label)
+{
+    const auto fragments = localizedFragments(label);
+    action.text = textFromFragments(fragments);
+    if (action.text.isEmpty())
+    {
+        const auto text = label.value("fallbackString").toString();
+        if (!text.contains(u'{') && !text.contains(u'}'))
+            action.text = text;
+    }
+    // A single user token may be the target. Never infer the moderator
+    // from token order, which depends on the language of the label.
+    if (const auto by = userAfterByText(fragments); by && by->id != action.targetId)
+        assignUser(*by, action.moderatorId, action.moderatorLogin,
+                   action.moderatorDisplayName);
+}
+
+}  // namespace
+
+std::optional<TwitchGql::AppealPage> TwitchGql::parseAppealPage(
+    const QJsonValue &response, const QString &channelId, const QString &targetId,
+    const QString &cursor, AppealHistory history)
+{
+    if (response.isArray() && response.toArray().size() != 1)
+        return std::nullopt;
+    const auto payload = firstPayloadObject(response);
+    const auto errors = payload.value("errors");
+    const auto data = payload.value("data").toObject();
+    if (channelId.isEmpty() || targetId.isEmpty() ||
+        (!errors.isUndefined() && (!errors.isArray() || !errors.toArray().isEmpty())) ||
+        data.value("reviewTarget").toObject().value("id").toString() != targetId ||
+        data.value("reviewChannel").toObject().value("id").toString() != channelId)
+        return std::nullopt;
+
+    const auto logs = data.value("viewerCardModLogs").toObject();
+    const auto fields = appealFields(history, cursor);
+    const bool comments = history == AppealHistory::Comments;
+    AppealPage result;
+    result.incomplete = history == AppealHistory::BasicActions;
+    QJsonObject next;
+    bool any = false;
+    for (auto it = fields.begin(); it != fields.end(); ++it)
+    {
+        const auto field = it.key();
+        const auto connection = logs.value(field).toObject();
+        const auto type = connection.value("__typename").toString();
+        if (!comments && type == u"ModLogsTargetedActionsError")
+        {
+            result.incomplete = true;
+            continue;
+        }
+        const auto edges = connection.value("edges");
+        const auto more = connection.value("pageInfo").toObject().value("hasNextPage");
+        if ((comments ? type != u"ModLogsCommentConnection" : type != u"ModLogsTargetedActionsConnection") ||
+            !edges.isArray() || !more.isBool())
+            return std::nullopt;
+        any = true;
+        QString last;
+        QSet<QString> ids;
+        for (const auto &value : edges.toArray())
+        {
+            const auto edge = value.toObject();
+            const auto node = edge.value("node").toObject();
+            GqlModerationActionLogEntry action;
+            action.targetId = targetId;
+            action.category = field;
+            action.cursor = edge.value("cursor").toString();
+            action.id = node.value("id").toString();
+            action.createdAt = parseGqlDateTime(node.value("timestamp"));
+            if (action.id.isEmpty() || !action.createdAt.isValid() || ids.contains(action.id))
+                return std::nullopt;
+            ids.insert(action.id);
+            last = action.cursor;
+            if (comments)
+            {
+                if (node.value("channel").toObject().value("id").toString() != channelId ||
+                    !node.value("text").isString())
+                    return std::nullopt;
+                const auto author = node.value("author").toObject();
+                action.moderatorId = author.value("id").toString();
+                action.moderatorLogin = author.value("login").toString();
+                action.moderatorDisplayName = author.value("displayName").toString();
+                action.text = node.value("text").toString();
+            }
+            else
+            {
+                if (history != AppealHistory::BasicActions && node.value("type").toString() != field)
+                    return std::nullopt;
+                for (const auto &spec : APPEAL_FIELDS)
+                    if (field == spec.type)
+                        action.kind = spec.kind;
+                readAppealLabel(action, node.value("localizedLabel").toObject());
+            }
+            result.data.actions.append(std::move(action));
+        }
+        if (more.toBool())
+        {
+            if (last.isEmpty() || last == it.value().toString())
+                return std::nullopt;
+            next.insert(field, last);
+        }
+    }
+    if (!any)
+        return std::nullopt;
+    result.data.hasNextPage = !next.isEmpty();
+    if (result.data.hasNextPage && history == AppealHistory::BasicActions)
+        next.insert("basic", true);
+    if (result.data.hasNextPage)
+        result.data.nextCursor = comments ? next.value("comments").toString()
+            : QString::fromUtf8(QJsonDocument(next).toJson(QJsonDocument::Compact));
+    std::stable_sort(result.data.actions.begin(), result.data.actions.end(),
+        [](const auto &a, const auto &b) { return a.createdAt > b.createdAt; });
+    return result;
+}
+
+namespace {
+
+void requestAppealPage(const QString &channelId, const QString &targetId,
+    const QString &cursor, const QString &token, const QObject *caller,
+    AppealHistory history, TwitchGql::AppealSuccess success, std::function<void()> failure,
+    bool tv = false)
+{
+    const auto fields = appealFields(history, cursor);
+    if (!caller || channelId.isEmpty() || targetId.isEmpty() ||
+        normalizeCustomTwitchAuthToken(token).isEmpty() || fields.isEmpty())
+    {
+        failure();
+        return;
+    }
+    // Only the fixed aliases above enter the query. Ids and cursor values
+    // are always variables, never interpolated into the operation.
+    QByteArray args("$channelID:ID!, $targetID:ID!");
+    QJsonObject variables{{"channelID", channelId}, {"targetID", targetId}};
+    QByteArray selections;
+    for (auto it = fields.begin(); it != fields.end(); ++it)
+    {
+        const auto field = it.key().toLatin1();
+        QByteArray after;
+        if (!cursor.isEmpty())
+        {
+            args += ", $" + field + ":Cursor!";
+            after = ", after:$" + field;
+            variables.insert(it.key(), it.value());
+        }
+        if (history == AppealHistory::Comments)
+        {
+            selections += "comments(first:100" + after + R"gql() {
+                __typename ... on ModLogsCommentConnection {
+                    pageInfo { hasNextPage }
+                    edges { cursor node { id timestamp text channel { id }
+                        author { id login displayName } } }
+                }
+            })gql";
+            continue;
+        }
+        selections += field + ":targetedActions(first:99, type:" + field + after + R"gql() {
+            __typename ... on ModLogsTargetedActionsConnection {
+                pageInfo { hasNextPage }
+                edges { cursor node { id timestamp )gql";
+        if (history == AppealHistory::Actions)
+            selections += R"gql(
+                type localizedLabel {
+                    fallbackString localizedStringFragments {
+                        token { __typename ... on User { id login displayName }
+                            ... on ModActionsLocalizedTextToken { text } }
+                    }
+                })gql";
+        selections += " } } } }\n";
+    }
+    QByteArray query = "query NoctisAppealHistory(" + args + R"gql() {
+        reviewChannel:user(id:$channelID) { id }
+        reviewTarget:user(id:$targetID) { id }
+        viewerCardModLogs(channelID:$channelID,targetID:$targetID) {
+    )gql" + selections + " } }";
+    const auto tryTV = [=] {
+        requestAppealPage(channelId, targetId, cursor, token, caller, history,
+                          success, failure, true);
+    };
+    (tv ? makeTvInlineGqlRequest(query.constData(), variables, token)
+        : makeGqlRequest(query.constData(), variables, token))
+        .caller(caller)
+        .onSuccess([=](const NetworkResult &result) {
+            const auto response = result.parseJsonValue();
+            if (auto page = TwitchGql::parseAppealPage(response, channelId, targetId, cursor, history))
+            {
+                success(std::move(page->data), page->incomplete);
+                return;
+            }
+            // Fall back to the minimal fields used by Twitch's unban header
+            // only for a schema change, never for a denial or network error.
+            const auto error = extractFirstGqlErrorMessage(response);
+            if (history == AppealHistory::Actions && cursor.isEmpty() &&
+                (error.contains("Cannot query field", Qt::CaseInsensitive) ||
+                 error.contains("Unknown type", Qt::CaseInsensitive) ||
+                 error.contains("does not exist in", Qt::CaseInsensitive) ||
+                 error.contains("Unknown argument", Qt::CaseInsensitive)))
+            {
+                requestAppealPage(channelId, targetId, {}, token, caller,
+                                  AppealHistory::BasicActions, success, failure, tv);
+                return;
+            }
+            if (!tv && (error.contains("unauthenticated", Qt::CaseInsensitive) ||
+                        error.contains("invalid oauth", Qt::CaseInsensitive) ||
+                        error.contains("client id", Qt::CaseInsensitive)))
+            {
+                tryTV();
+                return;
+            }
+            failure();
+        })
+        .onError([tv, tryTV, failure](const NetworkResult &result) {
+            if (!tv && result.status() == 401) tryTV();
+            else failure();
+        })
+        .execute();
+}
+
+}  // namespace
+
+void TwitchGql::getAppealActions(const QString &channelId, const QString &targetId,
+    const QString &cursor, const QString &oauthToken, const QObject *caller,
+    AppealSuccess success, std::function<void()> failure, bool tv)
+{
+    const bool basic = QJsonDocument::fromJson(cursor.toUtf8()).object().value("basic").toBool();
+    requestAppealPage(channelId, targetId, cursor, oauthToken, caller,
+                      basic ? AppealHistory::BasicActions : AppealHistory::Actions,
+                      std::move(success), std::move(failure), tv);
+}
+
+void TwitchGql::getAppealComments(const QString &channelId, const QString &targetId,
+    const QString &cursor, const QString &oauthToken, const QObject *caller,
+    AppealSuccess success, std::function<void()> failure, bool tv)
+{
+    requestAppealPage(channelId, targetId, cursor, oauthToken, caller,
+                      AppealHistory::Comments, std::move(success), std::move(failure), tv);
+}
+
+TwitchGql::CardModeration TwitchGql::parseCardModeration(
+    const QJsonValue &response, const QString &actor)
+{
+    CardModeration card;
+    if (response.isArray() && response.toArray().size() != 1) return card;
+    const auto root = firstPayloadObject(response);
+    auto data = root.value("data").toObject();
+    const auto errors = root.value("errors");
+    if (!errors.isUndefined() && !errors.isArray()) return card;
+    for (const auto &value : errors.toArray())
+    {
+        const auto error = value.toObject();
+        const auto message = error.value("message").toString().toLower();
+        if (message.contains("unauthenticated") || message.contains("oauth") ||
+            message.contains("login"))
+            card.error = CardError::Login;
+        else if (message.contains("forbidden") || message.contains("permission") ||
+                 message.contains("unauthorized"))
+            card.error = CardError::Permission;
+        const auto path = error.value("path").toArray();
+        if (path.isEmpty() || !path.at(0).isString()) return card;
+        // GraphQL can return data and errors together. In particular a null
+        // chatRoomBanStatus attached to an error is not proof of an unban.
+        if (path.at(0).toString() == u"viewerCardModLogs" && path.size() > 1)
+        {
+            auto logs = data.value("viewerCardModLogs").toObject();
+            logs.remove(path.at(1).toString());
+            data.insert("viewerCardModLogs", logs);
+        }
+        else data.remove(path.at(0).toString());
+    }
+    if (actor.isEmpty() || data.value("currentUser").toObject().value("id").toString() != actor)
+    {
+        if (data.contains("currentUser")) card.error = CardError::Login;
+        return card;
+    }
+    const QJsonObject clean{{"data", data}};
+    card.status = parseChatRestrictionStatus(clean);
+    if (auto counts = parseUsercardModerationCounts(clean))
+        card.counts = *counts;
+    const auto logs = data.value("viewerCardModLogs").toObject();
+    for (const auto *name : {"bans", "timeouts"})
+        if (logs.value(name).toObject().value("__typename").toString() == u"ModLogsTargetedActionsError")
+            card.error = CardError::Permission;
+    return card;
+}
+
+void TwitchGql::getCardModeration(const QString &channel, const QString &target,
+    const QString &actor, const QString &token, bool tv, const QObject *caller,
+    std::function<void(CardModeration)> callback)
+{
+    if (!caller || actor.isEmpty() || channel.isEmpty() || target.isEmpty() ||
+        normalizeCustomTwitchAuthToken(token).isEmpty())
+    {
+        CardModeration card;
+        card.error = CardError::Login;
+        callback(card);
+        return;
+    }
+    constexpr auto QUERY = R"gql(
+        query NoctisCardModeration($channelID:ID!, $targetID:ID!) {
+          currentUser { id }
+          chatRoomBanStatus(channelID:$channelID, userID:$targetID) { createdAt expiresAt }
+          viewerCardModLogs(channelID:$channelID, targetID:$targetID) {
+            bans:targetedActions(first:99, type:BAN) {
+              __typename
+              ... on ModLogsTargetedActionsConnection { count pageInfo { hasNextPage } edges { node { id } } }
+            }
+            timeouts:targetedActions(first:99, type:TIMEOUT) {
+              __typename
+              ... on ModLogsTargetedActionsConnection { count pageInfo { hasNextPage } edges { node { id } } }
+            }
+          }
+        }
+    )gql";
+    const QJsonObject variables{{"channelID", channel}, {"targetID", target}};
+    (tv ? makeTvInlineGqlRequest(QUERY, variables, token)
+        : makeGqlRequest(QUERY, variables, token))
+        .caller(caller)
+        .timeout(5000)
+        .onSuccess([actor, callback](const NetworkResult &result) {
+            callback(parseCardModeration(result.parseJsonValue(), actor));
+        })
+        .onError([callback](const NetworkResult &result) {
+            CardModeration card;
+            if (result.status() == 401) card.error = CardError::Login;
+            if (result.status() == 403) card.error = CardError::Permission;
+            callback(card);
+        })
+        .execute();
 }
 
 void TwitchGql::getUsercardModerationCounts(
@@ -8198,22 +8597,35 @@ void TwitchGql::getChatRestrictionStatus(
     std::function<void(GqlChatRestrictionStatus)> successCallback,
     std::function<void(const QString &)> failureCallback)
 {
+    getTimedChatRestriction(channelId, userId, oauthToken,
+        [successCallback](GqlChatRestrictionStatus status, QDateTime) { successCallback(status); },
+        std::move(failureCallback));
+}
+
+void TwitchGql::getTimedChatRestriction(
+    const QString &channelId, const QString &userId, const QString &oauthToken,
+    std::function<void(GqlChatRestrictionStatus, QDateTime)> successCallback,
+    std::function<void(const QString &)> failureCallback, bool tv)
+{
     static const char *query =
         "query MoltorinoOwnBanStatus($channelID: ID!, $userID: ID!) { "
         "chatRoomBanStatus(channelID: $channelID, userID: $userID) "
         "{ createdAt expiresAt } }";
     QJsonObject variables{{"channelID", channelId.trimmed()},
                           {"userID", userId.trimmed()}};
-    makeInlineGqlRequest(query, variables, oauthToken)
+    (tv ? makeTvInlineGqlRequest(query, variables, oauthToken)
+        : makeInlineGqlRequest(query, variables, oauthToken))
         .onSuccess([successCallback,
                     failureCallback](const NetworkResult &result) {
-            const auto status = parseChatRestrictionStatus(result.parseJsonValue());
+            const auto response = result.parseJsonValue();
+            const auto status = parseChatRestrictionStatus(response);
             if (!status)
             {
                 failureCallback(QStringLiteral("Invalid ban status"));
                 return;
             }
-            successCallback(*status);
+            const auto details = payloadDataObject(response).value("chatRoomBanStatus").toObject();
+            successCallback(*status, parseGqlDateTime(details.value("createdAt")));
         })
         .onError([failureCallback](const NetworkResult &result) {
             failureCallback("Network Error: " + result.formatError());

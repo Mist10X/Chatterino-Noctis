@@ -26,6 +26,7 @@
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/ChannelManagement.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
+#include "providers/twitch/PanelIndicators.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/WhisperHistory.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
@@ -40,6 +41,9 @@
 #include "util/MultiChannel.hpp"
 #include "widgets/buttons/DrawnButton.hpp"
 #include "widgets/buttons/LabelButton.hpp"
+#include "widgets/buttons/ModerationShortcut.hpp"
+#include "widgets/dialogs/NoctisDialogHeader.hpp"
+#include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "widgets/buttons/SvgButton.hpp"
 #include "widgets/dialogs/ChannelManagementDialog.hpp"
 #include "widgets/dialogs/PredictionDialog.hpp"
@@ -124,7 +128,7 @@ class ChatModesDialog final : public QDialog
 {
 public:
     ChatModesDialog(std::shared_ptr<TwitchChannel> channel, Split *split)
-        : QDialog(split, Qt::Window)
+        : QDialog(split, Qt::Window | Qt::CustomizeWindowHint)
         , channel_(std::move(channel))
         , split_(split)
         , actor_(getApp()->getAccounts()->twitch.getCurrent()->getUserId())
@@ -239,6 +243,7 @@ public:
                          [this](int) { this->change(Mode::Slow, this->slow_->currentData().toInt()); });
         QObject::connect(this->followers_, qOverload<int>(&QComboBox::activated), this,
                          [this](int) { this->change(Mode::Followers, this->followers_->currentData().toInt()); });
+        widgets::installDialogHeader(*this);
         this->setMinimumWidth(this->sizeHint().width());
         this->adjustSize();
     }
@@ -1121,6 +1126,16 @@ void SplitHeader::initializeLayout()
 {
     assert(this->layout() == nullptr);
 
+    auto *workspace = new ModerationShortcut(this);
+    QObject::connect(workspace, &Button::leftClicked, this, [this] {
+        auto channel = std::dynamic_pointer_cast<TwitchChannel>(this->split_->getSelectedChannel());
+        if (channel)
+            showModerationWorkspaceDialog(this->split_, std::move(channel));
+    });
+    if (auto *module = ModeratorAutoReplies::existing())
+        {
+            this->managedConnections_.managedConnect(module->changed, [this] { this->updateIcons(); });
+        }
     this->moderationButton_ = new SvgButton(
         {
             .dark = ":/buttons/moderationDisabled-darkMode.svg",
@@ -1199,6 +1214,7 @@ void SplitHeader::initializeLayout()
             w->setEnabled(false);
         }),
         this->manageChannelButton_,
+        workspace,
         // moderator
         this->moderationButton_,
         // chat statistics
@@ -1462,8 +1478,7 @@ std::unique_ptr<QMenu> SplitHeader::createMainMenu()
                             this->split_, &Split::openWithCustomScheme);
         }
 
-        if ((twitchChannel || kickChannel) &&
-            this->split_->getChannel()->hasModRights())
+        if (kickChannel && this->split_->getChannel()->hasModRights())
         {
             menu->addAction(
                 uiText(OPEN_MOD_VIEW_IN_BROWSER),
@@ -1475,17 +1490,16 @@ std::unique_ptr<QMenu> SplitHeader::createMainMenu()
         {
             if (canOpenModerationWorkspace(*twitchChannel))
             {
-                menu->addAction(uiText("Moderation workspace (test)"), this->split_,
+                auto *panelAction = menu->addAction(panelindicators::title(twitchChannel->roomId(),
+                    getApp()->getAccounts()->twitch.getCurrent()->getUserId()), this->split_,
                     [parent = this->split_,
                      room = std::dynamic_pointer_cast<TwitchChannel>(selected)] {
                         if (parent->getSelectedChannel().get() == room.get())
                             showModerationWorkspaceDialog(parent, room);
                     });
+                panelindicators::watchMenu(menu.get(), panelAction,
+                    std::dynamic_pointer_cast<TwitchChannel>(selected));
             }
-            menu->addAction(
-                uiText("Open &reward queue"),
-                h->getDisplaySequence(HotkeyCategory::Split, "openRewardQueue"),
-                this->split_, &Split::openRewardQueue);
         }
 
         if (twitchChannel && !twitchChannel->isEmpty() &&
@@ -2231,6 +2245,14 @@ void SplitHeader::showChatModesDialog()
 void SplitHeader::updateIcons()
 {
     auto channel = this->split_->getSelectedChannel();
+    if (auto *shortcut = this->findChild<Button *>("NoctisModerationShortcut", Qt::FindDirectChildrenOnly))
+    {
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        auto *room = dynamic_cast<TwitchChannel *>(channel.get());
+        shortcut->setVisible(room && !room->isEmpty() && !room->roomId().isEmpty() &&
+                             account && !account->isAnon() && room->hasModRights() &&
+                             canOpenModerationWorkspace(*room));
+    }
     if (this->chatModesDialog_ &&
         (!this->canChangeChatModes() ||
          !static_cast<ChatModesDialog *>(this->chatModesDialog_.data())->validContext()))

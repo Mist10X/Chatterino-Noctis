@@ -447,6 +447,14 @@ TEST(PublicBanHistory, AcceptsOnlyBoundedChronologicalRowsForTheRequestedUser)
     EXPECT_EQ(page->rows[1].status, PublicBanHistoryStatus::Unbanned);
     EXPECT_EQ(page->rows[1].liftedAtMs, now - 5000);
     EXPECT_EQ(page->rows[1].lastMessage, "Last chat message");
+    auto pair = previous;
+    pair.insert("previous_message", "Earlier");
+    const auto both = decode(response({pair}));
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->rows[0].lastMessage, QStringLiteral("• Earlier\n• Last chat message"));
+    auto held = current;
+    held.insert("previous_message", "hidden");
+    EXPECT_FALSE(decode(response({held})));
     EXPECT_TRUE(decode(response({previous, previous})));  // Tied timestamps are valid.
     EXPECT_TRUE(decode(response({}, "42", "")));
     EXPECT_FALSE(decode(response({}, "42")));
@@ -468,6 +476,8 @@ TEST(PublicBanHistory, AcceptsOnlyBoundedChronologicalRowsForTheRequestedUser)
     reject("lifted_at_ms", now - 9001);
     reject("lifted_at_ms", QJsonValue::Null);
     reject("last_message", 123);
+    reject("previous_message", 123);
+    reject("previous_message", QString(501, u'a'));
     reject("automod", true);
     reject("automod", 0);
     reject("other", "private context");
@@ -489,6 +499,7 @@ TEST(PublicBanHistory, VersionTwoOptInKeepsTheLegacyBodyAndUsesTheExistingTransp
     const auto request = ban_history::makeRequest(
         QUrl("https://fixture.invalid/client/ban-history"), 12000);
     EXPECT_EQ(request.rawHeader("X-Noctis-Ban-History"), "2");
+    EXPECT_EQ(request.rawHeader("X-Noctis-Ban-Context"), "2");
     EXPECT_EQ(request.header(QNetworkRequest::ContentTypeHeader).toString(), "application/json");
     EXPECT_EQ(request.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(),
               QNetworkRequest::ManualRedirectPolicy);

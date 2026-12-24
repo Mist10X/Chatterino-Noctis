@@ -1,4 +1,5 @@
 #include "providers/twitch/UsercardBadges.hpp"
+#include "providers/twitch/UsercardBadgeRequest.hpp"
 
 #include "Application.hpp"
 #include "messages/Image.hpp"
@@ -65,7 +66,8 @@ void deliver(const Subscriber &subscriber, const CacheEntry &entry)
 
 void finish(const QString &key, QVector<GqlBadge> badges, QString error)
 {
-    const auto expiresAt = now() + (error.isEmpty() ? 300000 : 15000);
+    const auto expiresAt = now() + (error.isEmpty() ? 300000 :
+        usercardbadges::retryable(error) ? usercardbadges::transientCacheMs : 15000);
     const CacheEntry entry{std::move(badges), std::move(error),
                            expiresAt};
     if (cache.size() >= 128 && !cache.contains(key))
@@ -109,7 +111,8 @@ void requestUsercardBadges(
     const auto cached = cache.constFind(key);
     if (cached != cache.cend() && cached->expiresAt > now())
     {
-        deliver(subscriber, *cached);
+        const auto entry = cached.value();
+        deliver(subscriber, entry);
         return;
     }
     if (auto active = pending.find(key); active != pending.end())

@@ -640,17 +640,10 @@ set(SOURCE_FILES
         providers/links/ImagePreview.cpp
         providers/links/ImagePreview.hpp
         providers/twitch/IrcMessageHandler.cpp
-        providers/twitch/AutoModeration.cpp
-        providers/twitch/ModeratorExtension.cpp
         providers/twitch/ModeratorExtension.hpp
         providers/twitch/AutoModeration.hpp
-        providers/twitch/AntiSpam.hpp
-        providers/twitch/AntiSpamPage.hpp
-        providers/twitch/AutoModerationRules.hpp
-        providers/twitch/EventReplies.cpp
         providers/twitch/EventReplies.hpp
         providers/twitch/EventReplyInput.hpp
-        providers/twitch/EventReplyPage.hpp
         providers/twitch/IrcMessageHandler.hpp
         providers/twitch/PublicChatLogs.cpp
         providers/twitch/PublicChatLogs.hpp
@@ -666,13 +659,10 @@ set(SOURCE_FILES
         providers/twitch/PubSubMessages.hpp
         providers/twitch/ModeratorModule.cpp
         providers/twitch/ModeratorModule.hpp
-        providers/twitch/ModeratorAutoReplies.cpp
         providers/twitch/ModeratorAutoReplies.hpp
         common/network/PublicModsAccess.cpp
         common/network/PublicModsAccess.hpp
         common/network/PublicServerEndpoints.hpp
-        providers/twitch/ModeratorReplyFeatures.hpp
-        providers/twitch/ReplyQuestionConflicts.hpp
         providers/twitch/TwitchAccount.cpp
         providers/twitch/TwitchAccount.hpp
         providers/twitch/AutoReplyFollowage.cpp
@@ -1238,7 +1228,19 @@ if(WIN32)
         OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/icon.ico")
 endif()
 
+# Source builds work without the separately distributed automation engine.
+# No source download or code loading from the profile or network.
+set(NOCTIS_AUTOMATION_SOURCE "" CACHE PATH "Local Noctis Automation SDK (official builds)")
+if(NOCTIS_AUTOMATION_SOURCE)
+    include("${NOCTIS_AUTOMATION_SOURCE}/host.cmake")
+else()
+    list(APPEND SOURCE_FILES providers/twitch/AutomationDisabled.cpp)
+endif()
+
 add_library(${LIBRARY_PROJECT} OBJECT ${SOURCE_FILES})
+if(TARGET NoctisAutomation)
+    target_link_libraries(${LIBRARY_PROJECT} PUBLIC NoctisAutomation)
+endif()
 
 if (APPLE)
     target_link_libraries(${LIBRARY_PROJECT} PRIVATE
@@ -1675,7 +1677,7 @@ if (WIN32)
             providers/recentmessages/Api.cpp widgets/settingspages/MoltorinoPage.cpp
             widgets/dialogs/WhatsNewDialog.cpp widgets/dialogs/UserInfoPopup.cpp widgets/Window.cpp
             widgets/helper/ChannelView.cpp
-            providers/twitch/ChannelStats.cpp providers/twitch/ModeratorAutoReplies.cpp
+            providers/twitch/ChannelStats.cpp
             providers/bttv/BttvLiveUpdates.cpp providers/seventv/SeventvEventAPI.cpp APPEND PROPERTY
             COMPILE_DEFINITIONS NOCTIS_PUBLIC_RELAY=1)
     endif()

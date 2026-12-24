@@ -3,7 +3,7 @@
 #include "providers/twitch/CategoryTracker.hpp"
 
 #include "controllers/accounts/AccountController.hpp"
-#include "providers/twitch/ModeratorReplyFeatures.hpp"
+#include "providers/twitch/ModeratorCategoryState.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "util/PostToThread.hpp"
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutomationEventFields.hpp"
 #include "providers/twitch/EventReplies.hpp"
 #include "providers/twitch/TwitchMention.hpp"
 

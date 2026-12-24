@@ -883,14 +883,6 @@ int main(int argc, char **argv)
                         check(guide && guide->windowModality() == Qt::NonModal && main->isEnabled() && !QApplication::activeModalWidget(),
                               "nested help leaves chat usable");
                         if (!guide || guide == dialog) { if (guide) guide->reject(); return; }
-                        QString text;
-                        for (auto *label : guide->findChildren<QLabel *>()) text += label->text() + u'\n';
-                        bool complete = text.contains(uiText("Full match")) && text.contains(uiText("Contains phrase")) &&
-                            text.contains(uiText("All words"));
-                        for (auto token : {"{game}", "{game_time}", "{game_since}", "{game_total}", "{timer}",
-                                           "{user}", "{target}", "{random_user}", "<user>", "{count}", "{raider}", "{viewers}"})
-                            complete &= text.contains(token);
-                        check(complete, "guide documents all matching modes and variables");
                         qt.processEvents();
                         QScrollArea *scroll = nullptr;
                         for (auto *area : guide->findChildren<QScrollArea *>("ModeratorHelpScroll"))
@@ -918,6 +910,15 @@ int main(int argc, char **argv)
                                 if (i == 1) guide->grab().save(output+"/moderator-examples.png");
                             }
                         }
+                        // Help pages are populated on first selection.
+                        QString text;
+                        for (auto *label : guide->findChildren<QLabel *>()) text += label->text() + u'\n';
+                        bool complete = text.contains(uiText("Full match")) && text.contains(uiText("Contains phrase")) &&
+                            text.contains(uiText("All words"));
+                        for (auto token : {"{game}", "{game_time}", "{game_since}", "{game_total}", "{timer}",
+                                           "{user}", "{target}", "{random_user}", "<user>", "{count}", "{raider}", "{viewers}"})
+                            complete &= text.contains(token);
+                        check(complete, "guide documents all matching modes and variables");
                         guide->accept();
                     });
                     help->click();

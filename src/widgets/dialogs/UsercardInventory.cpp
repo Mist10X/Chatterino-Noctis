@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "widgets/dialogs/UsercardInventory.hpp"
+#include "providers/twitch/UsercardBadgeRequest.hpp"
 
 #include "Application.hpp"
 #include "widgets/dialogs/UsercardEquip.hpp"
@@ -638,9 +639,7 @@ protected:
         const auto cursor = event->globalPosition().toPoint();
         const auto caption =
             item.name.toHtmlEscaped() +
-            (item.locked   ? localized(" · Недоступно", " · Unavailable")
-             : item.active ? localized(" · Выбрано", " · Equipped")
-                           : QString());
+            (item.active ? localized(" · Выбрано", " · Equipped") : QString());
         if (page == Badges && item.icon)
         {
             if (!preview_)
@@ -662,7 +661,7 @@ protected:
         }
         if (preview_)
             preview_->hide();
-        if (item.locked || item.active || page == Badges ||
+        if (item.active || page == Badges ||
             QFontMetrics(labelFont(this, px(13))).horizontalAdvance(item.name) >
                 titleWidth())
             noctistooltip::showText(cursor, caption, this, cell(index));
@@ -714,7 +713,7 @@ protected:
             {
                 case Status::Failed:
                     msg = localized("7TV не отвечает. Повторить",
-                                    "7TV unavailable. Retry");
+                                    "7TV did not respond. Retry");
                     break;
                 case Status::NoProfile:
                     msg = localized("Профиль 7TV не найден", "No 7TV profile");
@@ -791,8 +790,8 @@ protected:
             }
             else
                 drawName(p, r, item);
-            if (item.active || item.locked)
-                drawState(p, r, item.active);
+            if (item.active)
+                drawEquipped(p, r);
         }
     }
 
@@ -858,7 +857,7 @@ private:
         p.restore();
     }
 
-    void drawState(QPainter &p, const QRect &r, bool active)
+    void drawEquipped(QPainter &p, const QRect &r)
     {
         const QPointF c = page == Badges
                               ? QPointF(r.right() - px(8), r.bottom() - px(8))
@@ -872,18 +871,9 @@ private:
             p.setBrush(tone("#282539", "#faf9ff"));
             p.drawEllipse(QPointF(), 7.5, 7.5);
         }
-        const auto ink =
-            active ? tone("#bfa6ff", "#7143bb") : tone("#aba5c3", "#726886");
-        p.setPen(QPen(ink, active ? 1.8 : 1.25, Qt::SolidLine, Qt::RoundCap,
+        p.setPen(QPen(tone("#bfa6ff", "#7143bb"), 1.8, Qt::SolidLine, Qt::RoundCap,
                       Qt::RoundJoin));
-        if (active)
-            p.drawPolyline(QPolygonF{{-4, 0}, {-1.3, 2.7}, {4.2, -3}});
-        else
-        {
-            p.setBrush(Qt::NoBrush);
-            p.drawRoundedRect(QRectF(-3.6, -0.5, 7.2, 5), 1.1, 1.1);
-            p.drawArc(QRectF(-2.2, -4.8, 4.4, 8), 0, 180 * 16);
-        }
+        p.drawPolyline(QPolygonF{{-4, 0}, {-1.3, 2.7}, {4.2, -3}});
         p.restore();
     }
 
@@ -1247,7 +1237,7 @@ void UsercardInventory::refresh()
         tab->selected = i == s.list->page;
         if (i != Collapse)
         {
-            tab->count = i == Twitch ? QString::number(s.twitchCount)
+            tab->count = i == Twitch ? usercardbadges::countText(s.twitchCount)
                          : ready ? QString::number(s.list->items[i - 1].size())
                          : s.list->status == Status::Loading
                              ? QStringLiteral("…")

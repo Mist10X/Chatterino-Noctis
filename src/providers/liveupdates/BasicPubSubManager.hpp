@@ -164,6 +164,24 @@ private:
         {
             return;
         }
+        // Open the direct connection first. Subscriptions stay on the
+        // working relay until its close callback migrates them exactly once.
+        if (auto route = this->socketRoutes_.find(id);
+            route != this->socketRoutes_.end() && route->second.replaces)
+        {
+            const auto previous = *route->second.replaces;
+            route->second.replaces.reset();
+            auto old = this->socketRoutes_.find(previous);
+            if (old != this->socketRoutes_.end() && !old->second.closing &&
+                old->second.route >= 0)
+            {
+                old->second.intentional = true;
+                old->second.closing = true;
+                this->resolve(previous)->close();
+            }
+            this->nextRecovery_ = LiveUpdateRelayRouting::Clock::now() +
+                                  std::chrono::seconds(30);
+        }
         auto pendingSubsToTake = std::min(this->pendingSubscriptions_.size(),
                                           client->maxSubscriptions);
 
@@ -274,26 +292,28 @@ private:
         this->addClient();
     }
 
-    void addClient()
+    void addClient(std::optional<size_t> replaces = std::nullopt)
     {
         assertInGuiThread();
 
-        if (this->addingClient_ || !this->pool_ || this->pendingSubscriptions_.empty())
+        if (this->addingClient_ || !this->pool_ ||
+            (!replaces && this->pendingSubscriptions_.empty()))
         {
             return;
         }
 
         qCDebug(chatterinoLiveupdates) << "Adding an additional client";
 
+        auto choice = this->relayRouting_.choose(this->host_);
+        if (replaces && choice.route >= 0) return;
         auto id = this->nextId_++;
         this->addingClient_ = id;
         auto client = this->derived()->makeClient();
-        auto choice = this->relayRouting_.choose(this->host_);
         if (this->relayRouting_.enabled())
         {
             this->socketRoutes_.emplace(id, SocketRoute{
                 choice.route, choice.generation,
-                LiveUpdateRelayRouting::Clock::now()});
+                LiveUpdateRelayRouting::Clock::now(), replaces});
         }
         auto hdl = this->pool_->createSocket(
             std::move(choice.options),
@@ -309,7 +329,9 @@ private:
         {
             return;
         }
-        auto desired = this->relayRouting_.choose(this->host_);
+        const auto now = LiveUpdateRelayRouting::Clock::now();
+        auto desired = this->relayRouting_.choose(this->host_, now);
+        std::optional<size_t> recover;
         for (auto &[id, state] : this->socketRoutes_)
         {
             auto *client = this->resolve(id);
@@ -326,6 +348,11 @@ private:
                 client->close();
                 continue;
             }
+            if (state.route >= 0 && desired.route < 0 && client->isOpen() &&
+                !this->addingClient_ && now >= this->nextRecovery_)
+            {
+                recover = id;
+            }
             // Bound handshakes when a fallback is available.
             if ((state.route >= 0 || desired.generation) && !client->isOpen() &&
                 LiveUpdateRelayRouting::Clock::now() - state.startedAt >
@@ -335,12 +362,21 @@ private:
                 client->close();
             }
         }
+        if (recover)
+        {
+            // A blocked provider should not cause periodic loss of the relay.
+            this->nextRecovery_ = now + std::chrono::minutes(5);
+            this->addClient(recover);
+        }
     }
 
     bool trySubscribe(const Subscription &subscription)
     {
         for (auto &client : this->clients_)
         {
+            const auto route = this->socketRoutes_.find(client.first);
+            if (route != this->socketRoutes_.end() && route->second.replaces)
+                continue;
             if (!this->isClosing(client.first) &&
                 client.second->subscribe(subscription))
             {
@@ -384,12 +420,14 @@ private:
         int route;
         std::optional<quint64> generation;
         LiveUpdateRelayRouting::Clock::time_point startedAt;
+        std::optional<size_t> replaces;
         bool intentional = false;
         bool closing = false;
     };
     LiveUpdateRelayRouting relayRouting_;
     std::unordered_map<size_t, SocketRoute> socketRoutes_;
     QTimer routeTimer_;
+    LiveUpdateRelayRouting::Clock::time_point nextRecovery_{};
 
     size_t nextId_ = 0;
 
@@ -397,6 +435,7 @@ private:
     std::optional<size_t> addingClient_;
 
     friend BasicPubSubListener<Derived>;
+    friend struct BasicPubSubRouteTestAccess;
 };
 
 }  // namespace chatterino

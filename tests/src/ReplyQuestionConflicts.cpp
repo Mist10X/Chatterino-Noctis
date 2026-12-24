@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
-#include "providers/twitch/RepeatCommand.hpp"
+#include "providers/twitch/RepeatActions.hpp"
 #include "providers/twitch/RepeatCommandPage.hpp"
 #include "providers/twitch/AutoModerationTable.hpp"
 #include <QEventLoop>

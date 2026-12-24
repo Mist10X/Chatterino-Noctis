@@ -62,6 +62,8 @@ int main(int argc, char **argv)
     }
 
     QApplication app(argc, argv);
+    // Closing a fixture must not shut down the event loop for subsequent tests.
+    QApplication::setQuitOnLastWindowClosed(false);
     // make sure to always debug-log
     QLoggingCategory::setFilterRules("chatterino.*=true");
     // make sure we use the same language when formatting

@@ -53,6 +53,7 @@ private:
     bool publicRelayActive_ = false;
     bool publicDirectAttempt_ = false;
     bool publicDirectTried_ = false;
+    bool startupReadScheduled_ = false;
     bool publicDirectProbeTimeout_ = false;
     quint64 publicDirectGeneration_ = 0;
     QString publicDirectKey_;

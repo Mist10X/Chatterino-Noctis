@@ -1,0 +1,39 @@
+Noctis Automation — условия использования
+Copyright (c) 2026 Mist1X
+
+Эти условия относятся только к новым собственным закрытым частям движка
+Noctis Automation и его интеграции в официальную сборку Chatterino Noctis.
+
+Можно бесплатно устанавливать и использовать модуль в составе Chatterino
+Noctis, делать резервные копии и распространять неизменённые официальные
+пакеты Noctis вместе с уведомлениями и лицензиями.
+
+Для распространения закрытых частей отдельно, их переноса в другие продукты
+или публикации их исходного кода требуется разрешение правообладателя.
+Настройки, тексты и правила пользователей остаются их собственными.
+
+Эти условия не ограничивают права, предусмотренные применимым законом
+или лицензиями открытых компонентов, включая ранее опубликованный код
+под MIT, Lua и Qt. Разрешены замена и повторное связывание библиотек Qt,
+а также обратная разработка для отладки изменений библиотек по условиям
+LGPL. См. LICENSE.txt, LICENSES/Qt-sources.md и LICENSES/third-party.
+
+Noctis Automation — terms of use
+Copyright (c) 2026 Mist1X
+
+These terms cover only new proprietary portions of Noctis Automation
+and its integration into official Chatterino Noctis builds.
+
+You may install and use the module free of charge as part of Chatterino
+Noctis, make backup copies, and redistribute unchanged official Noctis
+packages with their notices and licenses intact.
+
+Separate distribution of these proprietary portions, incorporating them
+into other products or publishing their source requires permission from
+the rights holder. User settings, text and rules remain the users' own.
+
+These terms do not limit applicable statutory rights or the rights granted
+by open source licenses, including previously published MIT code, Lua and
+Qt. Replacement and relinking of Qt libraries and reverse engineering for
+debugging library modifications are permitted under the LGPL. See LICENSE.txt,
+LICENSES/Qt-sources.md and LICENSES/third-party.

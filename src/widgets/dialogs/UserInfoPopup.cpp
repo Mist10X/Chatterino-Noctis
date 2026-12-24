@@ -46,17 +46,21 @@
 #include "providers/seventv/SeventvPaints.hpp"
 #include "providers/twitch/api/Helix.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
+#include "providers/twitch/api/UsercardModeration.hpp"
+#include "providers/twitch/LiveRestriction.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
 #include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/LocalChatMute.hpp"
 #include "widgets/dialogs/ModerationWorkspaceDialog.hpp"
 #include "providers/twitch/TwitchIrc.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/TwitchNameHistory.hpp"
 #include "providers/twitch/UsercardBadges.hpp"
+#include "providers/twitch/UsercardBadgeRequest.hpp"
 #include "providers/youtube/YouTubeChannel.hpp"
 #include "singletons/Fonts.hpp"
 #include "singletons/Resources.hpp"
@@ -605,10 +609,18 @@ public:
                    ? UsercardInventory::headerHeightFor(this->scale_) : 0;
     }
 
-    void setCollectionAvailable(bool available)
+    QString countText() const
     {
-        if (this->collectionAvailable_ != available)
+        if (this->collectionCount_ < 0)
+            return usercardbadges::countText(this->collectionCount_);
+        return this->badges_.empty() ? QStringLiteral("7TV") : QString::number(this->badges_.size());
+    }
+
+    void setCollectionAvailable(bool available, int count)
+    {
+        if (this->collectionAvailable_ != available || this->collectionCount_ != count)
         {
+            this->collectionCount_ = count;
             this->collectionAvailable_ = available;
             this->layoutCache_.reset();
             this->updateHeight();
@@ -871,7 +883,7 @@ protected:
         const auto shown = this->firstRowCount();
         const auto columns = this->columns();
         auto font = this->chipFont();
-        const auto countText = this->badges_.empty() ? QStringLiteral("7TV") : QString::number(total);
+        const auto countText = this->countText();
         auto drawBadge = [&](size_t i, int row, int col, qreal reveal = 1.0)
         {
             const auto &pixmap = this->badgePixmap(i);
@@ -1144,7 +1156,7 @@ private:
         {
             BadgeLayout layout;
             layout.width = width;
-            layout.chipWidth = QFontMetrics(this->chipFont()).horizontalAdvance(this->badges_.empty() ? QStringLiteral("7TV") : QString::number(this->badges_.size())) + int(20 * this->scale_);
+            layout.chipWidth = QFontMetrics(this->chipFont()).horizontalAdvance(this->countText()) + int(20 * this->scale_);
             layout.columns = size_t(std::max(1, width / this->stride()));
             layout.firstRow = !this->collectionAvailable_ && layout.columns >= this->badges_.size()
                                   ? this->badges_.size()
@@ -1315,6 +1327,7 @@ private:
     }
 
     bool collectionAvailable_ = false;
+    int collectionCount_ = 0;
     std::vector<EmotePtr> badges_;
     std::vector<BadgeFrame> frameCache_;
     mutable std::optional<BadgeLayout> layoutCache_;
@@ -2614,12 +2627,13 @@ qreal usercardMessagePreloadDistance(const Scrollbar &scrollbar)
     return std::clamp<qreal>(scrollbar.getPageSize() * 0.75, 8.0, 24.0);
 }
 
-int calculateTimeoutDuration(TimeoutButton timeout)
+int calculateTimeoutDuration(const TimeoutButton &timeout)
 {
     static const QMap<QString, int> durations{
         {"s", 1}, {"m", 60}, {"h", 3600}, {"d", 86400}, {"w", 604800},
     };
-    return timeout.second * durations[timeout.first];
+    const auto seconds = qint64(timeout.second) * durations.value(timeout.first);
+    return seconds > 0 && seconds <= 14 * 86400 ? int(seconds) : 0;
 }
 
 QString normalizeModerationReason(QString reason)
@@ -3729,6 +3743,89 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                            uiText("ID copied"), this->ui_.quickCopyId, {}, 1600);
     });
     layout->addWidget(quick);
+    // Hide the gap with the action when the card switches to moderator mode.
+    auto *muteRow = new QWidget(this->ui_.profile);
+    muteRow->hide();
+    auto *muteLayout = new QHBoxLayout(muteRow);
+    muteLayout->setContentsMargins(10, 8, 10, 0);
+    this->ui_.localChatMute = new QToolButton(muteRow);
+    this->ui_.localChatMute->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    this->ui_.localChatMute->setObjectName("UsercardLocalChatMute");
+    this->ui_.localChatMute->setProperty("usercardQuickAction", true);
+    this->ui_.localChatMute->setCursor(Qt::PointingHandCursor);
+    this->ui_.localChatMute->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    muteLayout->addWidget(this->ui_.localChatMute);
+    layout->addWidget(muteRow);
+    this->ui_.localChatMuteExpiry = new QTimer(this);
+    this->ui_.localChatMuteExpiry->setSingleShot(true);
+    QObject::connect(this->ui_.localChatMuteExpiry, &QTimer::timeout, this,
+                     &UserInfoPopup::updateLocalChatMute);
+    QObject::connect(this->ui_.localChatMute, &QToolButton::clicked, this, [this] {
+        auto *button = this->ui_.localChatMute;
+        if (!button->isVisible() || (this->split_ && this->split_->getModerationMode()))
+            return;
+        const auto viewer = localchatmute::viewerId();
+        const auto target = this->userId_;
+        const auto *twitch = dynamic_cast<const TwitchChannel *>(this->underlyingChannel_.get());
+        const auto room = twitch ? twitch->roomId() : QString{};
+        const auto failed = [button] {
+            noctistooltip::showText(button->mapToGlobal(QPoint(0, button->height())),
+                                   uiText("Could not save local mute"), button, {}, 2000);
+        };
+        if (button->property("locallyMuted").toBool())
+        {
+            if (!localchatmute::store().unmute(viewer, target, room))
+                failed();
+            return;
+        }
+
+        if (!twitch || !localchatmute::twitchId(room))
+        {
+            noctistooltip::showText(button->mapToGlobal(QPoint(0, button->height())),
+                                   uiText("Waiting for the Twitch channel ID"), button, {}, 2000);
+            return;
+        }
+        auto *popup = new QMenu(button);
+        popup->setObjectName("UsercardLocalMuteMenu");
+        popup->setAttribute(Qt::WA_DeleteOnClose);
+        popup->setFont(getApp()->getFonts()->getFont(FontStyle::UiMedium, this->scale()));
+        popup->addAction(uiText("Only in this channel"))->setEnabled(false);
+        const auto stream = twitch->getCurrentStreamID();
+        for (const int minutes : {5, 15, 60, 0})
+        {
+            auto *action = popup->addAction(minutes == 5 ? uiText("5 minutes")
+                                         : minutes == 15 ? uiText("15 minutes")
+                                         : minutes == 60 ? uiText("1 hour")
+                                                         : uiText("Until the end of the stream"));
+            if (minutes == 0)
+                action->setEnabled(localchatmute::twitchId(stream));
+            QObject::connect(action, &QAction::triggered, this,
+                [this, viewer, target, room, stream, minutes, failed] {
+                    const auto *current = dynamic_cast<const TwitchChannel *>(this->underlyingChannel_.get());
+                    if (this->userId_ != target || localchatmute::viewerId() != viewer ||
+                        !current || current->roomId() != room ||
+                        (this->split_ && this->split_->getModerationMode()))
+                        return;
+                    if (minutes == 0 && current->getCurrentStreamID() != stream)
+                    {
+                        this->updateLocalChatMute();
+                        return;
+                    }
+                    auto &mutes = localchatmute::store();
+                    const bool saved = minutes == 0
+                        ? mutes.muteUntilStreamEnd(viewer, target, room, stream)
+                        : mutes.mute(viewer, target, room, minutes);
+                    if (!saved)
+                        failed();
+                });
+        }
+        styleMenu(popup);
+        popup->popup(button->mapToGlobal(QPoint(0, button->height())));
+    });
+    if (!this->offlinePreview_)
+        this->signalHolder_.managedConnect(localchatmute::store().changed, [this] {
+            this->updateLocalChatMute();
+        });
     this->ui_.localModerationHost = new QWidget(this->ui_.profile);
     auto *moderationLayout = new QVBoxLayout(this->ui_.localModerationHost);
     moderationLayout->setContentsMargins(10, 8, 10, 8);
@@ -3738,6 +3835,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                      [this] { this->updateQuickActionLayout(); });
     std::ignore = this->userStateChanged_.connect([this] {
         this->updateQuickActions();
+        this->updateLocalChatMute();
         this->refreshTwitchLogMessageCount();
         this->maybeStartUsercardMessageAutoLoad();
     });
@@ -4378,7 +4476,7 @@ void UserInfoPopup::scaleChangedEvent(float scale)
     if (this->ui_.badgeStrip)
     {
         static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll)->inventory->setMetrics(
-            this->ui_.badgeStrip->property("badgeCount").toInt(), scale);
+            this->ui_.badgeStrip->property("inventoryCount").toInt(), scale);
         static_cast<UsercardBadgeStrip *>(this->ui_.badgeStrip)->setBadgeScale(scale);
     }
     this->updateUsercardCorners();
@@ -4918,10 +5016,16 @@ void UserInfoPopup::updateQuickActionLayout()
         return;
     const auto scale = std::max(0.75F, this->scale());
     const auto font = getApp()->getFonts()->getFont(FontStyle::ChatMedium, scale);
+    const int actionHeight = int(30 * scale);
+    if (auto *mute = this->ui_.localChatMute)
+    {
+        mute->setFont(font);
+        mute->setFixedHeight(actionHeight);
+    }
     if (auto *history = this->ui_.punishmentHistory)
     {
         history->setFont(font);
-        history->setFixedHeight(int(30 * scale));
+        history->setFixedHeight(actionHeight);
     }
     const bool light = this->theme->isLightTheme();
     const QColor color(light ? "#67557e" : "#b4a4d5");
@@ -4934,7 +5038,7 @@ void UserInfoPopup::updateQuickActionLayout()
     {
         auto *button = buttons[i];
         button->setFont(font);
-        button->setFixedHeight(int(30 * scale));
+        button->setFixedHeight(actionHeight);
         button->setIconSize(QSize(iconSize, iconSize));
         if (button->property("quickIconKey").toString() == key)
             continue;
@@ -5310,6 +5414,53 @@ void UserInfoPopup::updateMessagesHeadingLayout()
             channel->setText(shown);
         channel->setAccessibleName(this->headingChannel_);
     }
+}
+
+void UserInfoPopup::updateLocalChatMute()
+{
+    this->ui_.localChatMuteExpiry->stop();
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const auto *twitch = dynamic_cast<const TwitchChannel *>(this->underlyingChannel_.get());
+    const auto room = twitch ? twitch->roomId() : QString{};
+    localchatmute::Interval active;
+    bool everywhere = false;
+    auto *button = this->ui_.localChatMute;
+    const bool available = twitch && !this->offlinePreview_ && !this->isKick_ && !this->isYouTube_ &&
+        localchatmute::showCardAction(this->split_ && this->split_->getModerationMode(),
+                                      localchatmute::viewerId(), this->userId_);
+    auto *muteRow = button->parentWidget();
+    if (muteRow->isHidden() == available)
+        this->scheduleExpandedBadgeFit();
+    if (!available)
+    {
+        if (auto *popup = button->findChild<QMenu *>("UsercardLocalMuteMenu"))
+            popup->close();
+        muteRow->hide();
+        return;
+    }
+    const auto viewer = localchatmute::viewerId();
+    const auto &mutes = localchatmute::store();
+    active = mutes.interval(viewer, this->userId_, {});
+    everywhere = active.active(now);
+    if (!everywhere && !room.isEmpty())
+        active = mutes.interval(viewer, this->userId_, room);
+    const bool muted = active.streamId.isEmpty() ? active.active(now)
+        : twitch && active.active(now, twitch->getCurrentStreamID());
+    button->setProperty("locallyMuted", muted);
+    if (muted && !active.streamId.isEmpty())
+        button->setText(uiText("Hidden until stream ends · Show"));
+    else if (muted)
+    {
+        const auto time = QDateTime::fromMSecsSinceEpoch(active.until).time().toString("HH:mm");
+        this->ui_.localChatMute->setText(uiText(everywhere ? "Hidden everywhere until %1 · Show"
+                                                         : "Hidden until %1 · Show").arg(time));
+        this->ui_.localChatMuteExpiry->start(int(std::clamp<qint64>(active.until - now, 1, 3'600'000)));
+    }
+    else
+    {
+        button->setText(uiText("Temporary mute for me"));
+    }
+    muteRow->show();
 }
 
 void UserInfoPopup::showActionsMenu()
@@ -5751,8 +5902,13 @@ void UserInfoPopup::updateObservedBadges()
     inventory->setIdentity(twitch ? this->userId_ : QString(),
                            name.isEmpty() ? this->userName_ : name,
                            this->offlinePreview_);
-    inventory->setMetrics(int(badges.size()), this->scale());
-    strip->setCollectionAvailable(inventory->enabledForUser());
+    // IRC only knows the badges worn on a message, never the collection size.
+    const int count = !twitch || this->offlinePreview_ || this->earnedBadgesReady_
+                          ? int(badges.size())
+                          : this->earnedBadgesError_.isEmpty() ? -1 : -2;
+    strip->setProperty("inventoryCount", count);
+    inventory->setMetrics(count, this->scale());
+    strip->setCollectionAvailable(inventory->enabledForUser(), count);
     strip->setBadges(std::move(badges), this->scale());
     // The strip handles hover itself with image previews; keep collection
     // availability accessible without a competing native text tooltip.
@@ -5776,18 +5932,22 @@ void UserInfoPopup::requestEarnedBadges()
     const auto channel = this->underlyingChannel_->getName();
     const auto generation = this->userDataRequestGeneration_;
     const QPointer<UserInfoPopup> self(this);
-    auto current = [self, uid, channel, generation] {
-        return self && self->userId_ == uid && self->underlyingChannel_ &&
+    const auto login = this->userName_;
+    auto current = [self, uid, login, channel, generation] {
+        return self && self->userId_ == uid && self->userName_ == login &&
+               self->underlyingChannel_ &&
                self->underlyingChannel_->getName() == channel &&
                self->userDataRequestGeneration_ == generation;
     };
-    requestUsercardBadges(
-        uid, this->userName_, channel, this,
-        [self, current](QVector<GqlBadge> badges) {
-            if (!current())
-            {
-                return;
-            }
+    usercardbadges::Request{
+        current,
+        [self, uid, login, channel](auto success, auto failure) {
+            requestUsercardBadges(uid, login, channel, self, std::move(success), std::move(failure));
+        },
+        [self](int delay, auto task) {
+            QTimer::singleShot(delay, self.data(), std::move(task));
+        },
+        [self](QVector<GqlBadge> badges) {
             if (auto *room = dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get()))
                 supplementChatBadges(*room, badges);
             self->earnedBadges_ = usercardBadgeEmotes(badges);
@@ -5795,14 +5955,10 @@ void UserInfoPopup::requestEarnedBadges()
             self->earnedBadgesError_.clear();
             self->updateObservedBadges();
         },
-        [self, current](const QString &error) {
-            if (!current())
-            {
-                return;
-            }
+        [self](const QString &error) {
             self->earnedBadgesError_ = error;
             self->updateObservedBadges();
-        });
+        }}.start();
 }
 
 void UserInfoPopup::windowDeactivationEvent()
@@ -6253,9 +6409,30 @@ void UserInfoPopup::refreshUsercardModerationCounts()
         return source && source->roomId() == channelId && source->hasModRights() &&
                current && current->getUserId() == accountId;
     };
-    this->ui_.timeoutWidget->setPunishmentStatus(uiText("Checking..."));
-    TwitchGql::getChatRestrictionStatus(channelId, targetId, token,
-        [self, valid](const GqlChatRestrictionStatus &status) {
+    const auto refresh = [self, valid] {
+        if (valid())
+        {
+            self->moderationCountsKey_.clear();
+            self->refreshUsercardModerationCounts();
+        }
+    };
+    const auto showLive = [self, valid, refresh, accountId, channelId, targetId] {
+        if (!valid()) return false;
+        const auto fact = liveRestriction::lookup(accountId, channelId, targetId);
+        if (!fact) return false;
+        if (fact->kind == liveRestriction::Kind::Timeout)
+            self->ui_.timeoutWidget->startPunishmentCountdown(fact->until, refresh);
+        else
+        {
+            const bool banned = fact->kind == liveRestriction::Kind::Ban;
+            self->ui_.timeoutWidget->setPunishmentStatus(
+                uiText(banned ? "Banned" : "Not banned"), banned);
+        }
+        return true;
+    };
+    if (!showLive())
+        this->ui_.timeoutWidget->setPunishmentStatus(uiText("Checking..."));
+    const auto showStatus = [self, valid](const GqlChatRestrictionStatus &status) {
             if (!valid())
                 return;
             if (status.permanentlyBanned)
@@ -6276,40 +6453,69 @@ void UserInfoPopup::refreshUsercardModerationCounts()
                 return;
             }
             self->ui_.timeoutWidget->setPunishmentStatus(uiText("Not banned"));
-        },
-        [self, valid](const QString &) {
-            if (valid())
+        };
+    const auto render = [self, valid, showStatus, showLive, accountId, channelId, targetId, refresh]
+                        (TwitchGql::CardModeration card) {
+        if (!valid()) return;
+        self->moderationCountsIncomplete_ = !card.complete();
+        const auto fact = liveRestriction::lookup(accountId, channelId, targetId);
+        // A null response immediately after a confirmed live punishment can
+        // precede the update to Twitch's viewer card. Recheck once it settles.
+        const bool settling = fact && fact->at.msecsTo(QDateTime::currentDateTimeUtc()) < 3000;
+        if (settling)
+            QTimer::singleShot(3500, self, refresh);
+        if (card.status && !(settling && showLive()))
+            showStatus(*card.status);
+        else if (!card.status && !showLive())
+            self->ui_.timeoutWidget->setPunishmentStatus(
+                uiText(card.error == TwitchGql::CardError::Login ? "Check Twitch login" :
+                       card.error == TwitchGql::CardError::Permission ? "Twitch access denied" :
+                                                                       "Twitch unavailable"));
+        else if (!card.status && !settling && fact)
+            QTimer::singleShot(61000, self, refresh);
+        // A live strike is evidence of at least one, never an exact total.
+        const auto format = [](std::optional<int> count, bool more, bool confirmed) {
+            if (confirmed && (!count || *count == 0)) return QStringLiteral("1+");
+            return count ? QString(QLocale().toString(*count) + (more ? QStringLiteral("+") : QString()))
+                         : QStringLiteral("—");
+        };
+        const auto &counts = card.counts;
+        const bool ban = card.status && card.status->permanentlyBanned;
+        const bool muted = card.status && card.status->timeoutExpiresAt > QDateTime::currentDateTimeUtc();
+        const auto bans = format(counts.bans, counts.moreBans,
+            ban || (fact && fact->kind == liveRestriction::Kind::Ban));
+        const auto timeouts = format(counts.timeouts, counts.moreTimeouts,
+            muted || (fact && fact->kind == liveRestriction::Kind::Timeout));
+        self->ui_.timeoutWidget->setPunishmentCounts(uiText("Bans: %1 · Timeouts: %2").arg(bans, timeouts));
+    };
+    // A saved extra sign-in uses the TV client. A failed or partial read
+    // may retry once, only for this account and while the same card is open.
+    const bool tv = (saved.userId == accountId && saved.hasToken()) ||
+                    account->getOAuthClient() == MoltorinoAuth::twitchTvClientId();
+    const auto alternate = account->getOAuthToken().isEmpty() ? token : account->getOAuthToken();
+    TwitchGql::getCardModeration(channelId, targetId, accountId, token, tv, this,
+        [self, valid, render, channelId, targetId, accountId, tv, alternate](TwitchGql::CardModeration first) {
+            if (!valid()) return;
+            if (first.complete() || first.error == TwitchGql::CardError::Permission || alternate.isEmpty())
             {
-                self->moderationCountsIncomplete_ = true;
-                self->ui_.timeoutWidget->setPunishmentStatus(uiText("Ban status: unknown"));
-            }
-        });
-    TwitchGql::getUsercardModerationCounts(channelId, targetId, token,
-        [self, generation, channelId, accountId, targetId](std::optional<GqlUsercardModerationCounts> counts) {
-            if (!self || generation != self->moderationCountsGeneration_ ||
-                self->userId_ != targetId || !self->showLocalModerationPanel())
-            {
+                render(first);
                 return;
             }
-            const auto *source = dynamic_cast<TwitchChannel *>(self->underlyingChannel_.get());
-            const auto current = getApp()->getAccounts()->twitch.getCurrent();
-            if (!source || source->roomId() != channelId || !source->hasModRights() ||
-                !current || current->getUserId() != accountId)
-            {
-                return;
-            }
-            self->moderationCountsIncomplete_ |= !counts || !counts->bans || !counts->timeouts;
-            if (counts)
-            {
-                const auto format = [](std::optional<int> count, bool more) {
-                    return count ? QLocale().toString(*count) + (more ? QStringLiteral("+") : QString())
-                                 : QStringLiteral("—");
-                };
-                self->ui_.timeoutWidget->setPunishmentCounts(
-                    uiText("Bans: %1 · Timeouts: %2").arg(
-                        format(counts->bans, counts->moreBans),
-                        format(counts->timeouts, counts->moreTimeouts)));
-            }
+            TwitchGql::getCardModeration(channelId, targetId, accountId, alternate, !tv, self,
+                [render, first](TwitchGql::CardModeration retry) {
+                    if (!retry.status) retry.status = first.status;
+                    if (!retry.counts.bans)
+                    {
+                        retry.counts.bans = first.counts.bans;
+                        retry.counts.moreBans = first.counts.moreBans;
+                    }
+                    if (!retry.counts.timeouts)
+                    {
+                        retry.counts.timeouts = first.counts.timeouts;
+                        retry.counts.moreTimeouts = first.counts.moreTimeouts;
+                    }
+                    render(retry);
+                });
         });
 }
 
@@ -8524,7 +8730,12 @@ void UserInfoPopup::updateUserData()
         this->seventvUserLookupFinished_ = true;
         this->refreshSevenTVUserButtonVisibility();
     };
-    const auto onUserFetched = [this, isCurrentRequest,
+    // A message already supplies the Twitch ID and login. The GQL query
+    // verifies that pair independently, so it needn't wait for Helix.
+    const auto earlyLogin = this->userId_.isEmpty() ? QString{} : this->userName_;
+    if (!earlyLogin.isEmpty())
+        this->requestEarnedBadges();
+    const auto onUserFetched = [this, isCurrentRequest, earlyLogin,
                                 onUserFetchFailed,
                                 currentUser](const HelixUser &user) {
         if (!isCurrentRequest())
@@ -8585,7 +8796,8 @@ void UserInfoPopup::updateUserData()
         this->loadCurrentAvatar();
         this->loadProfileBanner(user.offlineImageUrl);
         this->updateObservedBadges();
-        this->requestEarnedBadges();
+        if (this->userName_ != earlyLogin)
+            this->requestEarnedBadges();
 
         if (getSettings()->showUsercardFollowerCount)
         {
@@ -10783,16 +10995,35 @@ UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost)
         localLayout->addWidget(row);
         auto *rowLayout = new FlowLayout(row, {0, 4, 4});
 
+        // Keep the configured slots intact for shortcuts and their saved reasons.
+        QMap<int, QStringList> shownReasons;
         int index = 0;
         for (const auto &item : getSettings()->timeoutButtons.getValue())
         {
-            const auto text = moderationchrome::durationLabel(QString::number(item.second), item.first);
+            const auto duration = calculateTimeoutDuration(item);
+            const auto reason = timeoutButtonReason(index++);
+            if (duration <= 0 || shownReasons[duration].contains(reason))
+            {
+                continue;
+            }
+            auto &reasons = shownReasons[duration];
+            reasons.append(reason);
+            auto text = moderationchrome::durationLabel(QString::number(item.second), item.first);
+            auto description = uiText("Timeout for %1").arg(text);
+            if (!reason.isEmpty())
+            {
+                description += '\n' + uiText("Reason: %1").arg(reason);
+            }
+            if (reasons.size() > 1)
+            {
+                text += QStringLiteral(" ·%1").arg(reasons.size());
+            }
             auto *button = new UsercardModerationPill(moderationchrome::Kind::Timeout, text, this);
             rowLayout->addWidget(button);
-            button->setAccessibleName(uiText("Timeout for %1").arg(text));
-
-            const auto duration = calculateTimeoutDuration(item);
-            const auto reason = timeoutButtonReason(index);
+            button->setObjectName("UsercardTimeoutButton");
+            button->setProperty("durationSeconds", duration);
+            button->setAccessibleName(description);
+            button->setToolTip(description + '\n' + reasonHint);
             this->timeoutButtons.emplace_back(button, duration);
 
             QObject::connect(button, &Button::clicked,
@@ -10812,9 +11043,6 @@ UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost)
 
                                  this->buttonClicked.invoke(request);
                              });
-            button->setToolTip(uiText("Timeout for %1").arg(text) +
-                               QStringLiteral("\n") + reasonHint);
-            ++index;
         }
     };
 

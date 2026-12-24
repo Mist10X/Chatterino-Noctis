@@ -62,6 +62,17 @@ foreach ($marker in @('twitch-auto-replies.json', 'NoctisCategoryTracker.exe',
         throw "The executable contains a Personal-only feature: $marker"
     }
 }
+# The official executable and its local engine must be from the same release.
+$engineName = 'NoctisAutomation.dll'
+$engine = Join-Path (Split-Path -LiteralPath $exePath) $engineName
+if (-not (Test-CompiledMarker $engineName) -or -not (Test-Path -LiteralPath $engine -PathType Leaf)) {
+    throw 'Official packages require a host linked to Noctis Automation and the matching DLL.'
+}
+$engineInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($engine)
+if ($engineInfo.OriginalFilename -ne $engineName -or $engineInfo.ProductVersion -ne $Version -or
+    $engineInfo.FileVersion -ne $Version -or $engineInfo.ProductName -ne $versionInfo.ProductName) {
+    throw "Noctis Automation version mismatch. Expected $Version."
+}
 # Old shortcuts and existing Run entries launch this forwarding executable.
 $launcher = Join-Path (Split-Path -LiteralPath $exePath) 'Leafyrino.exe'
 $launcherInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($launcher)
@@ -104,6 +115,7 @@ if (-not $qtSources.Contains("Windows $qtVersion)")) {
 }
 [IO.File]::WriteAllBytes((Join-Path $staging 'Chatterino Noctis.exe'), $exeBytes)
 Copy-Item -LiteralPath $launcher -Destination $staging
+Copy-Item -LiteralPath $engine -Destination $staging
 $runtimeFiles = @(
     'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Network.dll', 'Qt6OpenGL.dll',
     'Qt6OpenGLWidgets.dll', 'Qt6Svg.dll', 'Qt6Widgets.dll',
@@ -124,6 +136,14 @@ foreach ($dir in $runtimeDirs) { Copy-Item (Join-Path $Runtime $dir) $staging -R
 Copy-Item (Join-Path $repo 'resources\icon.ico') (Join-Path $staging 'Chatterino-Noctis.ico')
 Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $staging 'LICENSE.txt')
 Copy-Item (Join-Path $repo 'LICENSES') $staging -Recurse
+if (-not (Test-Path -LiteralPath (Join-Path $staging 'LICENSES/NoctisAutomation.txt') -PathType Leaf)) {
+    throw "Missing Noctis Automation notice."
+}
+# Display both sets of terms during setup. Keep the original MIT file intact.
+$terms = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $staging 'LICENSES/NoctisAutomation.txt')
+$mit = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $staging 'LICENSE.txt')
+[IO.File]::WriteAllText((Join-Path $staging 'LICENSES/Setup.txt'),
+    "$terms`r`n`r`nChatterino Noctis — MIT`r`n`r`n$mit", [Text.UTF8Encoding]::new($true))
 # licenses of the bundled libraries, fonts and data (the same texts as in About)
 Copy-Item (Join-Path $repo 'resources\licenses') (Join-Path $staging 'LICENSES\third-party') -Recurse
 Copy-Item (Join-Path $repo 'CREDITS.md') (Join-Path $staging 'Авторы и лицензии.txt')

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/AutoModeration.hpp"
+#include "providers/twitch/LiveRestriction.hpp"
 #include "providers/twitch/EventReplyInput.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
 #include "providers/twitch/WhisperHistory.hpp"
@@ -25,6 +26,7 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchAccountManager.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/LocalChatMute.hpp"
 #include "providers/twitch/TwitchCommon.hpp"
 #include "providers/twitch/TwitchHelpers.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
@@ -799,6 +801,19 @@ void IrcMessageHandler::handleClearChatMessage(Communi::IrcMessage *message)
         const auto current = getApp()->getAccounts()->twitch.getCurrent();
         const auto currentUsername = current->getUserName();
         const auto targetId = message->tag("target-user-id").toString();
+        if (const auto *tc = dynamic_cast<TwitchChannel *>(chan.get());
+            tc && tc->hasModRights() && !current->isAnon() &&
+            !message->tags().has("historical") && !message->tags().has("source-room-id") &&
+            message->tag("room-id").toString() == tc->roomId())
+        {
+            const auto sent = QDateTime::fromMSecsSinceEpoch(
+                message->tag("tmi-sent-ts").toString().toLongLong(), Qt::UTC);
+            const bool timed = message->tags().has("ban-duration");
+            liveRestriction::observe(current->getUserId(), tc->roomId(), targetId,
+                {timed ? liveRestriction::Kind::Timeout : liveRestriction::Kind::Ban,
+                 sent, timed ? sent.addSecs(message->tag("ban-duration").toString().toInt())
+                             : QDateTime{}});
+        }
         const bool currentUser =
             !current->isAnon() &&
             ((!targetId.isEmpty() && targetId == current->getUserId()) ||
@@ -1799,8 +1814,10 @@ void IrcMessageHandler::addMessage(Communi::IrcMessage *message,
     {
         sink.applySimilarityFilters(msg);
 
-        if (!msg->flags.has(MessageFlag::Similar) ||
-            getSettings()->shownSimilarTriggerHighlights)
+        const auto *twitchChannel = dynamic_cast<const TwitchChannel *>(chan);
+        const bool locallyMuted = twitchChannel && localchatmute::hides(*twitchChannel, *msg);
+        if (!locallyMuted && (!msg->flags.has(MessageFlag::Similar) ||
+                              getSettings()->shownSimilarTriggerHighlights))
         {
             MessageBuilder::triggerHighlights(chan, msg, alert);
         }
@@ -1808,7 +1825,7 @@ void IrcMessageHandler::addMessage(Communi::IrcMessage *message,
         const auto highlighted = msg->flags.has(MessageFlag::Highlighted);
         const auto showInMentions = msg->flags.has(MessageFlag::ShowInMentions);
 
-        if (highlighted && showInMentions &&
+        if (!locallyMuted && highlighted && showInMentions &&
             sink.sinkTraits().has(MessageSinkTrait::AddMentionsToGlobalChannel))
         {
             twitch.getMentionsChannel()->addMessage(msg,

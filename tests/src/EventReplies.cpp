@@ -3,7 +3,7 @@
 
 #include "mocks/BaseApplication.hpp"
 #include "providers/twitch/EventReplyPage.hpp"
-#include "providers/twitch/RepeatCommand.hpp"
+#include "providers/twitch/RepeatActions.hpp"
 #include "providers/twitch/ReplyVariants.hpp"
 #include "singletons/Paths.hpp"
 #include "Test.hpp"

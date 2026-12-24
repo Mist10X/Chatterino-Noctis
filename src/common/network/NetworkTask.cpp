@@ -173,6 +173,30 @@ void NetworkTask::run()
         return;
     }
 #ifdef NOCTIS_PUBLIC_RELAY
+    // Pace unrelated tab metadata reads on the network worker. Interactive
+    // requests, messages, image downloads and access checks never queue here.
+    if (!this->startupReadScheduled_ && this->data_->requestType == NetworkRequestType::Get &&
+        this->data_->deadline && this->data_->deadline->remainingTime() > 7000)
+    {
+        const auto &request = this->data_->request;
+        const auto url = request.url();
+        const bool history = request.attribute(noctis::PublicContentAttribute).toInt() ==
+                             int(noctis::PublicContentKind::History);
+        const bool metadata = (url.host() == u"7tv.io" && url.path().startsWith(u"/v3/users/")) ||
+                              (url.host() == u"api.betterttv.net" && url.path().startsWith(u"/3/cached/users/")) ||
+                              url.host() == u"api.frankerfacez.com";
+        if ((history || metadata) && !publicRelayPath(*this->data_).path.isEmpty())
+        {
+            this->startupReadScheduled_ = true;
+            static thread_local noctis::TabReadPacer pacer;
+            const auto delay = pacer.reserve(history, std::chrono::steady_clock::now());
+            if (delay.count() > 0)
+            {
+                QTimer::singleShot(delay, this, &NetworkTask::run);
+                return;
+            }
+        }
+    }
     // Original image lookups require the resolved server-side source.
     if (publicOriginalOnly(this->data_->request) &&
         noctis::publicServerLeasePending() &&
@@ -220,7 +244,9 @@ void NetworkTask::run()
         !publicRelayPath(*this->data_).path.isEmpty())
     {
         this->publicDirectGeneration_ = credential ? credential->generation : 0;
-        this->publicDirectKey_ = noctis::DirectRouteCooldown::key(this->data_->request.url());
+        this->publicDirectKey_ = noctis::DirectRouteCooldown::key(
+            this->data_->request.url(),
+            this->data_->request.attribute(noctis::BackgroundChatterAttribute).toBool());
         this->publicDirectAttempt_ = !credential || publicDirectRoutes.shouldTry(
             this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
             this->publicDirectGeneration_);
@@ -274,14 +300,37 @@ void NetworkTask::attachReply()
     {
         // Preserve room for the relay even if the first TCP or TLS attempt stalls.
         const auto remaining = this->data_->deadline ? this->data_->deadline->remainingTime() : 12000;
-        const auto probe = std::min<qint64>(2500, remaining - 3500);
+        const bool read = this->data_->requestType == NetworkRequestType::Get ||
+            (this->data_->requestType == NetworkRequestType::Post &&
+             this->data_->request.attribute(noctis::DirectReadAttribute).toBool() &&
+             this->data_->request.url().host() == u"7tv.io" &&
+             this->data_->request.url().path() == u"/v3/gql");
+        const auto probe = std::min<qint64>(read ? 5000 : 2500, remaining - 3500);
         if (probe > 0)
         {
             QPointer<QNetworkReply> direct = this->reply_;
-            QTimer::singleShot(std::chrono::milliseconds(probe), this, [this, direct] {
+            auto *watch = new QTimer(direct.data());
+            watch->setSingleShot(true);
+            watch->start(std::chrono::milliseconds(probe));
+            if (read)
+            {
+                // Restart only on actual bytes. Do not cut off a large download
+                // just because the HTTP headers arrived early.
+                QObject::connect(direct.data(), &QNetworkReply::downloadProgress, watch,
+                                 [watch, previous = qint64(0)](qint64 received, qint64) mutable {
+                    if (received > previous)
+                    {
+                        previous = received;
+                        watch->start(3500);
+                    }
+                });
+            }
+            QObject::connect(watch, &QTimer::timeout, this, [this, direct, read] {
                 if (!this->completed_ && direct && direct == this->reply_ &&
                     !direct->isFinished() &&
-                    !direct->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid() &&
+                    (!direct->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid() ||
+                     (read && direct->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200)) &&
+                    (!this->data_->deadline || this->data_->deadline->remainingTime() >= 3000) &&
                     !(this->data_->hasCaller && this->data_->caller.isNull()))
                 {
                     this->publicDirectProbeTimeout_ = true;
@@ -346,8 +395,10 @@ QNetworkReply *NetworkTask::createPublicRelayReply()
     request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-    request.setTransferTimeout(int(isContent ? std::min<qint64>(remaining*3/4,10000) :
-                                               std::min<qint64>(remaining/3,4000)));
+    const auto transfer = isContent ? std::min<qint64>(remaining * 3 / 4, 10000)
+        : kind == NetworkRequestType::Get ? std::min<qint64>(remaining * 2 / 3, 8000)
+                                          : std::min<qint64>(remaining / 3, 4000);
+    request.setTransferTimeout(int(transfer));
     request.setRawHeader("X-Noctis-Client", credential->id);
     request.setRawHeader("X-Noctis-Key", credential->key);
     request.setRawHeader("X-Noctis-Version", MIST1X_VERSION);
@@ -556,16 +607,22 @@ void NetworkTask::finished()
     {
         const auto status = this->reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const auto credential = noctis::publicServerCredential();
-        if (status != 0)
+        const auto error = this->reply_->error();
+        const bool lostTransport = this->publicDirectProbeTimeout_ ||
+            noctis::directTransportUnavailable(status, error) ||
+            (this->data_->requestType == NetworkRequestType::Get &&
+             noctis::interruptedDownload(status, error));
+        if (status != 0 && !lostTransport)
             publicDirectRoutes.reached(this->publicDirectKey_, this->publicDirectGeneration_);
-        const bool lostTransport = status == 0 && (this->publicDirectProbeTimeout_ ||
-            noctis::directTransportUnavailable(status, this->reply_->error()));
         const bool mediaGatewayError = this->data_->requestType == NetworkRequestType::Get &&
             noctis::seventvMediaGatewayUnavailable(this->data_->request.url(), status,
                                                   this->reply_->hasRawHeader("Retry-After"));
         if (lostTransport || mediaGatewayError)
         {
-            if (lostTransport)
+            // Waiting for credentials can re-enter finished() for the same
+            // reply. Count it once. Partial reads only retry the affected URL.
+            if (lostTransport && !this->publicRelayWait_.isValid() &&
+                (!status || !noctis::DirectRouteCooldown::isSevenTVRead(this->publicDirectKey_)))
             {
                 publicDirectRoutes.failed(this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
                                           this->publicDirectGeneration_);
@@ -668,8 +725,20 @@ void NetworkTask::finished()
         {
             this->logReply();
         }
+        auto failure = reply->error();
+#ifdef NOCTIS_PUBLIC_RELAY
+        // Qt reports a transfer timeout as an abort. A destroyed caller,
+        // explicit cancellation or expired account must not trigger a retry.
+        if (failure == QNetworkReply::OperationCanceledError &&
+            this->data_->requestType == NetworkRequestType::Get &&
+            !(this->data_->hasCaller && this->data_->caller.isNull()) &&
+            ((this->publicDirectProbeTimeout_ && !this->publicRelayGeneration_) ||
+             (this->publicRelayGeneration_ && reply->request().transferTimeout() > 0 &&
+              reply->request().hasRawHeader("X-Noctis-Route"))))
+            failure = QNetworkReply::TimeoutError;
+#endif
         this->data_->emitError(
-            {reply->error(), status, reply->readAll(), std::move(etag), {},
+            {failure, status, reply->readAll(), std::move(etag), {},
              reply->rawHeader("Retry-After")});
         this->data_->emitFinally();
 

@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/IrcMessageHandler.hpp"
-#include "providers/twitch/FunReplyVariables.hpp"
+#include "providers/twitch/LocalChatMute.hpp"
+#include "widgets/helper/ChannelView.hpp"
+#include <QTemporaryDir>
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/eventsub/Connection.hpp"
 #include "twitch-eventsub-ws/messages/metadata.hpp"
 #include "twitch-eventsub-ws/payloads/automod-message-hold-v2.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
-#include "providers/twitch/AutomationDialog.hpp"
 #include "providers/twitch/EventReplies.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include <QComboBox>
@@ -17,9 +18,10 @@
 #include <QSpinBox>
 #include <QLabel>
 #include <QPlainTextEdit>
+#include <QSignalBlocker>
+#include <QScrollBar>
+#include <QScreen>
 #include <QTableWidget>
-#include "providers/twitch/AutoModerationRules.hpp"
-#include "providers/twitch/AutoModerationJournal.hpp"
 #include <QEvent>
 #include <QCheckBox>
 #include <QPushButton>
@@ -31,7 +33,6 @@
 #include "providers/twitch/ModeratorAutoReplies.hpp"
 #include "providers/twitch/ModeratorModule.hpp"
 #include <QThread>
-#include "providers/twitch/ModeratorReplyFeatures.hpp"
 
 #include "common/Literals.hpp"
 #include "common/UiLanguage.hpp"
@@ -72,9 +73,9 @@
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchBadges.hpp"
-#include "providers/twitch/RepeatCommand.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/UsercardBadges.hpp"
+#include "providers/twitch/UsercardBadgeRequest.hpp"
 #include "singletons/WindowManager.hpp"
 #include "Test.hpp"
 #include "TwitchChannelTestAccess.hpp"
@@ -110,6 +111,13 @@
 using namespace chatterino;
 using namespace literals;
 
+#ifdef NOCTIS_WITH_AUTOMATION
+#include "providers/twitch/FunReplyVariables.hpp"
+#include "providers/twitch/AutomationDialog.hpp"
+#include "providers/twitch/AutoModerationRules.hpp"
+#include "providers/twitch/AutoModerationJournal.hpp"
+#include "providers/twitch/ModeratorReplyFeatures.hpp"
+#include "providers/twitch/RepeatActions.hpp"
 namespace chatterino {
 class ModeratorAutoRepliesTestAccess
 {
@@ -144,6 +152,7 @@ public:
     }
 };
 }
+#endif
 
 namespace {
 
@@ -783,6 +792,161 @@ INSTANTIATE_TEST_SUITE_P(
     IrcMessage, TestIrcMessageHandlerP,
     testing::ValuesIn(testlib::Snapshot::discover(IRC_CATEGORY)));
 
+TEST(LocalChatMute, CardVisibilityTracksModerationMode)
+{
+    EXPECT_TRUE(localchatmute::showCardAction(false, u"123", u"456"));
+    EXPECT_FALSE(localchatmute::showCardAction(true, u"123", u"456"));
+    EXPECT_FALSE(localchatmute::showCardAction(false, u"123", u"123"));
+    EXPECT_FALSE(localchatmute::showCardAction(false, u"123", u""));
+}
+
+TEST(UsercardBadgeRequest, RecoveryScopeAndRealSmallCollections)
+{
+    using namespace usercardbadges;
+    bool current = true;
+    int attempts = 0, received = -1, failed = 0;
+    int result = -1;
+    QString error = "Network Error: timeout";
+    std::function<void()> retry;
+    Request request{
+        [&] { return current; },
+        [&](auto success, auto failure) {
+            ++attempts;
+            if (result < 0)
+                failure(error);
+            else
+                success(QVector<GqlBadge>(result));
+        },
+        [&](int delay, auto task) {
+            EXPECT_GT(delay, transientCacheMs);
+            retry = std::move(task);
+        },
+        [&](QVector<GqlBadge> items) { received = int(items.size()); },
+        [&](const QString &) { ++failed; }};
+    request.start();
+    EXPECT_EQ(countText(received), QStringLiteral("…"));
+    ASSERT_TRUE(retry);
+    result = 52;
+    std::exchange(retry, {})();
+    EXPECT_EQ(received, 52);
+    result = 2;
+    request.start();
+    EXPECT_EQ(countText(received), QStringLiteral("2"));
+    EXPECT_FALSE(retry);
+    result = 0;
+    request.start();
+    EXPECT_EQ(received, 0);
+    EXPECT_FALSE(retry);
+    result = -1;
+    request.start();
+    ASSERT_TRUE(retry);
+    current = false;
+    std::exchange(retry, {})();
+    EXPECT_EQ(attempts, 5);
+    EXPECT_EQ(failed, 0);
+    current = true;
+    request.start();
+    ASSERT_TRUE(retry);
+    std::exchange(retry, {})();
+    ASSERT_TRUE(retry);
+    std::exchange(retry, {})();
+    EXPECT_FALSE(retry);
+    EXPECT_EQ(failed, 1);
+    error = "Twitch badge identity no longer matches this card";
+    request.start();
+    EXPECT_FALSE(retry);
+    EXPECT_EQ(failed, 2);
+}
+
+TEST(LocalChatMute, IntervalsPersistAndStayScopedToViewerTargetAndChannel)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("local-chat-mutes.json");
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    {
+        QFile legacy(path);
+        ASSERT_TRUE(legacy.open(QIODevice::WriteOnly));
+        const QJsonObject previous{{"viewer", "101"}, {"target", "200"}, {"room", ""},
+                                   {"from", now}, {"until", now + 900'000}};
+        ASSERT_GT(legacy.write(QJsonDocument(QJsonArray{previous}).toJson()), 0);
+        legacy.close();
+        localchatmute::Store mutes(path);
+        ASSERT_TRUE(mutes.mute("100", "200", "300", 5, now));
+        EXPECT_FALSE(mutes.mute("101", "200", {}, 15, now));
+        EXPECT_FALSE(mutes.mute("100", "100", "300", 5, now));
+        EXPECT_FALSE(mutes.mute("100", "broken", "300", 5, now));
+    }
+    localchatmute::Store mutes(path);
+    EXPECT_FALSE(mutes.hides("100", "200", "300", now - 1, now));
+    EXPECT_TRUE(mutes.hides("100", "200", "300", now, now));
+    EXPECT_FALSE(mutes.hides("100", "200", "301", now, now));
+    EXPECT_FALSE(mutes.hides("102", "200", "300", now, now));
+    EXPECT_FALSE(mutes.hides("100", "201", "300", now, now));
+    EXPECT_FALSE(mutes.hides("100", "200", "300", now + 300'000, now + 300'000));
+    EXPECT_TRUE(mutes.hides("101", "200", "301", now, now));
+    ASSERT_TRUE(mutes.unmute("101", "200", "301"));
+    EXPECT_FALSE(mutes.hides("101", "200", "300", now, now));
+    EXPECT_TRUE(mutes.hides("100", "200", "300", now, now));
+}
+
+TEST(LocalChatMute, LiveChatAndMentionsHideMessagesWhileCardKeepsThem)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    app.settings.enableSelfHighlight = true;
+    app.settings.showSelfHighlightInMentions = true;
+    app.settings.enableSelfHighlightTaskbar = false;
+    app.settings.enableSelfHighlightSound = false;
+    app.settings.enablePinnedMessages = false;
+    auto &accounts = app.getAccounts()->twitch;
+    accounts.accounts.append(std::make_shared<TwitchAccount>("fixture_account", "", "", "95000001"));
+    accounts.load();
+    accounts.currentUsername = "fixture_account";
+
+    auto room = std::make_shared<TwitchChannel>("mute_test");
+    TwitchChannelTestAccess::setRoomId(*room, "95000002");
+    ChannelView chat(nullptr);
+    ChannelView card(nullptr, ChannelView::Context::UserCard);
+    chat.setChannel(room);
+    card.setChannel(room);
+
+    const auto messageId = [](int sequence) {
+        return QStringLiteral("00000000-0000-4000-8000-%1").arg(sequence, 12, 10, QChar('0'));
+    };
+    const auto mentions = app.getTwitch()->getMentionsChannel();
+    const auto receive = [&](int sequence) {
+        const auto line = QByteArray("@id=") + messageId(sequence).toUtf8() +
+            ";room-id=95000002;user-id=95000003;display-name=Fixture_Viewer;badges=;"
+            "tmi-sent-ts=" + QByteArray::number(QDateTime::currentMSecsSinceEpoch()) +
+            " :fixture_viewer!fixture_viewer@fixture_viewer.tmi.twitch.tv PRIVMSG #mute_test :hi @fixture_account";
+        std::unique_ptr<Communi::IrcMessage> irc(Communi::IrcMessage::fromData(line, nullptr));
+        ASSERT_NE(irc, nullptr);
+        auto *privmsg = dynamic_cast<Communi::IrcPrivateMessage *>(irc.get());
+        ASSERT_NE(privmsg, nullptr);
+        IrcMessageHandler::parsePrivMessageInto(privmsg, *room, room.get(), false);
+    };
+
+    receive(1);
+    ASSERT_TRUE(mentions->findMessageByID(messageId(1)));
+    ASSERT_TRUE(chat.channel()->findMessageByID(messageId(1)));
+
+    auto &mutes = localchatmute::store();
+    ASSERT_TRUE(mutes.mute("95000001", "95000003", "95000002", 5));
+    receive(2);
+    EXPECT_TRUE(room->findMessageByID(messageId(2)));
+    EXPECT_TRUE(card.channel()->findMessageByID(messageId(2)));
+    EXPECT_FALSE(mentions->findMessageByID(messageId(2)));
+    EXPECT_FALSE(chat.channel()->findMessageByID(messageId(2)));
+    EXPECT_TRUE(chat.channel()->findMessageByID(messageId(1)));
+
+    ASSERT_TRUE(mutes.unmute("95000001", "95000003", "95000002"));
+    receive(3);
+    EXPECT_TRUE(chat.channel()->findMessageByID(messageId(3)));
+    EXPECT_TRUE(mentions->findMessageByID(messageId(3)));
+    EXPECT_FALSE(chat.channel()->findMessageByID(messageId(2)));
+}
+
 TEST(IrcMessageHandler, BareMentionRecognizesSavedInactiveTwitchAccount)
 {
     MockApplication app(u"{}"_s);
@@ -1403,7 +1567,7 @@ TEST(IrcMessageHandler, RecentMessagesDoNotUpdateCurrentUserState)
     EXPECT_TRUE(channel->isVip());
 }
 
-#ifdef CHATTERINO_HAVE_PLUGINS
+#if defined(CHATTERINO_HAVE_PLUGINS) && defined(NOCTIS_WITH_AUTOMATION)
 TEST(IrcMessageHandler, ModerationWorkspaceRequiresActiveModsGrantAndChannelRole)
 {
     struct LiveControllerFixture final : ITwitchLiveController {
@@ -1465,7 +1629,7 @@ TEST(IrcMessageHandler, ModerationWorkspaceRequiresActiveModsGrantAndChannelRole
     showModerationWorkspaceDialog(&parent, channel);
     ASSERT_EQ(windows().size(), 1);
     EXPECT_TRUE(windows().front()->isVisible());
-    EXPECT_TRUE(windows().front()->windowTitle().contains("test", Qt::CaseInsensitive));
+    EXPECT_EQ(windows().front()->windowTitle(), uiText("Moderation workspace"));
     showModerationWorkspaceDialog(&parent, channel);
     EXPECT_EQ(windows().size(), 1);
 
@@ -1704,6 +1868,7 @@ TEST(IrcMessageHandler, FunRollsAreIndependentAndOnlyExpandTheirOwnTokens)
     EXPECT_EQ(funreply::render("{dice} {dice} {random:-5:5}", pick), "5 6 1");
     EXPECT_EQ(funreply::render("{random:-4:4}", [](int n){ return n - 1; }), "4");
     EXPECT_EQ(funreply::render("{slots}", [](int){ return 0; }), "[ 🍒 | 🍒 | 🍒 ]");
+    EXPECT_EQ(funreply::render("{slots}", [](int n){ return n - 1; }), "[ ⭐ | ⭐ | ⭐ ]");
     EXPECT_EQ(funreply::expand("{random:9:9} {random_user} {target}"), "9 {random_user} {target}");
     for (const auto *invalid : {"{pick:one}", "{slots:a||b}", "{dice:4}", "{random:2:1}",
                                 "{random:a:3}", "{random:0:99999999999}", "{slots:{user}|A}", "{pick:a|b"})
@@ -1712,6 +1877,10 @@ TEST(IrcMessageHandler, FunRollsAreIndependentAndOnlyExpandTheirOwnTokens)
 
 TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
 {
+    const auto previousLanguage = activeUiLanguage();
+    const auto restoreLanguage = qScopeGuard([&] { initializeUiLanguage(previousLanguage); });
+    if (qEnvironmentVariableIsSet("NOCTIS_NAV_RU"))
+        initializeUiLanguage("ru");
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
     initializeHelix(&app.helix);
     app.settings.enableDirectReplySound = false;
@@ -1756,6 +1925,8 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
         {"channel":"example","triggers":["!loop"],"exact":true,"funCooldown":0,
          "userCooldown":0,"reply":"!spin"},
         {"channel":"example","triggers":["!ordinary"],"exact":true,"reply":"regular"},
+        {"channel":"example","triggers":["!sizecheck"],"exact":true,
+         "reply":"one","replyVariants":["two","three","four","five"]},
         {"channel":"example","triggers":["@fixturemod hi"],
          "reply":"delayed answer","delaySeconds":1}]})"), 0);
     variedRules.close();
@@ -1801,6 +1972,37 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
                 reply->setPlainText("{user} test {target}");
                 pause->setValue(12);
                 personal->setValue(34);
+                auto *search = dialog->findChild<QLineEdit *>("AutomationRuleSearch");
+                ASSERT_NE(search, nullptr);
+                search->setText("TARGET");
+                EXPECT_EQ(rules->rowCount(), 1);
+                search->setText("nothing matches");
+                EXPECT_EQ(rules->rowCount(), 0);
+                search->clear();
+                EXPECT_EQ(rules->rowCount(), 1);
+                EXPECT_EQ(reply->toPlainText(), "{user} test {target}");
+                {
+                    auto *answers = dialog->findChild<QPlainTextEdit *>("ModeratorReplyText");
+                    ASSERT_NE(answers, nullptr);
+                    ASSERT_TRUE(dialog->findChild<QWidget *>("NoctisDialogHeader"));
+                    QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+                    EXPECT_EQ(answers->font().weight(), dialog->font().weight());
+                    EXPECT_EQ(answers->font().family(), dialog->font().family());
+                    const QSignalBlocker freeze(answers);
+                    const auto previous = answers->toPlainText();
+                    const auto initial = dialog->size();
+                    answers->setPlainText("one\ntwo\nthree\nfour\nfive");
+                    const auto available = dialog->screen()->availableGeometry().height();
+                    EXPECT_LE(initial.height(), std::max(dialog->minimumHeight(), available * 88 / 100));
+                    if (available >= 780)
+                        EXPECT_EQ(answers->verticalScrollBar()->maximum(), 0)
+                            << "answer height " << answers->height() << " in " << initial.height();
+                    if (qEnvironmentVariableIsSet("NOCTIS_NAV_CAPTURE"))
+                            dialog->grab().save(qEnvironmentVariable("NOCTIS_NAV_CAPTURE") + "/replies.png");
+                    answers->setPlainText(QString("another line\n").repeated(15));
+                    EXPECT_EQ(dialog->size(), initial);
+                    answers->setPlainText(previous);
+                }
                 primary->setCurrentIndex(0);
                 EXPECT_EQ(rules->rowCount(), 0);
                 primary->setCurrentIndex(3);
@@ -2383,6 +2585,7 @@ TEST(IrcMessageHandler, DuplicateChannelPointRewardIrcMessageIgnored)
     EXPECT_EQ(channel->getLastMessage()->reward->title, "my reward");
 }
 
+#ifdef NOCTIS_WITH_AUTOMATION
 namespace {
 
 void drainModerationIo()
@@ -2708,6 +2911,10 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
 
 TEST(IrcMessageHandler, AutoModerationGroupsSaveAndOrganizeMoreThanOneHundredRules)
 {
+    const auto previousLanguage = activeUiLanguage();
+    const auto restoreLanguage = qScopeGuard([&] { initializeUiLanguage(previousLanguage); });
+    if (qEnvironmentVariableIsSet("NOCTIS_NAV_RU"))
+        initializeUiLanguage("ru");
     using namespace automoderation;
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
     initializeHelix(&app.helix);
@@ -2812,6 +3019,53 @@ TEST(IrcMessageHandler, AutoModerationGroupsSaveAndOrganizeMoreThanOneHundredRul
         visible(add);
         ASSERT_EQ(channel->currentText(), first->getName());
         ASSERT_EQ(words->rowCount(), 100);
+        auto *searchBox = dialog->findChild<QLineEdit *>("AutomationRuleSearch");
+        auto *sections = dialog->findChild<QComboBox *>("AutomationSections");
+        const auto entries = dialog->findChildren<QPushButton *>("AutomationSection");
+        ASSERT_TRUE(searchBox && sections);
+        ASSERT_EQ(entries.size(), tabs->count());
+        dialog->resize(1510, 760);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        EXPECT_FALSE(sections->isVisible());
+        EXPECT_TRUE(entries.first()->isVisible());
+        for (auto *entry : entries)
+        {
+            for (auto *label : entry->findChildren<QLabel *>())
+            {
+                EXPECT_GE(label->width(), label->sizeHint().width());
+                EXPECT_GE(label->height(), label->sizeHint().height());
+            }
+        }
+        if (qEnvironmentVariableIsSet("NOCTIS_NAV_CAPTURE"))
+            dialog->grab().save(qEnvironmentVariable("NOCTIS_NAV_CAPTURE") + "/moderation.png");
+        entries.at(tabs->indexOf(rewards->parentWidget()))->click();
+        EXPECT_EQ(tabs->currentWidget(), rewards->parentWidget());
+        entries.at(tabs->indexOf(words->parentWidget()))->click();
+        EXPECT_EQ(tabs->currentWidget(), words->parentWidget());
+        searchBox->setText("FIXTURE-RULE-53");
+        EXPECT_TRUE(words->isRowHidden(0));
+        EXPECT_FALSE(words->isRowHidden(53));
+        searchBox->setText("nothing matches");
+        EXPECT_TRUE(words->isRowHidden(53));
+        const auto original = words->item(53, 1)->text();
+        words->item(53, 1)->setText(words->item(0, 1)->text());
+        tabs->setCurrentWidget(rewards->parentWidget());
+        save->click();
+        EXPECT_EQ(tabs->currentWidget(), words->parentWidget());
+        EXPECT_EQ(words->currentRow(), 53);
+        EXPECT_TRUE(searchBox->text().isEmpty());
+        EXPECT_FALSE(words->isRowHidden(53));
+        words->item(53, 1)->setText(original);
+        searchBox->clear();
+        EXPECT_FALSE(words->isRowHidden(0));
+        dialog->resize(dialog->minimumSize());
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        EXPECT_TRUE(sections->isVisible());
+        EXPECT_FALSE(entries.first()->isVisible());
+        visible(add);
+        visible(save);
+        dialog->resize(initialSize);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         EXPECT_EQ(filter->count(), 2);
 
         const auto groupAction = [&](const char *name) -> QAction * {
@@ -3690,3 +3944,5 @@ TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChan
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     }
 }
+
+#endif

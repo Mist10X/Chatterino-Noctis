@@ -21,6 +21,9 @@
 #include <QCoreApplication>
 #include <QNetworkAccessManager>
 #include <QSemaphore>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include "common/network/ServiceHealth.hpp"
 
 #include <array>
 #include <chrono>
@@ -87,6 +90,38 @@ TEST(NetworkRequest, Success)
     }
 
     EXPECT_TRUE(NetworkManager::workerThread->isRunning());
+}
+
+TEST(NetworkRequest, HistoryCanRecoverWhenServerClosesAfterSuccessHeaders)
+{
+    QTcpServer server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost, 0));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server] {
+        auto *socket = server.nextPendingConnection();
+        QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+            socket->readAll();
+            socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                          "Content-Length: 4096\r\nConnection: close\r\n\r\n{\"messages\":[");
+            socket->disconnectFromHost();
+        }, Qt::SingleShotConnection);
+    });
+    RequestWaiter waiter;
+    bool interrupted = false;
+    NetworkRequest(QUrl(QStringLiteral("http://127.0.0.1:%1/history").arg(server.serverPort())))
+        .timeout(3000)
+        .onSuccess([](const NetworkResult &) {
+            ADD_FAILURE() << "Truncated history was accepted";
+        })
+        .onError([&](const NetworkResult &result) {
+            EXPECT_EQ(result.status(), 200);
+            EXPECT_NE(result.formatError(), QStringLiteral("200"));
+            EXPECT_TRUE(servicehealth::relevant(result));
+            interrupted = true;
+        })
+        .finally([&] { waiter.requestDone(); })
+        .execute();
+    waiter.waitForRequest();
+    EXPECT_TRUE(interrupted);
 }
 
 TEST(NetworkRequest, PublicOriginalCannotFallBackToDirect)

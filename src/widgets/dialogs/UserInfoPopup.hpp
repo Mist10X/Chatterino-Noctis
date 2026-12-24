@@ -156,6 +156,7 @@ private:
 
     void installEvents();
     void updateUserData();
+    void updateLocalChatMute();
     bool applyResolvedTwitchIdentity(const HelixUser &user);
     void updateLatestMessages();
     void updateUsercardMessagesVisibility();
@@ -458,6 +459,8 @@ private:
         QWidget *localModerationHost = nullptr;
         UsercardResizeGrip *resizeGrip = nullptr;
         QToolButton *quickWhisper = nullptr;
+        QToolButton *localChatMute = nullptr;
+        QTimer *localChatMuteExpiry = nullptr;
         QToolButton *quickProfile = nullptr;
         QToolButton *punishmentHistory = nullptr;
         QToolButton *quickCopyId = nullptr;

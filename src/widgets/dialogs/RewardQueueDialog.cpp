@@ -147,17 +147,21 @@ namespace chatterino {
 
 std::vector<QPointer<RewardQueueDialog>> RewardQueueDialog::activeDialogs_;
 
-RewardQueueDialog::RewardQueueDialog(TwitchChannel *channel, QWidget *parent)
+RewardQueueDialog::RewardQueueDialog(TwitchChannel *channel, QWidget *parent,
+                                     QWidget *embedded, std::function<bool()> allowed)
     : DraggablePopup(false, parent)
-    , channelLogin_(channel->getName())
-    , channelId_(channel->roomId())
+    , allowed_(std::move(allowed))
+    , channelLogin_(channel ? channel->getName() : QStringLiteral("example_channel"))
+    , channelId_(channel ? channel->roomId() : QStringLiteral("fixture-room"))
 {
     this->setObjectName("RewardQueueDialog");
     this->setWindowTitle(
         uiText(QStringLiteral("%1's Reward Queue")).arg(this->channelLogin_));
     this->setScaleIndependentSize(DEFAULT_DIALOG_SIZE);
 
-    auto *container = this->getLayoutContainer();
+    // The panel owns the visible controls; the popup remains a hidden controller.
+    auto *container = embedded ? embedded : this->getLayoutContainer();
+    this->contentRoot_ = container;
     container->setObjectName("RewardQueueDialogRoot");
     auto *mainLayout = new QHBoxLayout(container);
     mainLayout->setContentsMargins(8, 8, 8, 8);
@@ -317,6 +321,14 @@ RewardQueueDialog::RewardQueueDialog(TwitchChannel *channel, QWidget *parent)
     QObject::connect(&this->tickTimer_, &QTimer::timeout, this, [this] {
         this->onTick();
     });
+    if (!channel)
+    {
+        this->refreshStyle();
+        this->rebuildSidebar();
+        this->rebuildList();
+        container->setEnabled(false);
+        return;
+    }
     this->tickTimer_.start();
 
     QPointer<RewardQueueDialog> self = this;
@@ -353,7 +365,10 @@ RewardQueueDialog::RewardQueueDialog(TwitchChannel *channel, QWidget *parent)
     this->refreshStyle();
     this->rebuildSidebar();
     this->rebuildList();
-    this->applySizeConstraints();
+    if (embedded)
+        this->reload();
+    else
+        this->applySizeConstraints();
 }
 
 void RewardQueueDialog::showDialog(TwitchChannel *channel, QWidget *parent)
@@ -512,7 +527,7 @@ void RewardQueueDialog::refreshStyle()
 {
     auto *fonts = getApp()->getFonts();
     const auto scale = this->scale();
-    this->getLayoutContainer()->setFont(
+    this->contentRoot_->setFont(
         fonts->getFont(FontStyle::UiMedium, scale));
     this->titleLabel_->setFont(fonts->getFont(FontStyle::UiMediumBold, scale));
     this->sidebarScrollArea_->setFixedWidth(int(SIDEBAR_WIDTH * scale));
@@ -533,7 +548,7 @@ void RewardQueueDialog::refreshStyle()
     const int radius = std::max(1, int(2 * scale));
     const int padding = std::max(2, int(4 * scale));
 
-    this->setStyleSheet(
+    (this->allowed_ ? this->contentRoot_ : this)->setStyleSheet(
         QStringLiteral(R"(
         QWidget#RewardQueueDialogRoot {
             background: %1;
@@ -1259,7 +1274,7 @@ void RewardQueueDialog::onTick()
     }
 
     if (this->loading_ || this->actionInFlight_ ||
-        this->reloadTimer_.isActive() || !this->isVisible())
+        this->reloadTimer_.isActive() || !this->contentRoot_->isVisible())
     {
         return;
     }
@@ -1826,6 +1841,8 @@ void RewardQueueDialog::updateRedemptions(const QStringList &ids, bool fulfill)
 void RewardQueueDialog::sendStatusUpdate(const QStringList &ids, bool fulfill,
                                          const QString &token)
 {
+    if (this->allowed_ && !this->allowed_())
+        return;
     const auto batch = ids.mid(0, STATUS_UPDATE_BATCH_SIZE);
     const auto remaining = ids.mid(STATUS_UPDATE_BATCH_SIZE);
 
@@ -1909,8 +1926,9 @@ void RewardQueueDialog::updateAll(bool fulfill)
             ? uiText(QStringLiteral("Complete %1?")).arg(scope)
             : uiText(QStringLiteral("Reject %1? Rejected requests refund the points."))
                   .arg(scope);
-    if (QMessageBox::question(this, this->windowTitle(), question) !=
-        QMessageBox::Yes)
+    QPointer<RewardQueueDialog> guard(this);
+    if (QMessageBox::question(this->contentRoot_, this->windowTitle(), question) !=
+        QMessageBox::Yes || !guard || (this->allowed_ && !this->allowed_()))
     {
         return;
     }
@@ -1938,6 +1956,8 @@ void RewardQueueDialog::setStatus(const QString &text, bool error)
 
 QString RewardQueueDialog::authTokenOrMessage(const QString &action)
 {
+    if (this->allowed_ && !this->allowed_())
+        return {};
     QString authError;
     const auto auth = MoltorinoAuth::resolveModerationToken(
         this->channelId_, this->channelLogin_, &authError);

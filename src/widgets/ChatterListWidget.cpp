@@ -15,7 +15,7 @@
 #include "controllers/hotkeys/HotkeyController.hpp"
 #include "messages/Message.hpp"
 #include "providers/twitch/api/Helix.hpp"
-#include "providers/twitch/AutoReplyMessage.hpp"
+#include "providers/twitch/ReplyParticipants.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
