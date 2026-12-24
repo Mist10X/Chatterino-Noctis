@@ -13,7 +13,7 @@
   <title>Chatterino Noctis — чат Twitch для Windows</title>
   <link rel="icon" href="assets/noctis.png" type="image/png">
   <link rel="canonical" href="https://mist10x.github.io/Chatterino-Noctis/">
-  <link rel="stylesheet" href="assets/main.38aad163e366.css">
+  <link rel="stylesheet" href="assets/main.db65fbaeddb7.css">
   <link rel="stylesheet" href="assets/usercard.ba6f1e20dd61.css">
   <link rel="stylesheet" href="assets/usercard-chat.783047c7e770.css">
   <script src="assets/usercard-data.570118102b79.js" defer></script>
@@ -44,7 +44,7 @@
       <div class="hero-copy">
         <p class="eyebrow">Клиент чата Twitch для Windows</p>
         <h1 id="heading">Chatterino<br><span>Noctis</span></h1>
-        <p class="intro">Смотри стрим и держи чат под рукой. Переключай каналы, замечай упоминания и открывай карточки пользователей прямо из чата.</p>
+        <p class="intro">Следи за несколькими чатами, замечай упоминания и модерируй каналы в одном окне.</p>
         <div class="actions">
           <a class="button primary" data-release-installer href="assets/downloads/ChatterinoNoctis-Setup-2.3.0.exe" download="ChatterinoNoctis-Setup-2.3.0.exe">Скачать для Windows</a>
           <a class="button secondary" href="#demo">Демо чата</a>
@@ -74,7 +74,7 @@
           <a href="#automod">Автомодерация</a>
           <a href="#noctis-server">Noctis Server</a>
           <a href="#badges">Бейджи и 7TV</a>
-          <a href="#ban-history">История банов</a>
+          <a href="#ban-history">База банов</a>
           <a href="#channel-roles">Роли</a>
           <a href="#private-messages">Личные сообщения</a>
         </nav>
@@ -87,12 +87,12 @@
               <img src="assets/avatars/xqc.jpg" width="26" height="26" loading="lazy" alt="xQc">
             </div>
             <h3>Каналы во вкладках</h3>
-            <p>Открывай несколько чатов в одном окне. С первого взгляда видно, кто сейчас в эфире и где есть новые подсвеченные сообщения.</p>
+            <p>На вкладках видно, кто в эфире и где тебя упомянули.</p>
           </article>
           <article>
             <div class="feature-example mention-example"><span class="highlight-icon" aria-hidden="true"></span><span>@Mist1X_X</span></div>
             <h3>Свои подсветки</h3>
-            <p>Выбери слова и упоминания, которые хочешь замечать. Настрой цвет и звуковой сигнал под себя.</p>
+            <p>Выбери слова, цвет подсветки и звук уведомлений.</p>
           </article>
           <article>
             <a class="feature-example profile-example" href="#cosmetic-example" aria-label="Пример карточки Mist1X_X">
@@ -100,7 +100,7 @@
               <span>Mist1X_X</span>
             </a>
             <h3>Карточки пользователей</h3>
-            <p>Открой профиль по нику, чтобы посмотреть значки, роли и доступную историю сообщений в чате.</p>
+            <p>Нажми на ник, чтобы увидеть значки, роли и историю сообщений.</p>
           </article>
         </div>
 
@@ -108,7 +108,7 @@
           <article class="feature-panel feature-panel-moderation" id="automod" aria-labelledby="automod-heading">
             <p class="eyebrow">Для модераторов</p>
             <h2 id="automod-heading">Автомодерация</h2>
-            <p>Настрой правила отдельно для каждого канала. Добавляй слова, фразы и коды смайликов, раскладывай их по группам и проверяй срабатывания в тестовом режиме.</p>
+            <p>Собери слова, фразы и смайлики в группы. Проверь правила в тестовом режиме по журналу срабатываний.</p>
 
             <div class="rule-example" aria-label="Пример правила автомодерации">
               <div class="rule-example-header"><strong>Группа «Смайлики»</strong><span>Тестовый режим</span></div>
@@ -117,36 +117,33 @@
 
             <dl class="feature-definitions">
               <dt>Правила для чата и AutoMod</dt>
-              <dd>Выбери удаление, мут на заданное время или бан. Правила обрабатывают также сообщения, задержанные Twitch AutoMod.</dd>
+              <dd>Удаляй сообщения, выдавай муты или баны. Правила работают и с текстом, который задержал Twitch AutoMod.</dd>
               <dt>Антиспам (Тест)</dt>
-              <dd>Задай окно подсчёта повторов и два порога. Например, на третьем одинаковом сообщении показать предупреждение, а на пятом выдать мут. Можно учитывать только сообщения подряд и пропускать сообщения из одних смайликов 7TV.</dd>
+              <dd>Например, на третьем повторе бот предупредит, на пятом выдаст мут. Оба порога и интервал задаёшь ты.</dd>
               <dt>Автоответы и команды</dt>
-              <dd>Добавь фразу-триггер, варианты ответа и задержку. Команды повторов можно запускать из строки ввода. Например, настроенная команда <code>!тг 5</code> отправит сохранённый текст пять раз.</dd>
+              <dd>Задай фразу, варианты ответа и задержку. Команда <code>!тг 5</code> может пять раз отправить заготовленный текст.</dd>
             </dl>
-            <p class="feature-note">Для инструментов модерации нужны доступ к Noctis Server и соответствующие права Twitch на канале. Тестовый режим записывает результаты в журнал автомодерации.</p>
+            <p class="feature-note">Для модерации нужны доступ к Noctis Server и права на канале Twitch.</p>
           </article>
 
           <article class="feature-panel feature-panel-server" id="noctis-server" aria-labelledby="noctis-server-heading">
-            <p class="eyebrow">Noctis Server</p>
-            <h2 id="noctis-server-heading">7TV без VPN</h2>
-            <p>Если 7TV плохо загружается напрямую, Noctis Server помогает получить смайлики через приложение без отдельного VPN.</p>
-
+            <p class="eyebrow">Подключение в приложении</p>
+            <h2 id="noctis-server-heading">Noctis Server</h2>
+            <p>Сервер открывает <a href="#ban-history">базу банов</a> и помогает загрузить данные, когда прямое соединение даёт сбой.</p>
             <ul class="relay-services" aria-label="Что помогает загрузить Noctis Server">
-              <li><img src="assets/usercard/emote-chel.png" width="26" height="26" loading="lazy" alt=""><div><strong>Смайлики 7TV</strong><span>Глобальные и канальные наборы</span></div></li>
-              <li><span class="relay-symbol" aria-hidden="true">☰</span><div><strong>История чата</strong><span>Недавние сообщения при открытии канала</span></div></li>
-              <li><span class="relay-symbol relay-symbol-link" aria-hidden="true">↗</span><div><strong>Превью ссылок</strong><span>Информация о странице при наведении</span></div></li>
+              <li><img src="assets/usercard/emote-chel.png" width="26" height="26" loading="lazy" alt=""><div><strong>7TV без VPN</strong><span>Наборы смайликов канала и сами картинки</span></div></li>
+              <li><span class="relay-symbol" aria-hidden="true">☰</span><div><strong>История чата</strong><span>Последние сообщения при открытии канала</span></div></li>
+              <li><span class="relay-symbol relay-symbol-link" aria-hidden="true">↗</span><div><strong>Превью ссылок</strong><span>Предпросмотр страницы при наведении</span></div></li>
             </ul>
-
             <div class="feature-access">
-              <h3>Как подключить</h3>
+              <h3>Как получить доступ</h3>
               <ol class="server-steps">
-                <li>Войди в аккаунт Twitch.</li>
+                <li>Войди в Twitch через Noctis.</li>
                 <li>Включи участие в списке пользователей Noctis.</li>
-                <li>Открой окно «Сервер Noctis» и отправь заявку.</li>
+                <li>В окне «Сервер Noctis» отправь заявку.</li>
               </ol>
-              <p>После одобрения станут доступны функции сервера, включая базу банов.</p>
+              <p class="access-status">После проверки аккаунта в списке Noctis сервер <strong>автоматически одобряет</strong> новые заявки.</p>
             </div>
-            <p class="feature-note">Доступ к данным зависит от соединения с сервером и доступности исходного сервиса.</p>
           </article>
         </div>
 
@@ -154,11 +151,11 @@
           <div class="showcase-copy">
             <p class="eyebrow">Значки и пейнты</p>
             <h2>Бейджи разных сообществ</h2>
-            <p>В чате видны значки Twitch, в том числе подписки, VIP и модератора, а также бейджи внешних сервисов. Источники отображения можно выбрать по отдельности.</p>
+            <p>Показывай значки подписки, VIP и модератора вместе с бейджами сообществ. Каждый источник можно включить отдельно.</p>
             <ul class="badge-sources" aria-label="Поддерживаемые источники значков">
               <li>Twitch</li><li>7TV</li><li>BetterTTV</li><li>FrankerFaceZ</li><li>Chatterino</li><li>Homies Supporter</li><li>Homies Custom</li>
             </ul>
-            <p>В карточке можно открыть коллекцию Twitch и вкладки 7TV, посмотреть пейнт на нике и выбрать свой бейдж или пейнт после подключения 7TV. Смайлики BetterTTV и FrankerFaceZ тоже поддерживаются в чате.</p>
+            <p>Открой коллекцию в карточке. После входа в 7TV можно сразу сменить свой бейдж или пейнт.</p>
           </div>
           <figure class="showcase-art" id="cosmetic-example">
             <div class="usercard" aria-label="Демонстрационная карточка Mist1X_X">
@@ -269,27 +266,40 @@
         <section class="profile-tools" aria-labelledby="profile-tools-heading">
           <div class="section-head">
             <p class="eyebrow">Сведения о пользователе</p>
-            <h2 id="profile-tools-heading">За пределами чата</h2>
+            <h2 id="profile-tools-heading">В карточке пользователя</h2>
           </div>
           <div class="profile-tool-grid">
-            <article class="profile-tool" id="ban-history">
-              <h3>История банов</h3>
-              <p>Открой вкладку «Баны» в карточке. Она показывает общее число сохранённых банов, включая снятые, и разбивку по каналам.</p>
-              <div class="feature-labels" aria-label="Статусы банов"><span class="feature-label-ban">Бан</span><span class="feature-label-unban">Бан снят</span></div>
-              <p>Нажми счётчик у канала, чтобы раскрыть записи. В них видны дата, известный статус и сообщение перед баном, если оно сохранилось.</p>
-              <p class="feature-note">Для базы банов нужен одобренный доступ к Noctis Server. Функция в тестовом режиме.</p>
+            <article class="profile-tool ban-overview" id="ban-history" aria-labelledby="ban-heading">
+              <div class="ban-title">
+                <h3 id="ban-heading">База банов <span>Тест</span></h3>
+                <p>Данные на <time datetime="2026-12-24">24 декабря 2026</time></p>
+              </div>
+              <dl class="ban-stats">
+                <div><dt>Банов, включая снятые</dt><dd>2 454 534</dd></div>
+                <div><dt>Уникальных аккаунтов</dt><dd>1 876 564</dd></div>
+                <div><dt>Каналов</dt><dd>1 056</dd></div>
+              </dl>
+              <p>Во вкладке «Баны» нажми на число рядом с каналом. Откроются даты, статусы и сообщения перед банами, если они сохранились.</p>
+              <div class="ban-meta">
+                <details>
+                  <summary>Что входит в эти числа?</summary>
+                  <p>В базе есть записи с 2020 года. Если один человек получил три бана, это три записи и один аккаунт. В охват входят каналы хотя бы с одной записью.</p>
+                  <p>История охватывает часть Twitch. Статус может обновляться с задержкой.</p>
+                </details>
+                <a href="#noctis-server">Как подключить Noctis Server</a>
+              </div>
             </article>
             <article class="profile-tool" id="channel-roles">
               <h3>Роли на каналах</h3>
-              <p>Вкладка «Роли» показывает, на каких каналах пользователь был или остаётся модератором либо VIP.</p>
+              <p>Узнай, где пользователь модерирует чат или имеет статус VIP.</p>
               <div class="feature-labels" aria-label="Типы ролей"><span>Модератор</span><span>VIP</span></div>
-              <p>Можно посмотреть действующие и снятые роли. Сведения о назначениях загружаются из moddex.</p>
+              <p>Во вкладке «Роли» видны и прошлые назначения по данным moddex.</p>
             </article>
             <article class="profile-tool" id="private-messages">
               <h3>Личные сообщения</h3>
-              <p>Нажми «ЛС» в карточке пользователя. Noctis откроет нужный диалог во вкладке с конвертом. Можно выбрать собеседника и прямо из этой вкладки.</p>
+              <p>Нажми «ЛС» в карточке или напиши команду в чате.</p>
               <div class="feature-labels" aria-label="Команда для личного сообщения"><code>/w ник сообщение</code></div>
-              <p>У каждого собеседника своя история, которая сохраняется между запусками. Для отправки действуют правила Twitch, включая подтверждение телефона и настройки получателя.</p>
+              <p>Диалоги сохраняются во вкладке с конвертом. Отправка зависит от настроек получателя и правил Twitch.</p>
               <a class="text-link feature-source" href="https://help.twitch.tv/s/article/how-to-use-whispers?language=en_US">Справка Twitch о личных сообщениях</a>
             </article>
           </div>
@@ -324,16 +334,16 @@
       <div class="start-content">
         <ol class="steps">
           <li><span class="step-number" aria-hidden="true">1</span><div><h3>Открой канал</h3><p>Нажми «+» у вкладок и введи название канала Twitch.</p></div></li>
-          <li><span class="step-number" aria-hidden="true">2</span><div><h3>Войди в Twitch, чтобы писать</h3><p>Открой меню аккаунта в правом верхнем углу. После входа можно писать в чат и отвечать на сообщения.</p></div></li>
+          <li><span class="step-number" aria-hidden="true">2</span><div><h3>Войди в Twitch, чтобы писать</h3><p>Открой меню аккаунта в правом верхнем углу.</p></div></li>
           <li><span class="step-number" aria-hidden="true">3</span><div><h3>Настрой приложение под себя</h3><p>В настройках доступны русский и английский языки, оформление чата и правила подсветки.</p></div></li>
         </ol>
         <details>
           <summary>Где проверить доступ к Noctis Server?</summary>
-          <p>Открой окно «Сервер Noctis» в приложении. В нём виден статус доступа и можно отправить заявку. <a href="#noctis-server">Подробнее о подключении</a>.</p>
+          <p>Статус заявки виден в окне «Сервер Noctis». Хочешь, чтобы клиент отправлял заявку сам? Включи «Автоматически подавать заявку на сервер Noctis» в настройках. <a href="#noctis-server">Условия доступа</a>.</p>
         </details>
         <details>
           <summary>Куда сообщить о проблеме?</summary>
-          <p>В приложении есть форма обратной связи для вошедших пользователей с доступом к серверу. Ещё можно открыть обращение на <a href="https://github.com/Mist10X/Chatterino-Noctis/issues">GitHub Issues</a>.</p>
+          <p>После входа и подключения к серверу открой форму обратной связи или напиши в <a href="https://github.com/Mist10X/Chatterino-Noctis/issues">GitHub Issues</a>.</p>
         </details>
         <div class="guide-links">
           <a class="text-link" href="https://github.com/Mist10X/Chatterino-Noctis/blob/main/README.ru.md#как-начать">Руководство по настройке</a>

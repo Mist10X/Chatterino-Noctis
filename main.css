@@ -170,7 +170,7 @@ figcaption { margin-top: .75rem; color: #b0b4ca; font-size: .85rem; }
 .relay-services strong, .relay-services span:not(.relay-symbol) { display: block; }
 .relay-services strong { font-size: .93rem; }
 .relay-services span:not(.relay-symbol) { color: var(--muted); font-size: .8rem; }
-.feature-access { margin: 0 0 .9rem; }
+.feature-access { margin-top: auto; }
 .feature-access h3 { margin-bottom: .28rem; font-size: 1.12rem; }
 .feature-access p { font-size: .94rem; }
 .server-steps { display: grid; gap: .26rem; margin: .55rem 0 .65rem; padding-left: 1.28rem; color: var(--muted); font-size: .94rem; }
@@ -193,14 +193,45 @@ figcaption { margin-top: .75rem; color: #b0b4ca; font-size: .85rem; }
 .showcase-art figcaption { text-align: center; }
 .profile-tools { margin-top: clamp(2.6rem, 5vw, 4.1rem); }
 .profile-tools h2 { font-size: clamp(2rem, 3.7vw, 3.3rem); }
-.profile-tool-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 1.4rem; }
+.profile-tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 1.4rem; }
 .profile-tool { min-width: 0; padding: 1.22rem; border: 1px solid #39394d; border-radius: .8rem; background: #1a1d2bed; }
 .profile-tool h3 { margin-bottom: .64rem; }
 .profile-tool p { font-size: .94rem; }
 .profile-tool .feature-note { margin-top: .85rem; font-size: .83rem; }
 .feature-labels { margin: .63rem 0; }
-.feature-labels .feature-label-ban { border-color: #744656; background: #412735; color: #ffc0cf; }
-.feature-labels .feature-label-unban { border-color: #486659; background: #253b36; color: #9ee2c0; }
+
+.access-status { padding: .68rem .85rem; border-radius: .62rem; background: #193438; color: #d3ebe9; }
+.access-status strong, .feature-panel-server a { color: var(--aqua); }
+.ban-overview {
+  grid-column: 1 / -1; padding: clamp(1.1rem, 3vw, 2rem); border-color: #494266;
+  background: radial-gradient(ellipse at 92% 0%, #41306380, transparent 64%), #171928;
+}
+.ban-title, .ban-meta { display: flex; justify-content: space-between; gap: .65rem 1rem; flex-wrap: wrap; }
+.ban-title { align-items: center; }
+.ban-title h3 { display: flex; gap: .7rem; align-items: center; margin: 0; font-size: clamp(1.3rem, 3vw, 1.7rem); }
+.ban-title span { padding: .13rem .54rem; color: #d6cbff; background: #383151; border-radius: .45rem; font-size: .8rem; letter-spacing: normal; }
+.ban-title p { font-size: .84rem; }
+.ban-stats {
+  display: grid; grid-template-columns: 1fr 1.2fr .8fr; margin: 1.25rem 0 1.1rem;
+  padding: 1.15rem 0; border-block: 1px solid #44435e;
+}
+.ban-stats div { display: flex; flex-direction: column-reverse; gap: .3rem; }
+.ban-stats div + div { border-left: 1px solid #44435e; padding-left: clamp(1rem, 4vw, 4rem); }
+.ban-stats dt { font-size: .94rem; color: var(--muted); }
+.ban-stats dd { margin: 0; font-size: clamp(1.8rem, 4vw, 3rem); font-weight: 720; line-height: 1.15; letter-spacing: -.035em; }
+.ban-stats div:first-child dd { color: #c3b9ff; }
+.ban-stats div:last-child dd { color: var(--aqua); }
+.ban-meta { margin-top: .9rem; font-size: .93rem; align-items: baseline; }
+.ban-meta details { padding: 0; border: 0; flex: 1 1 17rem; max-width: 41rem; }
+.ban-meta a { color: var(--accent); }
+@media (max-width: 630px) {
+  .ban-stats { grid-template-columns: 1fr; gap: .85rem; }
+  .ban-stats div { flex-direction: row; align-items: center; justify-content: space-between; }
+  .ban-stats div + div { border: 0; padding: 0; }
+  .ban-stats dt { max-width: 48%; line-height: 1.3; font-size: .85rem; }
+  .ban-stats dd { font-size: clamp(1.21rem, 5.85vw, 1.8rem); white-space: nowrap; }
+}
+
 .feature-source { display: inline-block; margin-top: .7rem; font-size: .85rem; }
 
 .download { padding-block: clamp(3.6rem, 8vw, 6rem); }
@@ -237,8 +268,6 @@ footer p { font-size: .875rem; margin-top: .35rem; }
   .bar nav { gap: .95rem; }
   .hero { gap: 1.75rem; }
   .feature-lines { gap: 1.25rem; }
-  .profile-tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .profile-tool:last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 1100px) {
   .showcase { grid-template-columns: 1fr; }
