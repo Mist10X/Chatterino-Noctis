@@ -1,7 +1,7 @@
 {
-  "version": "2.3.1",
-  "installer": "ChatterinoNoctis-Setup-2.3.1.exe",
-  "checksums": "SHA256SUMS-2.3.1.txt",
-  "size": 31089142,
-  "sha256": "cb3495a343e1190428625ce10038052dda2f2e173338e47d522d9cdeb5ddc3e9"
+  "version": "2.3.2",
+  "installer": "ChatterinoNoctis-Setup-2.3.2.exe",
+  "checksums": "SHA256SUMS-2.3.2.txt",
+  "size": 31049905,
+  "sha256": "41f956bb8b40135a49ff22a831bea1bc79721c909a44d7a9195efc39409f5f46"
 }
