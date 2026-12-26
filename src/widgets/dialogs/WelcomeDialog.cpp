@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "widgets/dialogs/WelcomeDialog.hpp"
+#include "common/ProfileDiskQueue.hpp"
 
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
@@ -199,6 +200,8 @@ bool importProfile(QWidget *parent, const QString &from, bool ask = true,
     {
         return fail(uiText("The settings folder could not be locked for import."));
     }
+    // Import replaces the layout and may exit without running destructors.
+    ProfileDiskQueue::layouts().flush();
     const auto localSettings = QDir(own).filePath("settings.json");
     QJsonObject mine;
     if (QFileInfo::exists(localSettings))

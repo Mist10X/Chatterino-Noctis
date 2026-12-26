@@ -20,6 +20,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSaveFile>
 #include <QThreadPool>
 #include <QStringBuilder>
@@ -211,23 +212,31 @@ void storeBadgeCentricBadges(const QJsonArray &badges, const QString &sourceTag,
 
 HomiesBadges::HomiesBadges()
 {
-    QTimer::singleShot(3500, [this] {
-        this->startLoading();
+    // The global Qt event loop can outlive a whole profile. Never let a
+    // previous profile's timer run on the next provider's storage.
+    auto *app = tryGetApp();
+    if (!app || app->isTest() || isAppAboutToQuit())
+        return;
+    QTimer::singleShot(3500, app->getWindows(), [] {
+        if (!isAppAboutToQuit())
+            getApp()->getHomiesBadges()->startLoading();
     });
 }
 
 void HomiesBadges::startLoading()
 {
-    if (this->loadStarted_.exchange(true))
+    if (isAppAboutToQuit() || !tryGetApp() || getApp()->isTest() ||
+        this->loadStarted_.exchange(true))
     {
         return;
     }
 
     this->loadHomiesBadges();
 
-    auto *refresh = new QTimer();  // lives as long as the app
-    QObject::connect(refresh, &QTimer::timeout, [this] {
-        this->loadHomiesBadges();
+    auto *refresh = new QTimer(getApp()->getWindows());
+    QObject::connect(refresh, &QTimer::timeout, refresh, [] {
+        if (!isAppAboutToQuit())
+            getApp()->getHomiesBadges()->loadHomiesBadges();
     });
     refresh->start(HOMIES_REFRESH_INTERVAL);
 }
@@ -239,9 +248,10 @@ void HomiesBadges::queueRefresh()
         return;
     }
 
-    // may be called off the GUI thread: the redraw runs on it
-    QTimer::singleShot(250, QCoreApplication::instance(), [this] {
-        this->refreshQueued_.store(false);
+    QTimer::singleShot(250, getApp()->getWindows(), [] {
+        if (isAppAboutToQuit())
+            return;
+        getApp()->getHomiesBadges()->refreshQueued_.store(false);
         notifyGlobalChatBadgesChanged();
         if (auto *windows = getApp()->getWindows())
         {
@@ -252,8 +262,14 @@ void HomiesBadges::queueRefresh()
 
 void HomiesBadges::loadHomiesBadges()
 {
+    if (isAppAboutToQuit() || !tryGetApp() || getApp()->isTest())
+        return;
+    const QPointer<WindowManager> owner(getApp()->getWindows());
+    std::array<QString, HOMIES_SOURCES.size()> paths;
+    for (size_t i = 0; i < paths.size(); ++i)
+        paths[i] = homiesCachePath(HOMIES_SOURCES.at(i));
     // Shows the badges in the parsed answer; false: nothing usable in it.
-    const auto apply = [this](size_t index, const QByteArray &data,
+    const auto apply = [owner](size_t index, const QByteArray &data,
                               bool fresh) {
         if (isAppAboutToQuit())
         {
@@ -281,26 +297,37 @@ void HomiesBadges::loadHomiesBadges()
             return false;
         }
 
-        {
-            std::unique_lock lock(this->mutex_);
+        // Parsing and cache I/O stay on workers. Resolve the provider only
+        // on its GUI thread, and swap in one complete result.
+        QMetaObject::invokeMethod(QCoreApplication::instance(),
+            [owner, index, fresh, badgeMap = std::move(badgeMap),
+             emotes = std::move(emotes)]() mutable {
+            if (!owner || isAppAboutToQuit())
+                return;
+            auto *self = getApp()->getHomiesBadges();
+            std::unique_lock lock(self->mutex_);
             // the saved copy never replaces a list fresh from the site
             if (!fresh && HOMIES_FRESH.at(index).load())
             {
-                return false;
+                return;
             }
             if (fresh)
             {
                 HOMIES_FRESH.at(index).store(true);
             }
             auto [targetMap, targetEmotes] =
-                index == 0   ? std::tie(this->badgeMap_, this->emotes_)
-                : index == 1 ? std::tie(this->badgeMap2_, this->emotes2_)
-                             : std::tie(this->badgeMap3_, this->emotes3_);
-            targetMap = std::move(badgeMap);
-            targetEmotes = std::move(emotes);
-        }
-        this->hasLoadedBadges_.store(true);
-        this->queueRefresh();
+                index == 0   ? std::tie(self->badgeMap_, self->emotes_)
+                : index == 1 ? std::tie(self->badgeMap2_, self->emotes2_)
+                             : std::tie(self->badgeMap3_, self->emotes3_);
+            targetMap.swap(badgeMap);
+            targetEmotes.swap(emotes);
+            lock.unlock();
+            self->hasLoadedBadges_.store(true);
+            self->queueRefresh();
+            if (!badgeMap.empty())
+                QThreadPool::globalInstance()->start(
+                    [old = std::move(badgeMap), icons = std::move(emotes)] {});
+        }, Qt::QueuedConnection);
 
         qCDebug(chatterinoApp) << "[Homies] Loaded" << loadedCount
                                << "badges from" << source.url;
@@ -311,14 +338,14 @@ void HomiesBadges::loadHomiesBadges()
     // off the GUI thread, the main list is a few MB of JSON).
     if (!this->hasLoadedBadges_.load())
     {
-        QThreadPool::globalInstance()->start([apply] {
+        QThreadPool::globalInstance()->start([apply, paths] {
             for (size_t index = 0; index < HOMIES_SOURCES.size(); ++index)
             {
                 if (isAppAboutToQuit())
                 {
                     return;
                 }
-                QFile cached(homiesCachePath(HOMIES_SOURCES.at(index)));
+                QFile cached(paths.at(index));
                 if (!HOMIES_FRESH.at(index).load() &&
                     cached.open(QIODevice::ReadOnly))
                 {
@@ -338,12 +365,12 @@ void HomiesBadges::loadHomiesBadges()
             // the main list is ~0.6 MB compressed: 5 s often was not enough
             .timeout(60000)
             .concurrent()
-            .onSuccess([apply, index](const NetworkResult &result) {
+            .onSuccess([apply, index, path = paths.at(index)](const NetworkResult &result) {
                 if (isAppAboutToQuit() || !apply(index, result.getData(), true))
                 {
                     return;
                 }
-                QSaveFile file(homiesCachePath(HOMIES_SOURCES.at(index)));
+                QSaveFile file(path);
                 if (file.open(QIODevice::WriteOnly))
                 {
                     file.write(result.getData());

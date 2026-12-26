@@ -19,6 +19,7 @@
 #include "common/network/NetworkResult.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "common/network/PublicServerAccess.hpp"
+#    include "widgets/helper/ChatBanVisibility.hpp"
 #    include "widgets/helper/PublicBanHistoryWidget.hpp"
 #    include "widgets/helper/PublicBanMarkers.hpp"
 #endif
@@ -123,6 +124,8 @@
 #include <QHash>
 #include <QHBoxLayout>
 #include <QImageReader>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QImage>
 #include <QJsonArray>
 #include <QKeyEvent>
@@ -731,7 +734,7 @@ public:
             this->onFinished(false);
     }
 
-    std::function<void(bool, int)> onStarted;
+    std::function<void(bool)> onStarted;
     std::function<void(qreal)> onHeightChanged;
     std::function<void(bool)> onFinished;
 
@@ -760,7 +763,7 @@ public:
         this->motionStart_ = from;
         this->motionEnd_ = destination;
         if (this->onStarted)
-            this->onStarted(this->expanded_, this->stride() * (1 + this->extraRows()));
+            this->onStarted(this->expanded_);
         this->progress_ = from;
         this->lastMotionFrame_ = 0;
         this->motionPosition_ = 0;
@@ -1402,16 +1405,20 @@ public:
 
     UsercardInventory *inventory = nullptr;
 
-    int expansionBudget(int twitchHeight) const
+    int expansionBudget() const
     {
-        if (!this->inventory->enabledForUser())
-            return twitchHeight;
-        // Only compact cards need automatic growth. Larger cards use all
-        // existing space, without resizing the window as tabs change.
         const auto *strip = static_cast<UsercardBadgeStrip *>(this->widget());
-        const int comfortableHeight = strip->collapsedHeight() * 7;
-        return this->inventory->headerHeight() + std::min(twitchHeight > strip->collapsedHeight()
-            ? twitchHeight : comfortableHeight, comfortableHeight);
+        const int row = strip->collapsedHeight();
+        if (!this->inventory->enabledForUser())
+            return row + strip->fullGridHeight();
+
+        // Reserve only rows on the selected page. A pending Twitch lookup
+        // and a collection that fits on the first line both need just tabs.
+        const int limit = row * 6;
+        const int grid = this->inventory->showsSevenTV()
+                             ? this->inventory->pageHeight(limit, this->width())
+                             : std::min(strip->fullGridHeight(), limit);
+        return row + this->inventory->headerHeight() + grid;
     }
 
     void beginReveal(int available)
@@ -1610,10 +1617,14 @@ private:
             else
                 this->applyHeight(height);
         }
+        // The temporary animation clip is not scrollable overflow.
+        const auto policy = seven || strip->fullGridHeight() <= grid
+                                ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded;
+        if (this->verticalScrollBarPolicy() != policy)
+            this->setVerticalScrollBarPolicy(policy);
         if (seven != this->showingSeven_)
         {
             this->showingSeven_ = seven;
-            this->setVerticalScrollBarPolicy(seven ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
             this->verticalScrollBar()->setValue(seven ? 0 : this->twitchOffset_);
             if (!seven)
                 this->widget()->update(this->viewport()->rect().translated(-this->widget()->pos()));
@@ -3118,7 +3129,10 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
     auto *banLayout = new QVBoxLayout(this->ui_.banTab);
     banLayout->setContentsMargins(0, 0, 0, 0);
     auto *banPage = new PublicBanHistoryWidget(this->ui_.banTab);
-    banLayout->addWidget(banPage);
+    banLayout->setSpacing(0);
+    banLayout->addWidget(banPage, 1);
+    if (!this->offlinePreview_)
+        banLayout->addWidget(chatBanVisibility().createRow(this->ui_.banTab, {10, 4, 10, 8}));
     this->ui_.banSummaryPage = banPage;
     if (!this->offlinePreview_)
     {
@@ -3616,11 +3630,11 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         else
             badgeScroll->refreshPage();
     };
-    badgeStrip->onStarted = [this, badgeScroll](bool expanded, int height) {
+    badgeStrip->onStarted = [this, badgeScroll](bool expanded) {
         badgeScroll->startMotion(expanded);
         if (expanded)
             badgeScroll->inventory->open();
-        this->beginBadgeFit(expanded, badgeScroll->expansionBudget(height));
+        this->beginBadgeFit(expanded, badgeScroll->expansionBudget());
     };
     badgeStrip->onHeightChanged = [this, badgeScroll](qreal fraction) {
         badgeScroll->reveal(fraction);
@@ -4386,6 +4400,8 @@ void UserInfoPopup::themeChangedEvent()
         this->ui_.contentTabs->setFont(font);
 #ifdef NOCTIS_PUBLIC_RELAY
         this->ui_.banSummaryPage->updateTheme(light, this->scale());
+        if (auto *toggle = this->ui_.banTab->findChild<QCheckBox *>("ChatBanBadgeHidden"))
+            toggle->setFont(this->ui_.banSummaryPage->font());
 #endif
         if (this->ui_.localModerationHost)
         {
@@ -4808,8 +4824,15 @@ void UserInfoPopup::beginBadgeFit(bool expanded, int expandedBadgeHeight)
         // clip that real, already laid-out page while the native card grows
         // or shrinks. Never walk and reflow thousands of messages per frame.
         const int delta = expanded ? std::max(0, this->badgeFitTargetHeight_ - this->height()) : 0;
-        const bool atBottom = this->ui_.latestMessages && this->ui_.latestMessages->isVisible() &&
-                              this->ui_.latestMessages->getScrollBar().isAtBottom();
+        // A short history is also "at bottom" but is painted from the
+        // top. Translating it with the lower edge hides the first lines.
+        bool atBottom = false;
+        if (auto *messages = this->ui_.latestMessages; messages && messages->isVisible())
+        {
+            const auto &bar = messages->getScrollBar();
+            atBottom = bar.isAtBottom() && bar.getBottom() > bar.getMinimum() &&
+                       bar.getCurrentValue() > bar.getMinimum();
+        }
         this->ui_.rightMotionViewport->beginMotion(this->ui_.rightMotionViewport->height() + delta, atBottom);
     }
 }
@@ -4907,8 +4930,15 @@ void UserInfoPopup::ensureExpandedBadgeFit()
     auto *scroll = this->ui_.profileScroll;
     auto *profileLayout = this->ui_.profile->layout();
     profileLayout->activate();
-    const int desired = std::max(profileLayout->minimumSize().height(),
+    int desired = std::max(profileLayout->minimumSize().height(),
         profileLayout->totalHeightForWidth(scroll->viewport()->width()));
+    if (expanded)
+    {
+        // A late response or a tab change may add rows after opening.
+        // The current clipped viewport cannot measure those rows itself.
+        const auto *badges = static_cast<UsercardBadgeScroll *>(this->ui_.badgeScroll);
+        desired = std::max(desired, this->profileHeightWithoutBadges() + badges->expansionBudget() + 2);
+    }
     const int extra = std::max(scroll->verticalScrollBar()->maximum(), desired - scroll->viewport()->height());
     const auto available = this->availableContentGeometry();
     const int cap = std::min(this->maximumHeight(), available.height());
@@ -5028,7 +5058,8 @@ void UserInfoPopup::updateQuickActionLayout()
         history->setFixedHeight(actionHeight);
     }
     const bool light = this->theme->isLightTheme();
-    const QColor color(light ? "#67557e" : "#b4a4d5");
+    const QColor color(surfaces::custom ? surfaces::custom->accent
+                                        : (light ? "#67557e" : "#b4a4d5"));
     const auto iconSize = std::max(12, int(15 * scale));
     const auto dpr = this->devicePixelRatioF();
     const auto key = color.name() + QString::number(iconSize) + QString::number(dpr);
@@ -5318,8 +5349,10 @@ void UserInfoPopup::updateMessagesHeader()
 #endif
     const bool twitchRolesAvailable = !this->isKick_ && !this->isYouTube_;
     const bool light = this->theme && this->theme->isLightTheme();
-    const QString muted = light ? "#6b6577" : "#a19dad";
-    const QString channel = light ? "#3d2a6b" : "#ddd3f7";
+    const QString muted = surfaces::custom ? surfaces::custom->muted
+                                          : (light ? "#6b6577" : "#a19dad");
+    const QString channel = surfaces::custom ? surfaces::custom->foreground
+                                            : (light ? "#3d2a6b" : "#ddd3f7");
     if (onRoles || onBans)
     {
         this->ui_.messagesHeading->setText(
@@ -6745,6 +6778,8 @@ void UserInfoPopup::setData(const QString &name,
         !this->isKick_ && !this->isYouTube_);
 #ifdef NOCTIS_PUBLIC_RELAY
     const bool twitchCard = !this->isKick_ && !this->isYouTube_;
+    if (!this->offlinePreview_)
+        chatBanVisibility().bind(this->ui_.banTab, twitchCard ? this->userId_ : QString{});
     if (!twitchCard)
     {
         this->banSummaryTimer_->stop();
@@ -6966,6 +7001,8 @@ void UserInfoPopup::refreshPublicBanSummary()
         return;
     auto *current = this->ui_.contentTabs->currentWidget();
     const bool full = current == this->ui_.banTab;
+    if (full && !this->offlinePreview_)
+        chatBanVisibility().bind(this->ui_.banTab, this->userId_);
     const bool preview = current == this->ui_.messagesPage &&
                          this->canPreviewPublicBans();
     if (!full && !preview)
@@ -7194,6 +7231,84 @@ void UserInfoPopup::updateYouTubeUserData()
         YouTubeChannel::authorPhotoFor(this->youtubeChannelId_));
 }
 
+namespace {
+
+template <typename Result, typename Work, typename Done>
+void runAvatarTask(QObject *context, Work work, Done done)
+{
+    auto *watcher = new QFutureWatcher<Result>(context);
+    QObject::connect(watcher, &QFutureWatcher<Result>::finished, context,
+                     [watcher, done = std::move(done)] {
+                         watcher->deleteLater();
+                         done(watcher->result());
+                     });
+    watcher->setFuture(QtConcurrent::run(std::move(work)));
+}
+
+QByteArray readAvatarCache(const QString &filename)
+{
+    QFile file(filename);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+}
+
+void cacheAvatar(const QByteArray &bytes, const QString &filename)
+{
+    std::ignore = QtConcurrent::run([bytes, filename] {
+        QSaveFile file(filename);
+        if (!file.open(QIODevice::WriteOnly) ||
+            file.write(bytes) != bytes.size() || !file.commit())
+        {
+            qCWarning(chatterinoImage) << "Error writing avatar cache";
+        }
+    });
+}
+
+void requestStaticAvatar(QObject *context, const QString &url,
+                         std::function<bool()> current,
+                         std::function<void(QPixmap)> display)
+{
+    const auto filename = getApp()->getPaths().cacheDirectory() + "/" + hashUrl(url);
+    runAvatarTask<QImage>(context,
+        [filename] { return QImage::fromData(readAvatarCache(filename)); },
+        [context, url, filename, current, display](QImage cached) {
+            if (!current())
+            {
+                return;
+            }
+            if (!cached.isNull())
+            {
+                display(QPixmap::fromImage(std::move(cached)));
+                return;
+            }
+            QNetworkRequest req{QUrl(url)};
+            req.setHeader(QNetworkRequest::UserAgentHeader, "Chatterino");
+            static auto *manager = createNetworkAccessManager();
+            auto *reply = manager->get(req);
+            setNetworkReplyTimeout(reply, 15000);
+            QObject::connect(reply, &QNetworkReply::finished, reply,
+                             &QObject::deleteLater);
+            QObject::connect(reply, &QNetworkReply::finished, context,
+                [context, reply, filename, current, display] {
+                    if (!current() || reply->error() != QNetworkReply::NoError)
+                    {
+                        return;
+                    }
+                    const auto data = reply->readAll();
+                    runAvatarTask<QImage>(context,
+                        [data] { return QImage::fromData(data); },
+                        [data, filename, current, display](QImage decoded) {
+                            if (!decoded.isNull() && current())
+                            {
+                                display(QPixmap::fromImage(std::move(decoded)));
+                                cacheAvatar(data, filename);
+                            }
+                        });
+                });
+        });
+}
+
+}  // namespace
+
 void UserInfoPopup::loadYouTubeAvatar(const QString &url)
 {
     const auto generation = this->userDataRequestGeneration_;
@@ -7202,52 +7317,14 @@ void UserInfoPopup::loadYouTubeAvatar(const QString &url)
         this->ui_.avatarButton->setPixmap(QPixmap());
         return;
     }
-
     this->avatarUrl_ = url;
-
-    auto filename = getApp()->getPaths().cacheDirectory() + "/" + hashUrl(url);
-    QFile cacheFile(filename);
-    if (cacheFile.exists() && cacheFile.open(QIODevice::ReadOnly))
-    {
-        QPixmap avatar;
-        if (avatar.loadFromData(cacheFile.readAll()))
-        {
-            this->ui_.avatarButton->setPixmap(avatar);
-            this->avatarPixmap_ = std::move(avatar);
-            return;
-        }
-    }
-
-    QNetworkRequest req{QUrl(url)};
-    req.setHeader(QNetworkRequest::UserAgentHeader, "Chatterino");
-    static auto *manager = createNetworkAccessManager();
-    auto *reply = manager->get(req);
-    setNetworkReplyTimeout(reply, 15000);
-    QObject::connect(reply, &QNetworkReply::finished, reply,
-                     &QObject::deleteLater);
-    QObject::connect(reply, &QNetworkReply::finished, this,
-                     [this, reply, filename, generation] {
-                         if (generation != this->userDataRequestGeneration_)
-                         {
-                             return;
-                         }
-                         if (reply->error() == QNetworkReply::NoError)
-                         {
-                             const auto data = reply->readAll();
-                             QPixmap avatar;
-                             if (!avatar.loadFromData(data))
-                             {
-                                 return;
-                             }
-                             this->ui_.avatarButton->setPixmap(avatar);
-                             this->saveCacheAvatar(data, filename);
-                             this->avatarPixmap_ = std::move(avatar);
-                         }
-                         else
-                         {
-                             this->ui_.avatarButton->setPixmap(QPixmap());
-                         }
-                     });
+    requestStaticAvatar(this, url, [this, generation, url] {
+        return generation == this->userDataRequestGeneration_ &&
+               url == this->avatarUrl_;
+    }, [this](QPixmap avatar) {
+        this->avatarPixmap_ = std::move(avatar);
+        this->ui_.avatarButton->setPixmap(this->avatarPixmap_);
+    });
 }
 
 void UserInfoPopup::updateYouTubeLatestMessages()
@@ -7378,6 +7455,11 @@ void UserInfoPopup::updateLatestMessages()
                         return;
                     }
 
+                    if ((this->usercardMessagesLoading_ || this->publicHistoryLoading_) &&
+                        !this->historyWalk_.knownIds.isEmpty() && !message->id.isEmpty())
+                    {
+                        this->historyWalk_.knownIds.insert(message->id);
+                    }
                     if (this->usercardMessagesChannel_ &&
                         this->usercardMessagesChannel_->hasMessages())
                     {
@@ -7442,6 +7524,7 @@ void UserInfoPopup::resetPublicHistory()
     this->historyRecheckAdded_ = false;
     this->historyRecheckFailed_ = false;
     this->historyRecheckPublicPending_ = false;
+    this->historyWalk_ = {};
     this->publicHistoryCursor_ = {};
     this->publicHistoryMessages_.clear();
     this->publicHistoryIncomplete_.clear();
@@ -7647,6 +7730,7 @@ void UserInfoPopup::scheduleHistoryViewportFill()
 void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
 {
     const bool recheck = reason == HistoryRequest::Recheck;
+    const bool continuation = reason == HistoryRequest::ManualContinuation;
     const bool userInitiated = reason != HistoryRequest::FillViewport;
     const auto login = this->userName_.isEmpty() ? this->loginHint_ : this->userName_;
     if (!this->canUsePublicHistory() || this->publicHistoryLoading_ ||
@@ -7658,7 +7742,7 @@ void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
             this->finishHistoryRecheck(false, true);
         return;
     }
-    if (!recheck && userInitiated && this->hasCachedOlderHistory())
+    if (!recheck && !continuation && userInitiated && this->hasCachedOlderHistory())
     {
         this->rebuildPublicHistoryView(true);
         this->updateUsercardMessagesVisibility();
@@ -7669,6 +7753,10 @@ void UserInfoPopup::requestPublicHistory(HistoryRequest reason)
         return;
     }
 
+    if (!continuation)
+    {
+        this->historyWalk_.beginLogs(userInitiated && !recheck);
+    }
     this->publicHistoryStarted_ = true;
     if (userInitiated)
     {
@@ -7716,18 +7804,10 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
     {
         auto *renderChannel =
             dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
-        QSet<QString> ids;
-        for (const auto &message :
-             this->underlyingChannel_->getUserHistory(this->userId_, Channel::HistorySelection::Author))
+        auto &ids = this->historyWalk_.knownIds;
+        if (ids.isEmpty())
         {
-            if (message->userID == this->userId_ && !message->id.isEmpty())
-            {
-                ids.insert(message->id);
-            }
-        }
-        for (const auto &message : this->publicHistoryMessages_)
-        {
-            ids.insert(message->id);
+            this->indexUsercardHistory();
         }
         int added = 0;
         QHash<QString, QJsonObject> duplicateTags;
@@ -7842,9 +7922,14 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
         // displayed rows in place for a later manual retry.
         const auto beforeTime = parseIvrTimestamp(oldCursor.value("time_utc").toString());
         const auto nextTime = parseIvrTimestamp(cursor.value("time_utc").toString());
-        const bool advanced = nextTime.isValid() &&
-            (oldCursor.isEmpty() || nextTime < beforeTime ||
-             (nextTime == beforeTime && cursor.value("id").toString() < oldCursor.value("id").toString()));
+        const bool advanced = UsercardHistoryWalk::isOlder(
+            beforeTime, oldCursor.value("id").toString(),
+            nextTime, cursor.value("id").toString(), oldCursor.isEmpty());
+        if (!advanced && !complete)
+        {
+            // A malformed or repeated bound must not rewind the next click.
+            cursor = oldCursor;
+        }
         this->historyViewportFillBlocked_ = !complete && !advanced &&
             !(retryPartial && data.value("more").toBool());
         this->publicHistoryComplete_ = complete;
@@ -7858,6 +7943,28 @@ void UserInfoPopup::applyPublicHistory(const QJsonObject &data)
             recheckAdded = true;
             this->rebuildPublicHistoryView(
                 this->publicHistoryPreserveAnchor_);
+        }
+        const bool canAdvance = !complete && !this->historyViewportFillBlocked_;
+        if (!this->historyRechecking_ && this->historyWalk_.continueLogs(added > 0, canAdvance))
+        {
+            // Keep the button busy between pages. Yield for input and paint,
+            // then resume only if this is still the same profile.
+            this->publicHistoryLoading_ = true;
+            const auto generation = this->usercardMessagesRequestGeneration_;
+            QTimer::singleShot(0, this, [this, generation] {
+                if (generation != this->usercardMessagesRequestGeneration_ ||
+                    !this->publicHistoryLoading_)
+                {
+                    return;
+                }
+                this->publicHistoryLoading_ = false;
+                this->requestPublicHistory(HistoryRequest::ManualContinuation);
+                if (!this->publicHistoryLoading_)
+                {
+                    this->updateUsercardMessagesVisibility();
+                }
+            });
+            return;
         }
     }
     else
@@ -7918,6 +8025,48 @@ QString UserInfoPopup::knownChatColor() const
     return {};
 }
 
+namespace {
+
+using ChangedHistoryRows = QHash<QString, std::pair<MessagePtr, MessagePtr>>;
+
+// Keep date separators, the visible history window, selection and live Twitch
+// copies intact. Only structural changes require rebuilding the view.
+bool updateHistoryRows(const ChannelPtr &channel, const ChangedHistoryRows &rows)
+{
+    if (rows.isEmpty())
+    {
+        return true;
+    }
+    if (!channel)
+    {
+        return false;
+    }
+    const auto visible = channel->getMessageSnapshot();
+    for (size_t i = 0; i < visible.size(); ++i)
+    {
+        const auto &old = visible[i];
+        const auto found = rows.constFind(old->id);
+        if (found == rows.cend())
+        {
+            continue;
+        }
+        if (old != found->first)
+        {
+            continue;
+        }
+        const auto &next = found->second;
+        if (next->id != old->id || next->userID != old->userID ||
+            next->serverReceivedTime != old->serverReceivedTime ||
+            !channel->replaceMessage(i, old, next))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 void UserInfoPopup::refreshPublicHistoryColors()
 {
     if (this->publicHistoryIncomplete_.isEmpty() || !this->underlyingChannel_)
@@ -7934,6 +8083,7 @@ void UserInfoPopup::refreshPublicHistoryColors()
     this->publicHistoryDisplayName_ = this->historyProfileDisplayName_;
     auto *renderChannel =
         dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
+    ChangedHistoryRows changed;
     for (auto &message : this->publicHistoryMessages_)
     {
         auto source = this->publicHistoryIncomplete_.constFind(message->id);
@@ -7946,12 +8096,17 @@ void UserInfoPopup::refreshPublicHistoryColors()
         {
             colored.senderColor = color;
         }
+        const auto previous = message;
         message = makeUsercardModLogMessage(colored, renderChannel,
                                             this->underlyingChannel_->getName(),
                                             this->userId_,
                                             this->historyProfileDisplayName_, source->second);
+        changed.insert(previous->id, std::make_pair(previous, message));
     }
-    this->rebuildPublicHistoryView(true);
+    if (!updateHistoryRows(this->usercardMessagesChannel_, changed))
+    {
+        this->rebuildPublicHistoryView(true);
+    }
 }
 
 void UserInfoPopup::requestUsercardHistoryDecorations(
@@ -8029,7 +8184,7 @@ void UserInfoPopup::applyUsercardHistoryDecorations(
         return;
     }
 
-    bool changed = false;
+    ChangedHistoryRows changed;
     for (auto &message : this->publicHistoryMessages_)
     {
         const auto replacement = enriched.constFind(message->id);
@@ -8058,12 +8213,13 @@ void UserInfoPopup::applyUsercardHistoryDecorations(
                 decorated.senderColor = this->publicHistoryColor_;
             }
         }
+        const auto previous = message;
         message = makeUsercardModLogMessage(decorated, channel, name,
                                             this->userId_, this->historyProfileDisplayName_,
                                             replacement.value());
-        changed = true;
+        changed.insert(previous->id, std::make_pair(previous, message));
     }
-    if (changed)
+    if (!updateHistoryRows(this->usercardMessagesChannel_, changed))
     {
         this->rebuildPublicHistoryView(true);
     }
@@ -8253,7 +8409,8 @@ void UserInfoPopup::rebuildPublicHistoryView(bool preserveAnchor)
         for (const auto &message : this->publicHistoryMessages_)
             retained.insert(message->id);
         for (const auto &message :
-             this->underlyingChannel_->getMessageSnapshot())
+             this->underlyingChannel_->getUserHistory(
+                 this->userId_, Channel::HistorySelection::UserCard))
             retained.insert(message->id);
         for (auto it = this->publicHistoryTimestamps_.begin();
              it != this->publicHistoryTimestamps_.end();)
@@ -8383,7 +8540,7 @@ void UserInfoPopup::requestMoreUsercardMessages(bool manual)
         {
             this->usercardMessagesLoading_ = true;
             this->updatePublicHistoryButton();
-            this->fetchMoreUsercardMessages(7);
+            this->fetchMoreUsercardMessages(this->historyWalk_.beginTwitch({}, false, true));
         }
         else
             this->finishHistoryRecheck(false, false);
@@ -8404,7 +8561,8 @@ void UserInfoPopup::requestMoreUsercardMessages(bool manual)
     this->usercardTwitchHistoryStarted_ = true;
     this->usercardMessagesLoading_ = true;
     this->updateUsercardMessagesVisibility();
-    this->fetchMoreUsercardMessages(2);
+    this->fetchMoreUsercardMessages(this->historyWalk_.beginTwitch(
+        this->usercardMessagesCursor_, manual, false));
 }
 
 void UserInfoPopup::maybeLoadMoreUsercardMessagesFromScroll()
@@ -8423,6 +8581,28 @@ void UserInfoPopup::maybeLoadMoreUsercardMessagesFromScroll()
     }
 
     this->requestMoreUsercardMessages(false);
+}
+
+void UserInfoPopup::indexUsercardHistory()
+{
+    auto &ids = this->historyWalk_.knownIds;
+    const auto indexRows = [&ids](const auto &messages) {
+        ids.reserve(ids.size() + qsizetype(messages.size()));
+        for (const auto &message : messages)
+        {
+            if (!message->id.isEmpty())
+            {
+                ids.insert(message->id);
+            }
+        }
+    };
+    indexRows(this->publicHistoryMessages_);
+    if (this->usercardMessagesChannel_)
+    {
+        indexRows(this->usercardMessagesChannel_->getMessageSnapshot());
+    }
+    indexRows(this->underlyingChannel_->getUserHistory(
+        this->userId_, Channel::HistorySelection::Author));
 }
 
 void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString recheckCursor)
@@ -8492,7 +8672,9 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                 return;
             }
 
-            if (!recheck)
+            const bool stalled = page.hasNextPage &&
+                !self->historyWalk_.advanceTwitch(page.nextCursor);
+            if (!recheck && !stalled)
             {
                 self->usercardMessagesHasNextPage_ = page.hasNextPage;
                 if (page.hasNextPage)
@@ -8517,10 +8699,12 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
             using CountSource = publiclogs::MessageCount::Source;
             if (!page.hasNextPage || !page.messages.isEmpty())
                 self->logMessageCount_.markAvailable(CountSource::Twitch);
-            QSet<QString> known;
-            for (const auto &stored : self->publicHistoryMessages_)
-                known.insert(stored->id);
-            const auto previouslyKnown = known;
+            auto &known = self->historyWalk_.knownIds;
+            if (known.isEmpty())
+            {
+                self->indexUsercardHistory();
+            }
+            const auto previouslyKnown = recheck ? known : QSet<QString>{};
             bool overlapped = false;
             for (auto it = page.messages.crbegin(); it != page.messages.crend();
                  ++it)
@@ -8532,10 +8716,9 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                     continue;
                 }
                 self->logMessageCount_.observeMessage(it->id, CountSource::Twitch);
-                const bool alreadyVisible = bool(self->usercardMessagesChannel_->findMessageByID(it->id));
-                if (known.contains(it->id) || alreadyVisible)
+                if (known.contains(it->id))
                 {
-                    overlapped |= previouslyKnown.contains(it->id) || alreadyVisible;
+                    overlapped |= previouslyKnown.contains(it->id);
                     continue;
                 }
                 known.insert(it->id);
@@ -8557,7 +8740,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                     self->requestUsercardHistoryDecorations(std::move(needsDecorations));
                 }
                 self->historyRecheckAdded_ |= !messages.empty();
-                if (page.hasNextPage && !overlapped && emptyPageSkipsLeft > 0)
+                if (!stalled && page.hasNextPage && !overlapped && emptyPageSkipsLeft > 0)
                 {
                     self->fetchMoreUsercardMessages(emptyPageSkipsLeft - 1, page.nextCursor);
                     return;
@@ -8585,7 +8768,7 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                 return;
             }
 
-            if (self->usercardMessagesHasNextPage_ && emptyPageSkipsLeft > 0)
+            if (!stalled && self->usercardMessagesHasNextPage_ && emptyPageSkipsLeft > 0)
             {
                 self->fetchMoreUsercardMessages(emptyPageSkipsLeft - 1);
                 return;
@@ -8596,7 +8779,10 @@ void UserInfoPopup::fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString re
                 self->usercardMessagesError_ =
                     uiText("Twitch returned no new messages. Use History to retry.");
             self->updateUsercardMessagesVisibility();
-            self->requestMoreUsercardMessages(false);
+            if (!page.hasNextPage)
+            {
+                self->requestMoreUsercardMessages(false);
+            }
         },
         [self, currentRequest](const QString &error) {
             if (!currentRequest())
@@ -8631,6 +8817,10 @@ bool UserInfoPopup::applyResolvedTwitchIdentity(const HelixUser &user)
         // A name-only card can resolve its UID without a login change.
         // Discard roles inferred by name before using the verified identity.
         this->userId_ = user.id;
+#ifdef NOCTIS_PUBLIC_RELAY
+        if (!this->offlinePreview_)
+            chatBanVisibility().bind(this->ui_.banTab, this->userId_);
+#endif
         this->userName_ = user.login;
         if (loginChanged)
         {
@@ -9297,58 +9487,20 @@ void UserInfoPopup::loadAvatar(const QString &userID, const QString &pictureURL,
                                bool isKick)
 {
     const auto generation = this->userDataRequestGeneration_;
-    auto filename =
-        getApp()->getPaths().cacheDirectory() + "/" + hashUrl(pictureURL);
-    QFile cacheFile(filename);
-    bool hasCachedAvatar = false;
-    if (cacheFile.exists() && cacheFile.open(QIODevice::ReadOnly))
-    {
-        QPixmap avatar{};
-        if (avatar.loadFromData(cacheFile.readAll()))
-        {
-            this->ui_.avatarButton->setPixmap(avatar);
-            this->avatarPixmap_ = std::move(avatar);
-            hasCachedAvatar = true;
-        }
-    }
-    if (!hasCachedAvatar)
-    {
-        QNetworkRequest req(pictureURL);
-        req.setHeader(QNetworkRequest::UserAgentHeader, "Chatterino");
-        static auto *manager = createNetworkAccessManager();
-        auto *reply = manager->get(req);
-        setNetworkReplyTimeout(reply, 15000);
-        QObject::connect(reply, &QNetworkReply::finished, reply,
-                         &QObject::deleteLater);
-
-        QObject::connect(reply, &QNetworkReply::finished, this,
-                         [this, reply, filename, generation] {
-                             if (generation != this->userDataRequestGeneration_)
-                             {
-                                 return;
-                             }
-                             if (reply->error() == QNetworkReply::NoError)
-                             {
-                                 const auto data = reply->readAll();
-
-                                 QPixmap avatar;
-                                 if (!avatar.loadFromData(data))
-                                 {
-                                     return;
-                                 }
-                                 this->ui_.avatarButton->setPixmap(avatar);
-                                 this->saveCacheAvatar(data, filename);
-                                 this->avatarPixmap_ = std::move(avatar);
-                             }
-                             else
-                             {
-                                 this->ui_.avatarButton->setPixmap(QPixmap());
-                             }
-                         });
-    }
-
     this->helixAvatarUrl_ = pictureURL;
     this->updateAvatarUrl();
+    requestStaticAvatar(this, pictureURL, [this, generation, pictureURL] {
+        return generation == this->userDataRequestGeneration_ &&
+               pictureURL == this->helixAvatarUrl_;
+    }, [this](QPixmap avatar) {
+        // Keep the fallback ready for a manual switch without painting over
+        // a 7TV avatar that finished first.
+        this->avatarPixmap_ = std::move(avatar);
+        if (this->isTwitchAvatarShown_)
+        {
+            this->ui_.avatarButton->setPixmap(this->avatarPixmap_);
+        }
+    });
 
     if (getSettings()->displaySevenTVAnimatedProfile ||
         getSettings()->showSevenTVUsercardButton)
@@ -9455,40 +9607,42 @@ void UserInfoPopup::loadSevenTVAvatar(const QString &userID, bool isKick,
                 format = QStringView(url).sliced(dotIdx, end - dotIdx).toUtf8();
             }
 
-            // We're implementing custom caching here,
-            // because we need the cached file path.
-            auto hash = hashUrl(url);
-            auto filename = getApp()->getPaths().cacheDirectory() + "/" + hash;
-
-            QFile cacheFile(filename);
-            if (cacheFile.exists() && this->setSevenTVAvatar(filename, format))
-            {
-                return;
-            }
-
-            NetworkRequest(url).caller(this).timeout(15000)
-                .onSuccess([this, filename, format, generation](const NetworkResult &result) {
-                    if (generation != this->seventvUserRequestGeneration_ ||
-                        !getSettings()->displaySevenTVAnimatedProfile)
+            const auto filename =
+                getApp()->getPaths().cacheDirectory() + "/" + hashUrl(url);
+            const auto current = [this, generation, url] {
+                return generation == this->seventvUserRequestGeneration_ &&
+                       this->seventvAvatarUrl_ == url &&
+                       getSettings()->displaySevenTVAnimatedProfile;
+            };
+            runAvatarTask<QByteArray>(this,
+                [filename] { return readAvatarCache(filename); },
+                [this, current, filename, format, url](const QByteArray &cached) {
+                    if (!current() || (!cached.isEmpty() &&
+                                       this->setSevenTVAvatar(cached, format)))
                     {
                         return;
                     }
-                    QBuffer buffer;
-                    buffer.setData(result.getData());
-                    buffer.open(QIODevice::ReadOnly);
-                    QImageReader reader(&buffer, format);
-                    if (!reader.read().isNull() &&
-                        this->saveCacheAvatar(buffer.data(), filename))
-                    {
-                        this->setSevenTVAvatar(filename, format);
-                    }
-                })
-                .onError([this, generation](const NetworkResult &result) {
-                    if (generation == this->seventvUserRequestGeneration_)
-                        qCWarning(chatterinoSeventv)
-                            << "Error fetching Profile Picture:" << result.error();
-                })
-                .execute();
+                    NetworkRequest(url).caller(this).timeout(15000)
+                        .onSuccess([this, current, filename, format](const NetworkResult &result) {
+                            if (!current())
+                            {
+                                return;
+                            }
+                            const auto data = result.getData();
+                            if (this->setSevenTVAvatar(data, format))
+                            {
+                                cacheAvatar(data, filename);
+                            }
+                        })
+                        .onError([current](const NetworkResult &result) {
+                            if (current())
+                            {
+                                qCWarning(chatterinoSeventv)
+                                    << "Error fetching Profile Picture:" << result.error();
+                            }
+                        })
+                        .execute();
+                });
 
             return;
         })
@@ -9519,19 +9673,17 @@ void UserInfoPopup::loadSevenTVAvatar(const QString &userID, bool isKick,
         .execute();
 }
 
-bool UserInfoPopup::setSevenTVAvatar(const QString &filename,
+bool UserInfoPopup::setSevenTVAvatar(const QByteArray &data,
                                      const QByteArray &format)
 {
-    QImageReader reader(filename, format);
-    if (reader.read().isNull())
-    {
-        qCWarning(chatterinoSeventv)
-            << "Error reading Profile Picture, " << reader.errorString();
-        return false;
-    }
-
-    auto *movie = new QMovie(filename, format, this);
-    if (!movie->isValid())
+    // Use the movie's own first frame to validate the image. Reading it once
+    // with an independent QImageReader would decode the same frame twice.
+    auto *buffer = new QBuffer();
+    buffer->setData(data);
+    buffer->open(QIODevice::ReadOnly);
+    auto *movie = new QMovie(buffer, format, this);
+    buffer->setParent(movie);
+    if (!movie->isValid() || !movie->jumpToFrame(0))
     {
         qCWarning(chatterinoSeventv)
             << "Error reading Profile Picture, " << movie->lastErrorString();
@@ -9545,7 +9697,7 @@ bool UserInfoPopup::setSevenTVAvatar(const QString &filename,
         this->seventvAvatar_->deleteLater();
     }
     QObject::connect(movie, &QMovie::frameChanged, this, [this, movie] {
-        if (movie != this->seventvAvatar_)
+        if (movie != this->seventvAvatar_ || this->isTwitchAvatarShown_)
         {
             return;
         }
@@ -9553,25 +9705,13 @@ bool UserInfoPopup::setSevenTVAvatar(const QString &filename,
     });
 
     this->seventvAvatar_ = movie;
+    this->isTwitchAvatarShown_ = false;
+    this->ui_.avatarButton->setPixmap(movie->currentPixmap());
     movie->start();
     this->ui_.switchAvatars->show();
     this->ui_.switchAvatars->setText(uiText(u"Show ") % this->platformName());
-    this->isTwitchAvatarShown_ = false;
     this->updateAvatarUrl();
     return true;
-}
-
-bool UserInfoPopup::saveCacheAvatar(const QByteArray &avatar,
-                                    const QString &filename) const
-{
-    QSaveFile outfile(filename);
-    if (outfile.open(QIODevice::WriteOnly) &&
-        outfile.write(avatar) == avatar.size() && outfile.commit())
-    {
-        return true;
-    }
-    qCWarning(chatterinoImage) << "Error writing to cache" << filename;
-    return false;
 }
 
 void UserInfoPopup::updateNotes()

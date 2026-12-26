@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/Aliases.hpp"
+#include "providers/BadgeCacheWork.hpp"
 #include "util/QStringHash.hpp"  // IWYU pragma: keep
 
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -39,7 +40,10 @@ private:
         std::shared_ptr<const Emote> emote;
     };
 
-    bool applyPayload(const QByteArray &payload);
+    struct Parsed;
+    static bool parsePayload(const QByteArray &payload, Parsed &parsed);
+    bool applyPayload(Parsed &parsed);
+    BadgeCacheWork cache_;
     void requestBadges();
     void scheduleRefresh(bool success);
 

@@ -32,6 +32,7 @@
 #include <QJsonDocument>
 #include <QTimer>
 #include <QThread>
+#include <QThread>
 #include <QPointer>
 #include <QUrlQuery>
 
@@ -41,6 +42,32 @@
 namespace {
 using namespace chatterino;
 using namespace Qt::Literals::StringLiterals;
+
+void queuePaintRedraw(SeventvPaints *owner)
+{
+    if (QThread::currentThread() != owner->thread())
+    {
+        QMetaObject::invokeMethod(owner, [owner] { queuePaintRedraw(owner); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+    static QPointer<SeventvPaints> queued;
+    if (queued == owner)
+    {
+        return;
+    }
+    queued = owner;
+    QTimer::singleShot(16, Qt::PreciseTimer, owner, [owner] {
+        if (queued == owner)
+        {
+            queued.clear();
+        }
+        if (auto *app = tryGetApp())
+        {
+            app->getWindows()->invalidateChannelViewBuffers();
+        }
+    });
+}
 
 constexpr std::chrono::minutes SEVENTV_PAINT_FRAME_CACHE_LIFETIME{4};
 /// A saved assignment 7TV hasn't confirmed for this long is dropped.
@@ -904,13 +931,11 @@ void SeventvPaints::assignPaintToUsers(
         DebugCount::increase(DebugObject::SeventvPaintAssignments, nAdded);
     }
 
+    lock.unlock();
     if (changed)
     {
-        QMetaObject::invokeMethod(this, [] {
-            getApp()->getWindows()->invalidateChannelViewBuffers();
-        });
+        queuePaintRedraw(this);
     }
-    lock.unlock();
     this->queueSave();
 }
 
@@ -955,10 +980,8 @@ void SeventvPaints::clearPaintFromUsers(
     if (nRemoved > 0)
     {
         DebugCount::decrease(DebugObject::SeventvPaintAssignments, nRemoved);
-        QMetaObject::invokeMethod(this, [] {
-            getApp()->getWindows()->invalidateChannelViewBuffers();
-        });
         lock.unlock();
+        queuePaintRedraw(this);
         this->queueSave();
     }
 }

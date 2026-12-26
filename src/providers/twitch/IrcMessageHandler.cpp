@@ -489,10 +489,17 @@ MessagePtr parseNoticeMessage(Communi::IrcNoticeMessage *message)
                              calculateMessageTime(message).time());
 }
 
-// Twitch sends this separately from the subscription gift. Match only
-// service text, never an ordinary chat message or a subscriber's comment.
-bool isGiftDropsProgress(const QString &text)
+// Only inspect Twitch service text, never chat or a subscriber's comment.
+bool isHiddenRewardNotice(const QString &text)
 {
+    if (text.contains(u"chest"_s, Qt::CaseInsensitive))
+    {
+        static const QRegularExpression chest(
+            uR"(^Opened a chest and got [0-9][0-9,]* emote(?:\(s\)|s)?[!.]?$)"_s,
+            QRegularExpression::CaseInsensitiveOption);
+        if (chest.match(parseTagString(text).trimmed()).hasMatch())
+            return true;
+    }
     if (!text.contains(u"drops"_s, Qt::CaseInsensitive))
         return false;
     static const QRegularExpression progress(
@@ -550,7 +557,7 @@ void IrcMessageHandler::parseMessageInto(Communi::IrcMessage *message,
     if (command == u"NOTICE"_s)
     {
         auto *notice = dynamic_cast<Communi::IrcNoticeMessage *>(message);
-        if (notice && isGiftDropsProgress(notice->content()))
+        if (notice && isHiddenRewardNotice(notice->content()))
             return;
         if (isRaidCanceledNotice(notice))
         {
@@ -1092,7 +1099,7 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
     auto tags = message->tags();
     auto parameters = message->parameters();
 
-    if (isGiftDropsProgress(tags.getOrEmpty("system-msg")))
+    if (isHiddenRewardNotice(tags.getOrEmpty("system-msg")))
         return;
 
     QString msgType = tags.getOrEmpty("msg-id");
@@ -1368,7 +1375,7 @@ void IrcMessageHandler::parseUserNoticeMessageInto(Communi::IrcMessage *message,
 
 void IrcMessageHandler::handleNoticeMessage(Communi::IrcNoticeMessage *message)
 {
-    if (isGiftDropsProgress(message->content()))
+    if (isHiddenRewardNotice(message->content()))
         return;
     auto msg = parseNoticeMessage(message);
     const auto isRaidCancelNotice =

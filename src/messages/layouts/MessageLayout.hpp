@@ -22,6 +22,7 @@ using MessagePtr = std::shared_ptr<const Message>;
 struct Selection;
 struct MessageLayoutContainer;
 class MessageLayoutElement;
+class PendingLayoutImages;
 struct MessagePaintContext;
 struct MessageLayoutContext;
 
@@ -103,6 +104,7 @@ private:
     qreal height_ = 0;
     int currentLayoutWidth_ = -1;
     int layoutState_ = -1;
+    std::shared_ptr<PendingLayoutImages> pendingImages_;
     float scale_ = -1;
     float imageScale_ = -1.F;
     float emoteScale_ = -1.F;

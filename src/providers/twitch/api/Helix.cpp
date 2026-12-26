@@ -12,6 +12,7 @@
 #include "common/network/RequestHints.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/QLogging.hpp"
+#include <QElapsedTimer>
 #include "controllers/accounts/AccountController.hpp"
 #include "util/CancellationToken.hpp"
 #include "util/QMagicEnum.hpp"
@@ -2883,13 +2884,20 @@ void Helix::getChannelBadges(
                     << result.formatError() << "but we expected it to be 200";
             }
 
+            QElapsedTimer clock;
+            clock.start();
             auto response = result.parseJson();
             if (!response.value("data").isArray())
             {
                 failureCallback(Error::Unknown, QStringLiteral("Invalid channel badge catalog"));
                 return;
             }
-            successCallback(HelixChannelBadges(response));
+            HelixChannelBadges badges(response);
+            const auto prepared = clock.elapsed();
+            successCallback(badges);
+            if (clock.elapsed() > 100)
+                qCWarning(chatterinoTwitch) << "Slow Twitch badges (ms) prepare/apply"
+                                            << prepared << clock.elapsed() - prepared;
         })
         .onError([failureCallback](const auto &result) -> void {
             if (!result.status())

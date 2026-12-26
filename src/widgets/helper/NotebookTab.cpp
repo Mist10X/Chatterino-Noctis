@@ -58,17 +58,7 @@ QString highlightBadgeText(size_t count)
                                            : QString::number(count);
 }
 
-QFont highlightBadgeFont(qreal scale)
-{
-    QFont font = getApp()->getFonts()->getFont(FontStyle::UiMediumBold, scale);
-    font.setPixelSize(qRound(11 * scale));
-    return font;
-}
-
-qreal highlightBadgeGap(qreal scale)
-{
-    return 4 * scale;
-}
+constexpr int HIGHLIGHT_BADGE_GAP = 2;
 
 // Translates the given rectangle by an amount in the direction to appear like the tab is selected.
 // For example, if location is Top, the rectangle will be translated in the negative Y direction,
@@ -308,7 +298,7 @@ NotebookTab::NotebookTab(Notebook *notebook)
     this->highlightNewMessagesAction_->setChecked(this->highlightEnabled_);
     QObject::connect(this->highlightNewMessagesAction_, &QAction::triggered,
                      [this](bool checked) {
-                         this->highlightEnabled_ = checked;
+                         this->setHighlightsEnabled(checked);
                      });
     this->menu_.addAction(this->highlightNewMessagesAction_);
 
@@ -919,9 +909,7 @@ void NotebookTab::setDisplayedHighlightState(HighlightState state, size_t count)
 {
     const auto previousSpace = this->highlightBadgeSpace();
     this->highlightState_ = state;
-    this->highlightCount_ = state == HighlightState::Highlighted
-                                ? std::max<size_t>(1, count)
-                                : 0;
+    this->badgeCount_ = state == HighlightState::None ? 0 : std::max<size_t>(1, count);
     if (this->highlightBadgeSpace() != previousSpace)
     {
         this->refreshAndCommitSize(true);
@@ -930,7 +918,14 @@ void NotebookTab::setDisplayedHighlightState(HighlightState state, size_t count)
 
 void NotebookTab::updateHighlightStateDueSourcesChange()
 {
-    auto newState = HighlightState::None;
+    // Mentions have their own count and take precedence over ordinary chat.
+    // Combine only matching sources so the same message in two splits counts once.
+    const bool mentions = std::ranges::any_of(this->highlightSources_, [](const auto &entry) {
+        return entry.second.state == HighlightState::Highlighted;
+    });
+    const auto newState = mentions ? HighlightState::Highlighted
+        : this->highlightEnabled_ && !this->highlightSources_.empty()
+            ? HighlightState::NewMessage : HighlightState::None;
     std::shared_ptr<QColor> newColor;
     std::size_t newestSequence = 0;
     const HighlightMessages *firstMessages = nullptr;
@@ -938,9 +933,8 @@ void NotebookTab::updateHighlightStateDueSourcesChange()
 
     for (const auto &[_, source] : this->highlightSources_)
     {
-        if (source.state == HighlightState::Highlighted)
+        if (source.state == newState)
         {
-            newState = HighlightState::Highlighted;
             if (!firstMessages)
             {
                 firstMessages = &source.messages;
@@ -963,11 +957,6 @@ void NotebookTab::updateHighlightStateDueSourcesChange()
                 newColor = source.color;
             }
         }
-        else if (source.state == HighlightState::NewMessage &&
-                 newState != HighlightState::Highlighted)
-        {
-            newState = HighlightState::NewMessage;
-        }
     }
 
     if (newState != HighlightState::Highlighted)
@@ -977,7 +966,13 @@ void NotebookTab::updateHighlightStateDueSourcesChange()
 
     const auto count = firstMessages ? std::max<size_t>(
         1, std::max(firstMessages->size(), combinedMessages.size())) : 0;
-    if (this->highlightState_ != newState || this->highlightCount_ != count ||
+    if (newState == HighlightState::NewMessage && this->highlightState_ == newState)
+    {
+        // Keep internal counts in sync without repainting the same dot.
+        this->badgeCount_ = count;
+        return;
+    }
+    if (this->highlightState_ != newState || this->badgeCount_ != count ||
         !colorsMatch(this->highlightColor_, newColor))
     {
         this->setDisplayedHighlightState(newState, count);
@@ -995,18 +990,23 @@ void NotebookTab::copyHighlightStateAndSourcesFrom(const NotebookTab *sourceTab)
         return;
     }
 
-    this->highlightSources_ = sourceTab->highlightSources_;
-    this->lastHighlightSequence_ = sourceTab->lastHighlightSequence_;
-
     if (!this->highlightEnabled_ &&
         sourceTab->highlightState_ == HighlightState::NewMessage)
     {
-        this->highlightColor_.reset();
         return;
     }
 
+    this->highlightSources_ = sourceTab->highlightSources_;
+    this->lastHighlightSequence_ = sourceTab->lastHighlightSequence_;
+    if (!this->highlightEnabled_)
+    {
+        std::erase_if(this->highlightSources_, [](const auto &entry) {
+            return entry.second.state == HighlightState::NewMessage;
+        });
+    }
+
     if ((this->highlightState_ == sourceTab->highlightState_ &&
-         this->highlightCount_ == sourceTab->highlightCount_ &&
+         this->badgeCount_ == sourceTab->badgeCount_ &&
          colorsMatch(this->highlightColor_, sourceTab->highlightColor_)) ||
         (this->highlightState_ == HighlightState::Highlighted &&
          sourceTab->highlightState_ != HighlightState::Highlighted))
@@ -1016,7 +1016,7 @@ void NotebookTab::copyHighlightStateAndSourcesFrom(const NotebookTab *sourceTab)
 
     this->highlightColor_ = sourceTab->highlightColor_;
     this->setDisplayedHighlightState(sourceTab->highlightState_,
-                                     sourceTab->highlightCount_);
+                                     sourceTab->badgeCount_);
     this->update();
 }
 
@@ -1136,7 +1136,12 @@ HighlightState NotebookTab::highlightState() const
 
 size_t NotebookTab::highlightCount() const
 {
-    return this->highlightCount_;
+    return this->highlightState_ == HighlightState::Highlighted ? this->badgeCount_ : 0;
+}
+
+size_t NotebookTab::unreadCount() const
+{
+    return this->highlightState_ == HighlightState::NewMessage ? this->badgeCount_ : 0;
 }
 
 void NotebookTab::setHighlightState(HighlightState newHighlightStyle)
@@ -1148,9 +1153,7 @@ void NotebookTab::setHighlightState(HighlightState newHighlightStyle)
         return;
     }
 
-    bool hadHighlightColor = this->highlightColor_ != nullptr;
-    this->highlightSources_.clear();
-    this->highlightColor_.reset();
+    const bool hadHighlightColor = this->highlightColor_ != nullptr;
 
     if (!this->highlightEnabled_ &&
         newHighlightStyle == HighlightState::NewMessage)
@@ -1171,6 +1174,8 @@ void NotebookTab::setHighlightState(HighlightState newHighlightStyle)
         return;
     }
 
+    this->highlightSources_.clear();
+    this->highlightColor_.reset();
     this->setDisplayedHighlightState(newHighlightStyle);
     this->update();
 }
@@ -1206,6 +1211,8 @@ void NotebookTab::updateHighlightState(const TabHighlight &highlight,
     {
         case HighlightState::Highlighted: {
             auto &source = this->highlightSources_[channelViewId];
+            if (source.state != HighlightState::Highlighted)
+                source.messages.clear();
             const bool saturated = source.messages.size() == HIGHLIGHT_OVERFLOW;
             if (highlight.message && !saturated &&
                 !source.messages.emplace(highlight.message).second)
@@ -1218,16 +1225,12 @@ void NotebookTab::updateHighlightState(const TabHighlight &highlight,
             break;
         }
         case HighlightState::NewMessage: {
-            // only insert if no state already there to avoid overriding
-            if (!this->highlightSources_.contains(channelViewId))
-            {
-                this->highlightSources_.emplace(
-                    channelViewId,
-                    HighlightSource{
-                        .state = newHighlightStyle,
-                        .sequence = ++this->lastHighlightSequence_,
-                    });
-            }
+            auto &source = this->highlightSources_[channelViewId];
+            if (source.state == HighlightState::Highlighted ||
+                source.messages.size() >= HIGHLIGHT_OVERFLOW ||
+                (highlight.message && !source.messages.emplace(highlight.message).second))
+                return;
+            source.state = newHighlightStyle;
             break;
         }
         case HighlightState::None:
@@ -1264,6 +1267,14 @@ void NotebookTab::setHighlightsEnabled(const bool &newVal)
 {
     this->highlightNewMessagesAction_->setChecked(newVal);
     this->highlightEnabled_ = newVal;
+    if (!newVal)
+    {
+        std::erase_if(this->highlightSources_, [](const auto &entry) {
+            return entry.second.state == HighlightState::NewMessage;
+        });
+        if (this->highlightState_ == HighlightState::NewMessage)
+            this->updateHighlightStateDueSourcesChange();
+    }
 }
 
 bool NotebookTab::hasHighlightsEnabled() const
@@ -1315,14 +1326,17 @@ void NotebookTab::moveAnimated(QPoint targetPos, bool animated)
 
 int NotebookTab::highlightBadgeSpace() const
 {
-    if (this->highlightCount_ == 0)
+    // Only mentions need layout space. Ordinary activity is painted in-place.
+    if (this->highlightState_ != HighlightState::Highlighted || this->badgeCount_ == 0)
         return 0;
 
-    const qreal scale = this->notebook_->tabScale();
-    const int width = this->highlightCount_ < 10 ? 16
-                    : this->highlightCount_ <= MAX_DISPLAYED_HIGHLIGHTS ? 22
-                                                                      : 30;
-    return qCeil(width * scale + highlightBadgeGap(scale));
+    // Reserve just one slot per digit range so the avatar and title keep
+    // their position when the counter changes within that range.
+    const int width = this->badgeCount_ < 10 ? 13
+                    : this->badgeCount_ <= MAX_DISPLAYED_HIGHLIGHTS ? 18
+                                                                      : 24;
+    // Scale the complete slot once in the same precision as tabScale().
+    return qCeil((width + HIGHLIGHT_BADGE_GAP) * this->notebook_->tabScale());
 }
 
 void NotebookTab::paintHighlightBadge(QPainter &painter, const QRectF &body,
@@ -1332,7 +1346,6 @@ void NotebookTab::paintHighlightBadge(QPainter &painter, const QRectF &body,
     painter.setPen(Qt::NoPen);
     painter.setBrush(color);
     painter.drawRoundedRect(body, 3.5 * scale, 3.5 * scale);
-
     const auto tailX = body.left() + 3.5 * scale;
     QPainterPath tail;
     tail.moveTo(tailX, body.bottom() - scale);
@@ -1341,16 +1354,20 @@ void NotebookTab::paintHighlightBadge(QPainter &painter, const QRectF &body,
     tail.closeSubpath();
     painter.drawPath(tail);
 
-    const auto text = highlightBadgeText(this->highlightCount_);
-    auto font = highlightBadgeFont(scale);
-    auto ink = QFontMetricsF(font).tightBoundingRect(text);
-    const qreal available = body.width() - 4 * scale;
-    if (ink.width() > available)
+    const auto text = highlightBadgeText(this->badgeCount_);
+    // Keep the tab's actual font, scale and device metrics. Only shrink the
+    // digits if the selected typeface would overflow the reserved badge.
+    auto font = painter.font();
+    auto ink = QFontMetricsF(font, painter.device()).tightBoundingRect(text);
+    const qreal availableWidth = body.width() - 4 * scale;
+    const qreal availableHeight = body.height() - 3 * scale;
+    if (!ink.isEmpty() && (ink.width() > availableWidth || ink.height() > availableHeight))
     {
-        font.setPixelSize(std::max(1, qFloor(font.pixelSize() * available / ink.width())));
-        ink = QFontMetricsF(font).tightBoundingRect(text);
+        const auto factor = std::min(availableWidth / ink.width(), availableHeight / ink.height());
+        font.setPointSizeF(std::max<qreal>(1, font.pointSizeF() * factor));
+        painter.setFont(font);
+        ink = QFontMetricsF(font, painter.device()).tightBoundingRect(text);
     }
-    painter.setFont(font);
     painter.setPen(qGray(color.rgb()) >= 128 ? QColor(25, 19, 24) : Qt::white);
     // Centre the visible digits, independent of the font baseline and side bearings.
     painter.drawText(body.center() - ink.center(), text);
@@ -1432,6 +1449,9 @@ void NotebookTab::paintEvent(QPaintEvent *)
     const qreal selection = this->selectionAnimation_.currentValue().toReal();
     const bool highlighted = !this->selected_ &&
                              this->highlightState_ == HighlightState::Highlighted;
+    const bool showBadge = highlighted && this->badgeCount_ > 0;
+    const bool unread = !this->selected_ &&
+                        this->highlightState_ == HighlightState::NewMessage;
     QColor alertColor = windowFocused ? colors.line.regular : colors.line.unfocused;
     if (highlighted && getSettings()->colorTabHighlightsByMessage &&
         this->highlightColor_ != nullptr && this->highlightColor_->isValid())
@@ -1502,20 +1522,11 @@ void NotebookTab::paintEvent(QPaintEvent *)
                        : bar.adjusted(inset, 0, -inset, 0);
         painter.drawRoundedRect(bar, thickness / 2, thickness / 2);
     }
-    else if (this->highlightState_ == HighlightState::NewMessage)
-    {
-        auto dot = colors.text;
-        dot.setAlphaF(0.55);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(dot);
-        const qreal d = 4 * scale;
-        painter.drawEllipse(QRectF(pill.right() - d - 3 * scale,
-                                   pill.top() + 3 * scale, d, d));
-    }
 
     // draw live indicator
-    if ((this->isLive_ || this->isRerun_) && getSettings()->showTabLive &&
-        !this->showsAvatar())
+    const bool liveDot = (this->isLive_ || this->isRerun_) &&
+                         getSettings()->showTabLive && !this->showsAvatar();
+    if (liveDot)
     {
         // Live overrides rerun
         QBrush b;
@@ -1559,26 +1570,28 @@ void NotebookTab::paintEvent(QPaintEvent *)
     translateRectForLocation(textRect, this->tabLocation_,
                              this->selected_ ? -1 : -2);
 
-    if (this->shouldDrawXButton() || (highlighted && this->hasXButton()))
+    if (this->shouldDrawXButton() || (showBadge && this->hasXButton()))
     {
         textRect.setRight(textRect.right() - this->height() / 2);
     }
 
-    if (highlighted)
+    if (showBadge)
     {
         const auto space = this->highlightBadgeSpace();
-        const qreal width = space - highlightBadgeGap(scale);
+        const qreal width = space - HIGHLIGHT_BADGE_GAP * scale;
+        const auto badgeHeight = 13 * scale;
         const QRectF badge(textRect.right() + 1 - width,
-                           QRectF(textRect).center().y() - 7 * scale,
-                           width, 14 * scale);
+                           QRectF(textRect).center().y() - badgeHeight / 2,
+                           width, badgeHeight);
         this->paintHighlightBadge(painter, badge, alertColor, scale);
         textRect.setRight(textRect.right() - space);
     }
 
+    QRect avatarRect;
     if (this->showsAvatar())
     {
-        int diameter = this->avatarDiameter();
-        QRect avatarRect(0, 0, diameter, diameter);
+        const int diameter = this->avatarDiameter();
+        avatarRect.setSize({diameter, diameter});
         if (this->avatarOnly())
         {
             avatarRect.moveCenter(textRect.center());
@@ -1638,6 +1651,24 @@ void NotebookTab::paintEvent(QPaintEvent *)
         }
         painter.drawText(textRect, this->getTitle(), option);
         painter.restore();
+    }
+
+    if (unread)
+    {
+        // Draw above the avatar and its live ring. A solid rim also separates
+        // the dot from bright profile photos or a custom tab colour.
+        const bool avatar = !avatarRect.isEmpty();
+        const qreal dotRadius = (avatar ? 2.85 : 2.4) * scale;
+        const qreal rim = 1.5 * scale;
+        qreal x = this->width() - (liveDot ? 14.5 : 5.5) * scale;
+        if (avatar && !this->avatarOnly())
+            x = std::min(x, QRectF(avatarRect).right() - 1.5 * scale);
+        const QPointF center(x, (avatar ? 5.5 : 4.5) * scale);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(windowBackground);
+        painter.drawEllipse(center, dotRadius + rim, dotRadius + rim);
+        painter.setBrush(mix(windowBackground, this->theme->window.text, 0.52));
+        painter.drawEllipse(center, dotRadius, dotRadius);
     }
 
     // draw close x

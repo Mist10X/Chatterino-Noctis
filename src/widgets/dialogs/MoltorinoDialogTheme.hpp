@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/NoctisSurfaces.hpp"
 #include "singletons/Theme.hpp"
 
 #include <pajlada/signals/signalholder.hpp>
@@ -16,6 +17,11 @@ namespace chatterino {
 inline QPalette moltorinoDialogPalette(const Theme &theme)
 {
     auto palette = theme.palette;
+    if (surfaces::custom)
+    {
+        // The global palette already includes readable contrast for this theme.
+        return palette;
+    }
     palette.setColor(QPalette::Window, theme.window.background);
     palette.setColor(QPalette::WindowText, theme.window.text);
     palette.setColor(QPalette::Base, theme.tabs.regular.backgrounds.regular);

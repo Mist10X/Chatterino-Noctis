@@ -99,14 +99,22 @@ std::optional<Policy> verifyPolicy(const QByteArray &envelope,
         ? payload.value("min_channel_cooldown_seconds").toInt(-1)
         : legacyCooldown;
     p.maximumRules = payload.value("max_rules").toInt();
-    p.source = payload.value("engine").toString().toUtf8();
+    // Keep the legacy signed endpoint working without evaluating or
+    // retaining scripts. Only the exact published engine is recognized.
+    const auto engine = payload.value("engine").toString().toUtf8();
+    if (engine.isEmpty() || engine.size() > MAX_SOURCE)
+        return std::nullopt;
+    if (engine != "noctis-native-v1" &&
+        QCryptographicHash::hash(engine, QCryptographicHash::Sha256).toHex() !=
+            "840f48481d27b38adfad7358c521fc49300177bcc6d9b432fa11e565f6be5f7f")
+        return std::nullopt;
+    p.source = "noctis-native-v1";
     p.digest = QCryptographicHash::hash(data, QCryptographicHash::Sha256);
     static const QRegularExpression versionRe(QStringLiteral("\\A[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}\\z"));
     if (!versionRe.match(p.version).hasMatch() ||
         legacyCooldown < 3 || legacyCooldown > 300 ||
         p.minimumCooldown < 0 || p.minimumCooldown > 300 ||
         p.maximumRules < 1 || p.maximumRules > 200 ||
-        p.source.isEmpty() || p.source.size() > MAX_SOURCE ||
         !payload.value("allowed_twitch_ids").isArray())
         return {};
     const auto ids = payload.value("allowed_twitch_ids").toArray();

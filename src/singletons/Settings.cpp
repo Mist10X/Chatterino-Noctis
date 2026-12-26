@@ -142,6 +142,12 @@ bool Settings::isHighlightedUser(const QString &username)
 void Settings::migrate(bool isTest)
 {
     Q_UNUSED(isTest);
+    if (!this->noctisHighlightDefaultsApplied)
+    {
+        this->enableSubHighlight = false;
+        this->enableWatchStreakHighlight = false;
+        this->noctisHighlightDefaultsApplied = true;
+    }
     if (!this->noctisUnlistedSevenTVDefaultApplied)
     {
         this->showUnlistedSevenTVEmotes = true;

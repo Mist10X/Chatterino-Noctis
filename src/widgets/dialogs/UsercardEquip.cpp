@@ -263,7 +263,7 @@ private:
                     return args->put_Cancel(TRUE);
                 const auto url = QUrl(QString::fromWCharArray(uri));
                 CoTaskMemFree(uri);
-                if (!self || !self->done_ || url.scheme() != u"https" || url.port(443) != 443)
+                if (!self || !self->sameAccount() || url.scheme() != u"https" || url.port(443) != 443)
                     return args->put_Cancel(TRUE);
                 if (self->phase_ == Phase::Login)
                 {
@@ -367,6 +367,8 @@ private:
 
     void signIn()
     {
+        if (!sameAccount())
+            return;
         loginAttempted_ = true;
         awaitingRedirect_ = false;
         timer_.start(5 * 60 * 1000);
@@ -389,7 +391,7 @@ private:
 
     void display()
     {
-        if (!pinned_)
+        if (!pinned_ && pin_)
         {
             pin_(true);
             pinned_ = true;
@@ -468,9 +470,15 @@ void apply(QWidget *parent, Change change, Pin pin, Done done)
     static QPointer<Session> active;
     if (active)
         return done(Result::Busy);
-    if (change.twitchID != currentID() || change.profileID.isEmpty() || change.itemID.isEmpty())
+    if (!parent || change.twitchID.isEmpty() || change.twitchID != currentID() ||
+        change.profileID.isEmpty() || change.itemID.isEmpty())
         return done(Result::WrongAccount);
-    active = new Session(parent, std::move(change), std::move(pin), std::move(done));
+    auto completed = [done = std::move(done)](Result result) {
+        active.clear();
+        done(result);
+    };
+    active = new Session(parent, std::move(change), std::move(pin),
+                         std::move(completed));
     active->start();
 #else
     done(Result::Unavailable);

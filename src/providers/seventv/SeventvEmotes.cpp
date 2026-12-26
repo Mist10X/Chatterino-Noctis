@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "common/network/ServiceHealth.hpp"
+#include "common/UiLanguage.hpp"
 #include "providers/seventv/SeventvEmotes.hpp"
 #include "util/ProviderEmoteCache.hpp"
 
@@ -20,6 +21,7 @@
 #include "providers/kick/KickChannel.hpp"
 #include "providers/seventv/eventapi/Dispatch.hpp"
 #include "providers/seventv/SeventvAPI.hpp"
+#include "providers/seventv/SeventvSnapshotStatus.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "singletons/Settings.hpp"
 #include "util/Helpers.hpp"
@@ -551,30 +553,48 @@ void SeventvEmotes::loadChannelEmotes(
     std::function<void(EmoteMap &&, ChannelInfo)> callback, bool manualRefresh,
     bool cacheHit, bool backgroundRefresh, std::function<bool()> current)
 {
-    auto loadAttempt = std::make_shared<std::function<void(int)>>();
+    auto loadAttempt = std::make_shared<std::function<void(int, bool)>>();
     *loadAttempt = [channel, channelId, callback = std::move(callback),
                     manualRefresh, cacheHit, backgroundRefresh, current,
-                    weakAttempt = std::weak_ptr(loadAttempt)](int attempt) mutable {
+                    weakAttempt = std::weak_ptr(loadAttempt)](int attempt, bool retryIncomplete) mutable {
         auto loadAttempt = weakAttempt.lock();
         if (!loadAttempt || isAppAboutToQuit() || !current()) return;
         qCDebug(chatterinoSeventv)
             << "Reloading 7TV Channel Emotes" << channelId << manualRefresh
             << "attempt" << attempt;
 
+        const auto incomplete = [loadAttempt, attempt, current, channel, manualRefresh] {
+            if (isAppAboutToQuit() || !current() || channel.expired())
+                return;
+            qCWarning(chatterinoSeventv) << "Incomplete 7TV channel snapshot, attempt" << attempt;
+            if (attempt == 1)
+            {
+                QTimer::singleShot(450 + QRandomGenerator::global()->bounded(550),
+                                   [loadAttempt] {
+                    if (*loadAttempt)
+                        (*loadAttempt)(2, true);
+                });
+                return;
+            }
+            // Keep the accepted snapshot, including a cache loaded during the request.
+            if (auto room = channel.lock(); manualRefresh && room)
+                room->addSystemMessage(activeUiLanguage() == u"ru"
+                    ? QStringLiteral("7TV вернул неполные данные. Текущие смайлики сохранены.")
+                    : QStringLiteral("7TV returned incomplete data. Kept existing emotes."));
+        };
         getApp()->getSeventvAPI()->getUserByTwitchID(
             channelId,
-            [callback, channel, channelId, manualRefresh, backgroundRefresh, current, loadAttempt](
+            [callback, channel, channelId, manualRefresh, backgroundRefresh, current, incomplete](
                 const auto &json, const auto &raw) {
-                auto cleanup = qScopeGuard([loadAttempt] {
-                    *loadAttempt = {};
-                });
-                servicehealth::success(servicehealth::SevenTV);
-                const auto emoteSet = json["emote_set"].toObject();
-                if (!emoteSet["emotes"].isArray())
+                if (!current()) return;
+                const auto status = seventv::classifySnapshot(json, channelId);
+                if (status == seventv::ChannelSnapshot::Incomplete)
                 {
-                    qCWarning(chatterinoSeventv) << "Invalid channel emote set response";
+                    incomplete();
                     return;
                 }
+                servicehealth::success(servicehealth::SevenTV);
+                const auto emoteSet = json["emote_set"].toObject();
                 applyNetworkSnapshot(raw, emoteSet["emotes"].toArray(), SeventvEmoteSetKind::Channel,
                     current, [channel]() -> SnapshotMap {
                         auto room = std::dynamic_pointer_cast<TwitchChannel>(channel.lock());
@@ -613,7 +633,13 @@ void SeventvEmotes::loadChannelEmotes(
                     });
             },
             [channelId, channel, manualRefresh, cacheHit, backgroundRefresh, attempt,
-             loadAttempt](const auto &result) mutable {
+             loadAttempt, current, incomplete, retryIncomplete](const auto &result) mutable {
+                if (!current()) return;
+                if (result.status() == 200 && result.error() == QNetworkReply::NoError)
+                {
+                    incomplete();
+                    return;
+                }
                 if (backgroundRefresh)
                 {
                     *loadAttempt = {};
@@ -625,7 +651,8 @@ void SeventvEmotes::loadChannelEmotes(
                     return; // background retry is handled by the staggered scheduler
                 }
                 maybeRetryTimeoutRequest(
-                    channelId, channel, result, attempt,
+                    channelId, channel, result,
+                    retryIncomplete ? CHANNEL_EMOTE_TIMEOUT_MAX_ATTEMPTS : attempt,
                     [channel, loadAttempt, attempt]() mutable {
                         if (channel.expired())
                         {
@@ -634,7 +661,7 @@ void SeventvEmotes::loadChannelEmotes(
                         }
                         if (*loadAttempt)
                         {
-                            (*loadAttempt)(attempt + 1);
+                            (*loadAttempt)(attempt + 1, false);
                         }
                     },
                     [channelId, channel, manualRefresh, cacheHit, backgroundRefresh, result,
@@ -671,17 +698,19 @@ void SeventvEmotes::loadChannelEmotes(
                                 QStringLiteral("Failed to fetch 7TV channel "
                                                "emotes. (Error: %1)")
                                     .arg(errorString));
-                            if (cacheHit)
+                            const auto room = std::dynamic_pointer_cast<TwitchChannel>(shared);
+                            const auto live = room ? room->seventvEmotes() : nullptr;
+                            if (cacheHit || (live && !live->empty()))
                             {
                                 shared->addSystemMessage(
                                     "Using cached 7TV emotes as fallback.");
                             }
                         }
                     });
-            }, false, backgroundRefresh);
+            }, false, backgroundRefresh, retryIncomplete);
     };
 
-    (*loadAttempt)(1);
+    (*loadAttempt)(1, false);
 }
 
 // FIXME: This is mostly a duplicate of the Twitch loading. However, there's an

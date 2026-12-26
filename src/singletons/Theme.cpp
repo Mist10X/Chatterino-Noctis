@@ -6,6 +6,7 @@
 
 #include "Application.hpp"
 #include "common/Literals.hpp"
+#include "common/NoctisSurfaces.hpp"
 #include "common/QLogging.hpp"
 #include "singletons/Paths.hpp"
 #include "singletons/Resources.hpp"
@@ -480,13 +481,14 @@ void Theme::update()
         return;
     }
 
-    if (this->isAutoReloading() && this->currentThemeJson_ == *themeJSON)
+    if (this->isAutoReloading() && this->currentThemePath_ == themePath &&
+        this->currentThemeJson_ == *themeJSON)
     {
         return;
     }
 
-    this->parseFrom(*themeJSON, isCustomTheme);
     this->currentThemePath_ = themePath;
+    this->parseFrom(*themeJSON, isCustomTheme);
 
     auto parseTs = double(timer.nsecsElapsed()) * nsToMs;
 
@@ -520,9 +522,17 @@ std::vector<std::pair<QString, QVariant>> Theme::availableThemes() const
         }
         else
         {
-            auto p = std::make_pair(theme.name, theme.key);
-
-            packagedThemes.emplace_back(p);
+            // Keep the embedded default within the first visible rows, even
+            // with a short popup or many installed themes. Keys stay stable.
+            if (theme.key == u"Noctis-Dark"_s)
+            {
+                packagedThemes.emplace(packagedThemes.begin(), theme.name,
+                                       theme.key);
+            }
+            else
+            {
+                packagedThemes.emplace_back(theme.name, theme.key);
+            }
         }
     }
 
@@ -655,6 +665,35 @@ void Theme::parseFrom(const QJsonObject &root, bool isCustomTheme)
                             QPalette::ButtonText, QPalette::HighlightedText})
     {
         controls.setColor(QPalette::Disabled, role, this->messages.textColors.system);
+    }
+    if (this->currentThemePath_ == u":/themes/Noctis-Dark.json"_s)
+    {
+        surfaces::custom.reset();
+    }
+    else
+    {
+        surfaces::custom = surfaces::derive(
+            this->messages.backgrounds.regular, this->window.background,
+            this->window.text, this->accent, this->tabs.dividerLine);
+        auto &colors = *surfaces::custom;
+        // A bright accent can reduce contrast on the selected row even
+        // when all ordinary backgrounds have enough contrast.
+        const QColor cover(colors.cover);
+        const QColor foreground(colors.foreground);
+        if (surfaces::contrast(cover, foreground) < 4.5)
+        {
+            const QColor base(colors.messages);
+            for (int step = 1; step <= 20; ++step)
+            {
+                const auto adjusted = surfaces::mix(cover, base, step / 20.);
+                if (surfaces::contrast(adjusted, foreground) >= 4.5)
+                {
+                    colors.cover = adjusted.name();
+                    break;
+                }
+            }
+        }
+        surfaces::apply(controls, colors);
     }
     this->palette = controls;
     if (QApplication::palette() != controls)

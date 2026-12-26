@@ -101,9 +101,8 @@
             ],
             "externalBadges": [
             ],
-            "flags": "System|Highlighted|Collapsed|Subscription",
+            "flags": "System|Collapsed|Subscription",
             "frozen": false,
-            "highlightColor": "#64c466ff",
             "id": "4a6e270c-8cdb-46e9-b602-f8177a79d472",
             "localizedName": "",
             "loginName": "calm__like_a_tom",

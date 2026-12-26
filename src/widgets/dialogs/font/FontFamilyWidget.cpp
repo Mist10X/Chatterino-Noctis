@@ -17,7 +17,17 @@ namespace {
 QStringList getFontFamilies()
 {
     QStringList families = QFontDatabase::families();
+    const auto bundled = QStringLiteral("Noctis Montserrat");
+    // Keep our privately loaded font, but do not expose system-only families.
+    const auto present = families.contains(bundled, Qt::CaseInsensitive);
     families.removeIf(QFontDatabase::isPrivateFamily);
+    if (present)
+    {
+        families.removeIf([&](const QString &family) {
+            return family.compare(bundled, Qt::CaseInsensitive) == 0;
+        });
+        families.prepend(bundled);
+    }
     return families;
 }
 

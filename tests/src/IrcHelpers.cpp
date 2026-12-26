@@ -3,6 +3,12 @@
 // SPDX-License-Identifier: MIT
 
 #include "util/IrcHelpers.hpp"
+#include "providers/irc/IrcConnectionLog.hpp"
+#include <QElapsedTimer>
+#include <QSemaphore>
+#include <QTemporaryDir>
+#include <algorithm>
+#include <vector>
 #include "providers/irc/IrcHeartbeat.hpp"
 #include "providers/twitch/IrcWriteRecovery.hpp"
 #include "providers/twitch/ChatSendTracker.hpp"
@@ -50,6 +56,62 @@ TEST(IrcHelpers, DelayedHeartbeat)
     EXPECT_FALSE(irc::pingExpired(5s));
     EXPECT_FALSE(irc::pingExpired(14999ms));
     EXPECT_TRUE(irc::pingExpired(15s));
+}
+
+TEST(IrcHelpers, ConnectionLogBoundedWhileSinkBlockedAndDrainsAtShutdown)
+{
+    QSemaphore entered, release;
+    QByteArray output;
+    std::vector<qint64> times;
+    times.reserve(1000);
+    {
+        irc::ConnectionLog log([&](const QString &, const QByteArray &data) {
+            if (output.isEmpty())
+            {
+                entered.release();
+                release.tryAcquire(1, 3000);
+            }
+            output += data;
+        });
+        ASSERT_TRUE(log.append("x", "first\n"));
+        ASSERT_TRUE(entered.tryAcquire(1, 3000));
+        QElapsedTimer timer;
+        for (int i = 0; i < 1000; ++i)
+        {
+            timer.start();
+            const auto ok = log.append("x", "line\n");
+            times.push_back(timer.nsecsElapsed());
+            EXPECT_TRUE(ok);
+        }
+        EXPECT_FALSE(log.append("x", QByteArray(256 * 1024, 'x')));
+        release.release();
+    }
+    std::sort(times.begin(), times.end());
+    qInfo() << "ConnectionLog blocked-sink enqueue p99 ns" << times.at(989);
+    EXPECT_EQ(output, "first\n" + QByteArray("line\n").repeated(1000) +
+                          "[irc] diagnostic lines dropped=1\n");
+}
+
+TEST(IrcHelpers, ConnectionLogRotatesAndKeepsPathsSeparate)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    QFile first(tmp.filePath("one.log"));
+    QFile second(tmp.filePath("two.log"));
+    ASSERT_TRUE(first.open(QIODevice::WriteOnly));
+    ASSERT_TRUE(first.resize(1024 * 1024));
+    first.close();
+    {
+        irc::ConnectionLog log;
+        ASSERT_TRUE(log.append(first.fileName(), "one\n"));
+        ASSERT_TRUE(log.append(second.fileName(), "other\n"));
+        ASSERT_TRUE(log.append(first.fileName(), "two\n"));
+    }
+    EXPECT_EQ(QFile(first.fileName() + ".old").size(), 1024 * 1024);
+    ASSERT_TRUE(first.open(QIODevice::ReadOnly | QIODevice::Text));
+    ASSERT_TRUE(second.open(QIODevice::ReadOnly | QIODevice::Text));
+    EXPECT_EQ(first.readAll(), "one\ntwo\n");
+    EXPECT_EQ(second.readAll(), "other\n");
 }
 
 TEST(IrcHelpers, ParseTagString)

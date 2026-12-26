@@ -15,7 +15,7 @@ class QLineEdit;
 namespace chatterino {
 
 class Split;
-class MessagePredicate;
+class SearchFilterPanel;
 
 class SearchPopup : public BasePopup
 {
@@ -42,14 +42,12 @@ private:
     void addShortcuts() override;
     std::vector<MessagePtr> buildSnapshot();
 
-    static ChannelPtr filter(const QString &text, const QString &channelName,
-                             const std::vector<MessagePtr> &snapshot);
-
-    static std::vector<std::unique_ptr<MessagePredicate>> parsePredicates(
-        const QString &input);
+    ChannelPtr filter(const QString &text, const QString &channelName,
+                      const std::vector<MessagePtr> &snapshot);
 
     std::vector<MessagePtr> snapshot_;
     QLineEdit *searchInput_{};
+    SearchFilterPanel *filterPanel_{};
     QLabel *resultCountLabel_{};
     ChannelView *channelView_{};
     QString channelName_{};

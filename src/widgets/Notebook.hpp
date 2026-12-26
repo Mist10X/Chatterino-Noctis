@@ -116,6 +116,8 @@ public:
     void setWorkspaceBanner(QWidget *banner);
     SvgButton *addWorkspaceNotificationButton();
 
+    void setRestoringTabs(bool restoring);
+
 protected:
     bool getShowTabs() const;
     void setShowTabs(bool value);
@@ -169,6 +171,8 @@ protected:
     void sortTabsAlphabetically();
 
 private:
+    bool restoringTabs_ = false;
+
     struct LayoutContext {
         int left = 0;
         int right = 0;

@@ -1233,6 +1233,11 @@ endif()
 set(NOCTIS_AUTOMATION_SOURCE "" CACHE PATH "Local Noctis Automation SDK (official builds)")
 if(NOCTIS_AUTOMATION_SOURCE)
     include("${NOCTIS_AUTOMATION_SOURCE}/host.cmake")
+    if(MSVC)
+        # Boost's location strings otherwise embed the developer's checkout
+        # and Windows profile in EventSub errors in the distributed EXE.
+        target_compile_definitions(twitch-eventsub-ws PRIVATE BOOST_DISABLE_CURRENT_LOCATION)
+    endif()
 else()
     list(APPEND SOURCE_FILES providers/twitch/AutomationDisabled.cpp)
 endif()

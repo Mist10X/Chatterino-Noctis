@@ -287,6 +287,7 @@ public:
         if (uid != this->uid_)
         {
             ++this->generation_;
+            this->banStatusRefresh_ = QDeadlineTimer();
             {
                 QMutexLocker guard(&leaseMutex);
                 lease.reset();
@@ -600,6 +601,20 @@ private:
         auto *reply = this->manager_.post(
             request, QJsonDocument(body).toJson(QJsonDocument::Compact));
         reply->setReadBufferSize(maxReplyBytes + 1);
+        // After a service restart the client may still hold a local lease.
+        // Confirm status once, without resending the signed request or
+        // discarding access on a feature-specific 403.
+        QObject::connect(reply, &QNetworkReply::finished, this,
+                         [this, reply, generation = this->generation_] {
+            if (generation != this->generation_ || this->reply_ ||
+                !this->banStatusRefresh_.hasExpired() ||
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 403 ||
+                reply->rawHeader("X-Noctis-Relay") != "1" ||
+                !publicServerCredential())
+                return;
+            this->banStatusRefresh_ = QDeadlineTimer(30000);
+            this->update(false);
+        });
         QObject::connect(caller, &QObject::destroyed, reply, &QNetworkReply::abort);
         QTimer::singleShot(PublicStatusTimeoutMs, reply, [reply] {
             if (!reply->isFinished())
@@ -824,6 +839,7 @@ private:
     QNetworkAccessManager manager_;
     QTimer timer_;
     QTimer noticeTimer_;
+    QDeadlineTimer banStatusRefresh_;
     std::optional<PublicServerNotice> notice_;
     QByteArray noticeBinding_;
     QPointer<QNetworkReply> reply_;

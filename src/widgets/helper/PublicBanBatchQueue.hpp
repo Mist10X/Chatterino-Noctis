@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QCache>
 #include <QSet>
 #include <QStringList>
 
@@ -17,6 +18,24 @@ struct VisibleBanAuthor {
 class PublicBanBatchQueue
 {
 public:
+    void defer(const QString &id, qint64 now)
+    {
+        const auto *old = this->backoff_.object(id);
+        const auto delay = old ? std::min<qint64>(old->delay * 2, 120000) : 4000;
+        this->backoff_.insert(id, new Retry{now + delay, delay});
+    }
+
+    void resolved(const QString &id)
+    {
+        this->backoff_.remove(id);
+    }
+
+    void resetRetries()
+    {
+        // Preserve the installation's quota across account changes.
+        this->backoff_.clear();
+    }
+
     QStringList take(QList<VisibleBanAuthor> visible, qint64 now, qsizetype limit)
     {
         // Match the server's target budget, including absent/zero-count IDs.
@@ -41,6 +60,9 @@ public:
             if (added.contains(author.id))
                 continue;
             added.insert(author.id);
+            if (const auto *retry = this->backoff_.object(author.id);
+                retry && now < retry->until)
+                continue;
             batch.append(author.id);
             if (batch.size() == size)
                 break;
@@ -56,6 +78,11 @@ private:
     // Round up the interval to stay below the server's 36 IDs/minute.
     static constexpr qint64 INTERVAL_PER_ID_MS = 1670;
     static constexpr qint64 BURST_MS = 32 * INTERVAL_PER_ID_MS;
+    struct Retry {
+        qint64 until;
+        qint64 delay;
+    };
+    QCache<QString, Retry> backoff_{4096};
     qint64 updatedAt_ = 0;
     qint64 credit_ = BURST_MS;
 };

@@ -11,6 +11,7 @@
 #include "singletons/Paths.hpp"
 #include "widgets/BaseWindow.hpp"
 #include "widgets/DraggablePopup.hpp"
+#include "widgets/dialogs/UsercardHistoryWalk.hpp"
 
 #include <boost/signals2/connection.hpp>
 #include <pajlada/signals/scoped-connection.hpp>
@@ -178,6 +179,7 @@ private:
     void maybeStartUsercardMessageAutoLoad();
     void requestMoreUsercardMessages(bool manual);
     void maybeLoadMoreUsercardMessagesFromScroll();
+    void indexUsercardHistory();
     void fetchMoreUsercardMessages(int emptyPageSkipsLeft, QString recheckCursor = {});
     void updateNotes();
     void refreshSevenTVUserButtonVisibility();
@@ -229,7 +231,7 @@ private:
     void showProfileDetails(QMenu *menu);
     bool canUsePublicHistory() const;
     void resetPublicHistory();
-    enum class HistoryRequest { Manual, FillViewport, Recheck };
+    enum class HistoryRequest { Manual, ManualContinuation, FillViewport, Recheck };
     void requestPublicHistory(HistoryRequest reason);
     void refreshLogMessageCount();
     void refreshTwitchLogMessageCount();
@@ -264,10 +266,7 @@ private:
 
     void loadSevenTVAvatar(const QString &userID, bool isKick,
                            bool allowAvatarDownload = true);
-    bool setSevenTVAvatar(const QString &filename, const QByteArray &format);
-
-    bool saveCacheAvatar(const QByteArray &avatar,
-                         const QString &filename) const;
+    bool setSevenTVAvatar(const QByteArray &data, const QByteArray &format);
 
     void updateAvatarUrl();
 
@@ -336,6 +335,7 @@ private:
     bool nameHistoryLoading_ = false;
     bool nameHistoryLoaded_ = false;
     ChannelPtr usercardMessagesChannel_;
+    UsercardHistoryWalk historyWalk_;
     QString usercardMessagesCursor_;
     QString usercardMessagesError_;
     uint64_t usercardMessagesRequestGeneration_ = 0;

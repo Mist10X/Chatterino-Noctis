@@ -842,7 +842,7 @@ int main(int argc, char **argv)
         policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
         policy.openAccess = true;
         policy.minimumCooldown = 0;
-        policy.source = "return function(text,rules) return nil end";
+        policy.source = "noctis-native-v1";
         ModeratorAutoRepliesTestAccess::configure(module, policy, "1000", {"example", "another"});
         qt.processEvents();
         check(button && button->isVisible() && main->windowTitle() == normalTitle,

@@ -107,6 +107,8 @@ public:
     bool hasHighlightsEnabled() const;
     HighlightState highlightState() const;
     size_t highlightCount() const;
+    /// Count displayed when no mention takes priority. 100 represents 99+.
+    size_t unreadCount() const;
 
     void moveAnimated(QPoint targetPos, bool animated = true);
 
@@ -206,7 +208,7 @@ private:
     NotebookTabLocation tabLocation_ = NotebookTabLocation::Top;
 
     HighlightState highlightState_ = HighlightState::None;
-    size_t highlightCount_ = 0;
+    size_t badgeCount_ = 0;
     bool highlightEnabled_ = true;
     QAction *highlightNewMessagesAction_;
 

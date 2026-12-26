@@ -4,6 +4,7 @@
 
 #include "providers/chatsen/ChatsenBadges.hpp"
 
+#include "Application.hpp"
 #include "common/Literals.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
@@ -12,6 +13,10 @@
 #include "messages/Image.hpp"
 #include "messages/ImageSet.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "singletons/WindowManager.hpp"
+
+#include <QCoreApplication>
+#include <QPointer>
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -62,8 +67,12 @@ int priorityForBadge(const QString &badgeName)
 
 void ChatsenBadges::initialize()
 {
-    QTimer::singleShot(3500, [this] {
-        this->load();
+    auto *app = tryGetApp();
+    if (!app || app->isTest() || isAppAboutToQuit())
+        return;
+    QTimer::singleShot(3500, app->getWindows(), [] {
+        if (!isAppAboutToQuit())
+            getApp()->getChatsenBadges()->load();
     });
 }
 
@@ -85,7 +94,9 @@ void ChatsenBadges::load()
         u"https://raw.githubusercontent.com/chatsen/resources/master/assets/data.json"_s)
         .concurrent()
         .timeout(10000)
-        .onSuccess([this](const NetworkResult &result) {
+        .onSuccess([owner = QPointer<WindowManager>(getApp()->getWindows())](const NetworkResult &result) {
+            if (isAppAboutToQuit())
+                return;
             const auto root = result.parseJson();
 
             // Passo 1: montar catálogo nome → EmotePtr
@@ -165,11 +176,17 @@ void ChatsenBadges::load()
 
             const auto count = map.size();
 
-            {
-                std::unique_lock lock(this->mutex_);
-                this->badgeMap_ = std::move(map);
-            }
-            notifyGlobalChatBadgesChanged();
+            QMetaObject::invokeMethod(QCoreApplication::instance(),
+                [owner, badges = std::move(map)]() mutable {
+                    if (!owner || isAppAboutToQuit())
+                        return;
+                    auto *provider = getApp()->getChatsenBadges();
+                    {
+                        std::unique_lock lock(provider->mutex_);
+                        provider->badgeMap_.swap(badges);
+                    }
+                    notifyGlobalChatBadgesChanged();
+                }, Qt::QueuedConnection);
 
             qCDebug(chatterinoApp)
                 << "[Chatsen] Loaded badges for" << count << "users";

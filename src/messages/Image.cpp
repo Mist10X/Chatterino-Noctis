@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "messages/Image.hpp"
+#include "messages/layouts/PendingLayoutImages.hpp"
 
 #include "Application.hpp"
 #include "common/Common.hpp"
@@ -82,11 +83,14 @@ void queueImageLayout()
     static bool queued = false;
     if (queued || isAppAboutToQuit()) return;
     queued = true;
-    QMetaObject::invokeMethod(qApp, [] {
+    QTimer::singleShot(16, Qt::PreciseTimer, qApp, [] {
         queued = false;
+        PendingLayoutImages::advance();
         if (auto *app = tryGetApp())
-            app->getWindows()->forceLayoutChannelViews();
-    }, Qt::QueuedConnection);
+        {
+            app->getWindows()->layoutChannelViews();
+        }
+    });
 }
 
 std::pair<QSize, bool> limitedAutoScaleSize(
@@ -668,7 +672,12 @@ std::optional<QPixmap> Image::pixmapOrLoad() const
 
     this->load();
 
-    return this->frames_->current();
+    auto frame = this->frames_->current();
+    if (!frame)
+    {
+        PendingLayoutImages::watch(*this);
+    }
+    return frame;
 }
 
 void Image::load() const
@@ -754,6 +763,7 @@ int Image::width() const
         return static_cast<int>(size->width() * this->scale_);
     }
 
+    PendingLayoutImages::watch(*this, this->expectedSize_.toSizeF() * this->scale_);
     return static_cast<int>(this->expectedSize_.width() * this->scale_);
 }
 
@@ -771,6 +781,7 @@ int Image::height() const
         return static_cast<int>(size->height() * this->scale_);
     }
 
+    PendingLayoutImages::watch(*this, this->expectedSize_.toSizeF() * this->scale_);
     return static_cast<int>(this->expectedSize_.height() * this->scale_);
 }
 
@@ -788,7 +799,9 @@ QSizeF Image::size() const
         return size->toSizeF() * this->scale_;
     }
 
-    return this->expectedSize_.toSizeF() * this->scale_;
+    const auto expected = this->expectedSize_.toSizeF() * this->scale_;
+    PendingLayoutImages::watch(*this, expected);
+    return expected;
 }
 
 void Image::actuallyLoad(bool refreshCache)

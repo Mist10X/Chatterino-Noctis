@@ -12,6 +12,7 @@
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
 #include "messages/layouts/AnimationRegions.hpp"
+#include "messages/layouts/PendingLayoutImages.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "messages/Message.hpp"
@@ -234,6 +235,41 @@ TEST(AnimationRegions, PartialPaintKeepsTheUnpaintedDeadlines)
     EXPECT_EQ(pending.advance(), QRegion(slow.intersected(view)) + fast);
     pending.beginPaint(view, view);
     EXPECT_TRUE(pending.advance().isEmpty());
+}
+
+TEST(MessageLayout, PendingImagesInvalidateOnlyTheirConsumer)
+{
+    MockApplication app;
+    using Pending = PendingLayoutImages;
+    Pending::Slot sameSize;
+    Pending::Slot changedSize;
+    Pending::Slot untouched;
+    const auto first = Image::fromUrl(Url{"fixture:/first"}, 1, {16, 16});
+    const auto second = Image::fromUrl(Url{"fixture:/second"}, 1, {16, 16});
+    {
+        const auto collecting = Pending::collect(sameSize);
+        EXPECT_EQ(first->size(), QSizeF(16, 16));
+    }
+    {
+        const auto collecting = Pending::collect(changedSize);
+        EXPECT_EQ(second->size(), QSizeF(16, 16));
+    }
+    const auto generation = app.getWindows()->getGeneration();
+    QPixmap frame(16, 16);
+    frame.fill(Qt::red);
+    detail::assignFrames(first, {{frame, 40}});
+    QCoreApplication::processEvents();
+    Pending::advance();
+    EXPECT_EQ(Pending::take(sameSize), Pending::Change::Pixels);
+    EXPECT_EQ(Pending::take(changedSize), Pending::Change::None);
+    EXPECT_EQ(Pending::take(untouched), Pending::Change::None);
+    EXPECT_FALSE(sameSize);
+    detail::assignFrames(second, {{frame.scaled(32, 32), 40}});
+    QCoreApplication::processEvents();
+    Pending::advance();
+    EXPECT_EQ(Pending::take(changedSize), Pending::Change::Layout);
+    EXPECT_FALSE(changedSize);
+    EXPECT_EQ(app.getWindows()->getGeneration(), generation);
 }
 
 TEST(AnimationRegions, OverlapAndResizeDoNotLoseOrRetainPixels)

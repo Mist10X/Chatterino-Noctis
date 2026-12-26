@@ -809,7 +809,7 @@ void SettingsDialog::themeChangedEvent()
     BaseWindow::themeChangedEvent();
     const bool light = this->theme->isLightTheme();
     auto colors = usercardChrome::palette(light);
-    if (!light)
+    if (!light && !surfaces::custom)
     {
         colors.messages = "#101012";
         colors.profile = "#131315";

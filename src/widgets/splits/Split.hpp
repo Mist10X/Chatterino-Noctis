@@ -205,6 +205,7 @@ private:
 
     void updateBannerVisibility();
     void updateStreamEndNotice();
+    void setSplitOverlayVisible(bool visible);
     void updateMpsOverlayAnchor();
     void noteBannerStateChanged(TwitchChannel *channel, int bannerId);
 
@@ -242,7 +243,7 @@ private:
     PollBanner *const pollBanner_;
     ChannelView *const view_;
     SplitInput *const input_;
-    SplitOverlay *const overlay_;
+    SplitOverlay *overlay_ = nullptr;
     /// Raid / mass-gift cards in the chat's top-right corner.
     CornerBannerStack *cornerBanners_ = nullptr;
     QWidget *streamEndNotice_ = nullptr;

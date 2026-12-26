@@ -215,7 +215,6 @@ Split::Split(QWidget *parent)
     , view_(new ChannelView(this, this, ChannelView::Context::None,
                             getSettings()->scrollbackSplitLimit))
     , input_(new SplitInput(this))
-    , overlay_(new SplitOverlay(this))
 {
     this->setMouseTracking(true);
     this->cornerBanners_ = new CornerBannerStack(this->view_);
@@ -339,8 +338,6 @@ Split::Split(QWidget *parent)
         this->signalHolder_);
 
     this->header_->updateIcons();
-    this->overlay_->hide();
-
     this->mpsOverlay_ = new SplitMpsOverlay(this);
     this->mpsOverlay_->setGeometry(this->rect());
     this->updateMpsOverlayAnchor();
@@ -389,11 +386,11 @@ Split::Split(QWidget *parent)
              SHOW_SPLIT_OVERLAY_MODIFIERS /*|| status == showAddSplitRegions*/) &&
             this->isMouseOver_)
         {
-            this->overlay_->show();
+            this->setSplitOverlayVisible(true);
         }
         else
         {
-            this->overlay_->hide();
+            this->setSplitOverlayVisible(false);
         }
 
         if (getSettings()->pauseChatModifier.getEnum() != Qt::NoModifier &&
@@ -2705,7 +2702,10 @@ void Split::resizeEvent(QResizeEvent *event)
 
     BaseWidget::resizeEvent(event);
 
-    this->overlay_->setGeometry(this->rect());
+    if (this->overlay_)
+    {
+        this->overlay_->setGeometry(this->rect());
+    }
     if (this->mpsOverlay_)
     {
         this->mpsOverlay_->setGeometry(this->rect());
@@ -2738,6 +2738,20 @@ bool Split::eventFilter(QObject *watched, QEvent *event)
     return BaseWidget::eventFilter(watched, event);
 }
 
+void Split::setSplitOverlayVisible(bool visible)
+{
+    // Do not build drag/drop controls on every restored tab.
+    if (!this->overlay_ && visible)
+    {
+        this->overlay_ = new SplitOverlay(this);
+        this->overlay_->setGeometry(this->rect());
+    }
+    if (this->overlay_)
+    {
+        this->overlay_->setVisible(visible);
+    }
+}
+
 void Split::updateMpsOverlayAnchor()
 {
     if (!this->mpsOverlay_)
@@ -2756,7 +2770,7 @@ void Split::enterEvent(QEnterEvent * /*event*/)
     if (modifierStatus ==
         SHOW_SPLIT_OVERLAY_MODIFIERS /*|| modifierStatus == showAddSplitRegions*/)
     {
-        this->overlay_->show();
+        this->setSplitOverlayVisible(true);
     }
 
     this->actionRequested.invoke(Action::ResetMouseStatus);
@@ -2768,7 +2782,7 @@ void Split::leaveEvent(QEvent *event)
 
     this->isMouseOver_ = false;
 
-    this->overlay_->hide();
+    this->setSplitOverlayVisible(false);
 
     this->handleModifiers(QGuiApplication::queryKeyboardModifiers());
 }

@@ -452,6 +452,16 @@ TEST(PublicBanHistory, AcceptsOnlyBoundedChronologicalRowsForTheRequestedUser)
     const auto both = decode(response({pair}));
     ASSERT_TRUE(both);
     EXPECT_EQ(both->rows[0].lastMessage, QStringLiteral("• Earlier\n• Last chat message"));
+    auto triple = pair;
+    triple.insert("third_message", "Oldest");
+    const auto all = decode(response({triple}));
+    ASSERT_TRUE(all);
+    EXPECT_EQ(all->rows[0].lastMessage, QStringLiteral("• Oldest\n• Earlier\n• Last chat message"));
+    triple.insert("third_message", QString(501, u'a'));
+    EXPECT_FALSE(decode(response({triple})));
+    triple.remove("previous_message");
+    triple.insert("third_message", "Orphan");
+    EXPECT_FALSE(decode(response({triple})));
     auto held = current;
     held.insert("previous_message", "hidden");
     EXPECT_FALSE(decode(response({held})));
@@ -500,6 +510,7 @@ TEST(PublicBanHistory, VersionTwoOptInKeepsTheLegacyBodyAndUsesTheExistingTransp
         QUrl("https://fixture.invalid/client/ban-history"), 12000);
     EXPECT_EQ(request.rawHeader("X-Noctis-Ban-History"), "2");
     EXPECT_EQ(request.rawHeader("X-Noctis-Ban-Context"), "2");
+    EXPECT_EQ(request.rawHeader("X-Noctis-Ban-Third"), "1");
     EXPECT_EQ(request.header(QNetworkRequest::ContentTypeHeader).toString(), "application/json");
     EXPECT_EQ(request.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(),
               QNetworkRequest::ManualRedirectPolicy);

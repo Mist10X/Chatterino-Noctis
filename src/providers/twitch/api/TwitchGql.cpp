@@ -2234,6 +2234,13 @@ void TwitchGql::unfollowUser(
 std::optional<GqlUsercardMessagePage> TwitchGql::parseUsercardMessagePage(
     const QJsonValue &response, const QString &senderId, const QString &cursor)
 {
+    return parseSenderHistoryPage(response, senderId, cursor, false);
+}
+
+std::optional<GqlUsercardMessagePage> TwitchGql::parseSenderHistoryPage(
+    const QJsonValue &response, const QString &senderId, const QString &cursor,
+    bool appeal)
+{
     if (senderId.isEmpty() || !extractFirstGqlErrorMessage(response).isEmpty())
         return std::nullopt;
     const auto messages = payloadDataObject(response).value("viewerCardModLogs")
@@ -2282,14 +2289,16 @@ std::optional<GqlUsercardMessagePage> TwitchGql::parseUsercardMessagePage(
         message.senderColor = sender.value("chatColor").toString();
         if ((!message.senderId.isEmpty() && message.senderId != senderId) ||
             message.id.isEmpty() ||
-            message.senderLogin.isEmpty() ||
+            (message.senderLogin.isEmpty() && !(appeal && message.senderId == senderId)) ||
             !parseGqlDateTime(node.value("sentAt")).isValid())
             return std::nullopt; // do not silently advance beyond an invalid page
         // The persisted operation is scoped to the requested sender ID.
         // An omitted ID is permissible; an explicit mismatch never is.
         if (message.senderId.isEmpty())
             message.senderId = senderId;
-        if (message.text.isEmpty())
+        // Do not silently substitute an older line when Twitch hides deleted text.
+        // Regular card history and pinning still require an actual message.
+        if (message.text.isEmpty() && !(appeal && message.isDeleted))
         {
             if (message.isDeleted)
                 continue; // Twitch may omit deleted content
@@ -2377,14 +2386,14 @@ void TwitchGql::getUsercardMessagesBySender(
     std::function<void(const QString &)> failureCallback)
 {
     getAppealMessages(channelId, senderId, cursor, oauthToken, caller,
-                      std::move(successCallback), std::move(failureCallback), true);
+                      std::move(successCallback), std::move(failureCallback), true, false);
 }
 
 void TwitchGql::getAppealMessages(
     const QString &channelId, const QString &senderId, const QString &cursor,
     const QString &oauthToken, const QObject *caller,
     std::function<void(GqlUsercardMessagePage)> successCallback,
-    std::function<void(const QString &)> failureCallback, bool tv)
+    std::function<void(const QString &)> failureCallback, bool tv, bool appeal)
 {
     QJsonObject variables;
     variables.insert("channelID", channelId);
@@ -2400,7 +2409,7 @@ void TwitchGql::getAppealMessages(
         : makePersistedGqlRequest(operation, hash, variables, oauthToken))
         .caller(caller)
         .onSuccess(
-            [successCallback, failureCallback, senderId, cursor](const NetworkResult &result) {
+            [successCallback, failureCallback, senderId, cursor, appeal](const NetworkResult &result) {
                 const auto root = result.parseJsonValue();
                 if (root.isUndefined() || root.isNull())
                 {
@@ -2415,7 +2424,7 @@ void TwitchGql::getAppealMessages(
                     return;
                 }
 
-                auto page = parseUsercardMessagePage(root, senderId, cursor);
+                auto page = parseSenderHistoryPage(root, senderId, cursor, appeal);
                 if (!page)
                 {
                     failureCallback("Twitch moderation history is unavailable or incomplete");

@@ -6,8 +6,58 @@
 #include "common/network/NetworkResult.hpp"
 
 #include "Test.hpp"
+#include "providers/seventv/SeventvSnapshotStatus.hpp"
+#include <QJsonArray>
+#include "widgets/helper/PublicBanBatchQueue.hpp"
 
 using namespace chatterino;
+
+TEST(SeventvSnapshot, DistinguishesEmptyMissingAndMisdirectedData)
+{
+    using namespace seventv;
+    QJsonObject json{{"id", "31"}};
+    EXPECT_EQ(classifySnapshot({}, "31"), ChannelSnapshot::Incomplete);
+    EXPECT_EQ(classifySnapshot(json, "31"), ChannelSnapshot::Incomplete);
+    json.insert("emote_set", QJsonValue::Null);
+    EXPECT_EQ(classifySnapshot(json, "31"), ChannelSnapshot::NoSet);
+    EXPECT_EQ(classifySnapshot(json, "32"), ChannelSnapshot::Incomplete);
+    json.insert("emote_set", QJsonObject{{"id", "4"}});
+    EXPECT_EQ(classifySnapshot(json, "31"), ChannelSnapshot::Incomplete);
+    json.insert("emote_set", QJsonObject{{"emotes", "broken"}});
+    EXPECT_EQ(classifySnapshot(json, "31"), ChannelSnapshot::Incomplete);
+    json.insert("emote_set", QJsonObject{{"emotes", QJsonArray{}}});
+    EXPECT_EQ(classifySnapshot(json, "31"), ChannelSnapshot::Complete);
+    EXPECT_EQ(classifySnapshot(json, "32"), ChannelSnapshot::Incomplete);
+}
+
+TEST(PublicBanBatchQueue, RecoverPerAuthorWithoutBlockingOtherTabs)
+{
+    PublicBanBatchQueue queue;
+    const QList<VisibleBanAuthor> rows{{"12", 8}, {"13", 7}, {"12", 5}};
+    queue.defer("12", 0);
+    EXPECT_EQ(queue.take(rows, 1, 1), QStringList{"13"});
+    EXPECT_EQ(queue.take(rows, 4000, 1), QStringList{"12"});
+    queue.defer("12", 4000);
+    EXPECT_EQ(queue.take(rows, 11999, 1), QStringList{"13"});
+    queue.resolved("12");
+    EXPECT_EQ(queue.take(rows, 11999, 1), QStringList{"12"});
+    queue.defer("12", 12000);
+    queue.resetRetries();
+    EXPECT_EQ(queue.take(rows, 12001, 1), QStringList{"12"});
+}
+
+TEST(PublicBanBatchQueue, NoChargeForDeferredAuthorsAndNoQuotaReset)
+{
+    PublicBanBatchQueue queue;
+    queue.defer("1", 0);
+    for (int i = 0; i < 50; ++i)
+        EXPECT_TRUE(queue.take({{"1", 5}}, 0, 1).empty());
+    for (int i = 0; i < 32; ++i)
+        EXPECT_EQ(queue.take({{"2", 5}}, 0, 1), QStringList{"2"});
+    queue.resetRetries();
+    EXPECT_TRUE(queue.take({{"1", 5}}, 0, 1).empty());
+    EXPECT_EQ(queue.take({{"1", 5}}, 1670, 1), QStringList{"1"});
+}
 
 using Error = NetworkResult::NetworkError;
 

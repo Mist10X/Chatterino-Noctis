@@ -12,6 +12,7 @@
 #include "controllers/hotkeys/HotkeyController.hpp"
 #include "messages/Message.hpp"
 #include "messages/MessageThread.hpp"
+#include "messages/ReplyThreadHistory.hpp"
 #include "providers/kick/KickAccount.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
@@ -299,6 +300,7 @@ void ReplyThreadPopup::setThread(std::shared_ptr<MessageThread> thread,
                                  std::weak_ptr<Channel> channel)
 {
     this->thread_ = std::move(thread);
+    this->channel_ = channel.lock();
     this->ui_.replyInput->setReply(this->thread_->root(), std::move(channel));
     this->addMessagesFromThread();
     this->updateInputUI();
@@ -330,7 +332,7 @@ void ReplyThreadPopup::addMessagesFromThread()
         return;
     }
 
-    const auto &sourceChannel = this->split_->getChannel();
+    const auto sourceChannel = this->channel_ ? this->channel_ : this->split_->getChannel();
     this->setWindowTitle(TEXT_TITLE.arg(this->thread_->root()->loginName,
                                         sourceChannel->getName()));
 
@@ -345,23 +347,14 @@ void ReplyThreadPopup::addMessagesFromThread()
             sourceChannel->getName(), Channel::Type::None);
     }
 
-    auto rootOverrideFlags =
-        std::optional<MessageFlags>(this->thread_->root()->flags);
-    rootOverrideFlags->set(MessageFlag::DoNotLog);
-
-    this->virtualChannel_->addMessage(
-        this->thread_->root(), MessageContext::Repost, rootOverrideFlags);
-    for (const auto &msgRef : this->thread_->replies())
-    {
-        if (auto msg = msgRef.lock())
-        {
-            auto overrideFlags = std::optional<MessageFlags>(msg->flags);
-            overrideFlags->set(MessageFlag::DoNotLog);
-
-            this->virtualChannel_->addMessage(msg, MessageContext::Repost,
-                                              overrideFlags);
-        }
-    }
+    const auto history = std::make_shared<ReplyThreadHistory>(*this->thread_);
+    const auto append = [this](const MessagePtr &msg) {
+        auto flags = msg->flags;
+        flags.set(MessageFlag::DoNotLog);
+        this->virtualChannel_->addMessage(msg, MessageContext::Repost, flags);
+    };
+    for (const auto &msg : history->initial(*this->thread_, sourceChannel->getMessageSnapshot()))
+        append(msg);
 
     this->ui_.threadView->setChannel(this->virtualChannel_);
     this->ui_.threadView->setSourceChannel(sourceChannel);
@@ -369,17 +362,9 @@ void ReplyThreadPopup::addMessagesFromThread()
     this->messageConnection_ =
         std::make_unique<pajlada::Signals::ScopedConnection>(
             sourceChannel->messageAppended.connect(
-                [this](MessagePtr &message, auto) {
-                    if (message->replyThread == this->thread_)
-                    {
-                        auto overrideFlags =
-                            std::optional<MessageFlags>(message->flags);
-                        overrideFlags->set(MessageFlag::DoNotLog);
-
-                        // same reply thread, add message
-                        this->virtualChannel_->addMessage(
-                            message, MessageContext::Repost, overrideFlags);
-                    }
+                [history, append](MessagePtr &message, auto) {
+                    for (const auto &msg : history->incoming(message))
+                        append(msg);
                 }));
 }
 

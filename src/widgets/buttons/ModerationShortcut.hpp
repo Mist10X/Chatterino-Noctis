@@ -47,12 +47,15 @@ protected:
         p.setFont(font());
         p.setRenderHint(QPainter::Antialiasing);
         const auto accent = QColor(theme->isLightTheme() ? "#146859" : "#86d9bd");
-        auto tint = accent;
-        tint.setAlpha(mouseOver() ? 46 : 20);
         const auto h = height();
-        p.setBrush(tint);
-        p.setPen(Qt::NoPen);
-        p.drawRoundedRect(QRectF(1, 2, width() - 2, h - 4), 5 * scale(), 5 * scale());
+        if (wide_)
+        {
+            auto tint = accent;
+            tint.setAlpha(mouseOver() ? 46 : 20);
+            p.setBrush(tint);
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRectF(1, 2, width() - 2, h - 4), 5 * scale(), 5 * scale());
+        }
         const auto side = std::min(h - 6., 16. * scale());
         const auto left = wide_ ? 7 * scale() : (width() - side) / 2.;
         p.save();

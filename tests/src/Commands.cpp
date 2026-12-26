@@ -23,6 +23,8 @@
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "common/ProfileDiskQueue.hpp"
+#include <QCoreApplication>
 #include "providers/twitch/TwitchMention.hpp"
 #include "singletons/Settings.hpp"
 #include "singletons/WindowManager.hpp"
@@ -1292,6 +1294,8 @@ TEST(Commands, ChannelBadgeCatalogSurvivesRestart)
     auto restored = std::make_shared<TwitchChannel>("badge_cache_fixture");
     TwitchChannelTestAccess::setRoomId(*restored, "912345678");
     restored->initialize(); // official catalog has not returned yet
+    ProfileDiskQueue::badges().flush();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
     for (const auto &version : {QStringLiteral("3"), QStringLiteral("6")})
     {
         auto cached = restored->twitchBadge("subscriber", version);
@@ -1299,6 +1303,23 @@ TEST(Commands, ChannelBadgeCatalogSurvivesRestart)
         EXPECT_EQ((*cached)->images.getImage1()->url().string,
                   QString("https://example.invalid/sub%1.png").arg(version));
     }
+    // A new refresh may supersede the network call before disk completion.
+    // History must survive without replacing the fresh version.
+    auto racing = std::make_shared<TwitchChannel>("badge_cache_fixture");
+    TwitchChannelTestAccess::setRoomId(*racing, "912345678");
+    EXPECT_CALL(helix, getChannelBadges(QString("912345678"), _, _))
+        .WillOnce([&](auto, auto success, auto) {
+            success(catalog("3", "https://example.invalid/new3.png"));
+        })
+        .WillOnce([](auto, auto, auto) {});
+    racing->initialize();
+    racing->initialize();
+    ProfileDiskQueue::badges().flush();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+    auto fresh = racing->twitchBadge("subscriber", "3");
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ((*fresh)->images.getImage1()->url().string, "https://example.invalid/new3.png");
+    EXPECT_TRUE(racing->twitchBadge("subscriber", "6"));
     TwitchChannelTestAccess::setRoomId(*restored, "912345679");
     EXPECT_FALSE(restored->twitchBadge("subscriber", "3"));
 }

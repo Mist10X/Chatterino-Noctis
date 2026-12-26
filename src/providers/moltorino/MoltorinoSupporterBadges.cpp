@@ -9,14 +9,11 @@
 #include "messages/Image.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
 #include "singletons/Paths.hpp"
-#include "util/PostToThread.hpp"
 
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
-#include <QSaveFile>
 #include <QSize>
 #include <QTimer>
 #include <QVariant>
@@ -291,17 +288,20 @@ void MoltorinoSupporterBadges::initialize()
     }
 
     this->initialized_ = true;
-    this->loadCache();
-    this->refreshNow();
+    // Finish loading the cache before validating a network version.
+    this->requestInFlight_ = true;
+    this->pendingRefresh_ = true;
+    this->pendingForce_ = true;
+    this->prepare(std::nullopt, std::nullopt);
 }
 
 void MoltorinoSupporterBadges::refreshNow()
 {
     if (!isGuiThread())
     {
-        postToThread([this] {
+        QMetaObject::invokeMethod(this, [this] {
             this->refreshNow();
-        });
+        }, Qt::QueuedConnection);
         return;
     }
 
@@ -312,9 +312,9 @@ void MoltorinoSupporterBadges::refreshPassive()
 {
     if (!isGuiThread())
     {
-        postToThread([this] {
+        QMetaObject::invokeMethod(this, [this] {
             this->refreshPassive();
-        });
+        }, Qt::QueuedConnection);
         return;
     }
 
@@ -325,9 +325,9 @@ void MoltorinoSupporterBadges::refreshIfNewer(int version)
 {
     if (!isGuiThread())
     {
-        postToThread([this, version] {
+        QMetaObject::invokeMethod(this, [this, version] {
             this->refreshIfNewer(version);
-        });
+        }, Qt::QueuedConnection);
         return;
     }
 
@@ -389,22 +389,12 @@ void MoltorinoSupporterBadges::refreshInternal(
         .timeout(5000)
         .caller(this)
         .onSuccess([this, minimumVersion](const NetworkResult &result) {
-            if (minimumVersion && *minimumVersion <= this->version_)
-            {
-                return;
-            }
-
-            if (this->applyPayload(result.getData(), false, minimumVersion))
-            {
-                this->saveCache(result.getData());
-            }
+            this->prepare(result.getData(), minimumVersion);
         })
-        .onError([](const NetworkResult &result) {
+        .onError([this](const NetworkResult &result) {
             qCWarning(chatterinoApp)
                 << "[Moltorino] Failed to load supporter badges:"
                 << result.formatError();
-        })
-        .finally([this] {
             this->finishRequest();
         })
         .execute();
@@ -431,75 +421,35 @@ void MoltorinoSupporterBadges::finishRequest()
     });
 }
 
-void MoltorinoSupporterBadges::loadCache()
+void MoltorinoSupporterBadges::prepare(std::optional<QByteArray> input,
+                                       std::optional<int> minimumVersion)
 {
-    QFile file(cachePath());
-    if (!file.open(QIODevice::ReadOnly))
-    {
-        return;
-    }
-
-    this->applyPayload(file.readAll(), true);
-}
-
-void MoltorinoSupporterBadges::saveCache(const QByteArray &payload) const
-{
-    QSaveFile file(cachePath());
-    if (!file.open(QIODevice::WriteOnly))
-    {
-        return;
-    }
-
-    file.write(payload);
-    file.commit();
-}
-
-bool MoltorinoSupporterBadges::applyPayload(const QByteArray &payload,
-                                            bool fromCache,
-                                            std::optional<int> minimumVersion)
-{
-    ParsedPayload parsed;
-    if (!parsePayload(payload, parsed))
-    {
-        if (!fromCache)
-        {
-            qCWarning(chatterinoApp)
-                << "[Moltorino] Ignoring malformed supporter badge payload.";
-        }
-        return false;
-    }
-
-    if (minimumVersion && parsed.version < *minimumVersion)
-    {
-        if (!fromCache)
-        {
-            qCWarning(chatterinoApp)
-                << "[Moltorino] Ignoring stale badge payload version"
-                << parsed.version << "while waiting for" << *minimumVersion;
-        }
-        return false;
-    }
-
-    if (parsed.version < this->version_)
-    {
-        return false;
-    }
-
-    {
-        std::unique_lock lock(this->mutex_);
-        this->version_ = parsed.version;
-        this->userBadges_ = std::move(parsed.userBadges);
-    }
-    notifyGlobalChatBadgesChanged();
-
-    qCDebug(chatterinoApp) << "[Moltorino] Loaded supporter badges:"
-                           << parsed.userBadges.size() << "users across"
-                           << parsed.categoryCount << "categories from"
-                           << parsed.assignmentCount << "assignments in"
-                           << (fromCache ? "cache" : "network") << "version"
-                           << this->version_;
-
-    return true;
+    const bool fromCache = !input;
+    this->cache_.prepare<ParsedPayload>(
+        this, cachePath(), MAX_PAYLOAD_BYTES, std::move(input), parsePayload,
+        [this, minimumVersion](ParsedPayload &parsed) {
+            if ((minimumVersion && parsed.version < *minimumVersion) ||
+                parsed.version < this->version_)
+            {
+                return false;
+            }
+            {
+                std::unique_lock lock(this->mutex_);
+                this->version_ = parsed.version;
+                this->userBadges_.swap(parsed.userBadges);
+            }
+            notifyGlobalChatBadgesChanged();
+            return true;
+        },
+        [this, fromCache, minimumVersion](bool success, bool) {
+            if (!fromCache && (!success ||
+                               (minimumVersion && this->version_ < *minimumVersion)))
+            {
+                qCWarning(chatterinoApp)
+                    << "[Moltorino] Ignoring malformed or stale badge payload.";
+            }
+            this->finishRequest();
+        });
 }
 
 }  // namespace chatterino

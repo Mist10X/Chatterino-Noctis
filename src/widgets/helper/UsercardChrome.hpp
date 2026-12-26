@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "common/NoctisSurfaces.hpp"
+
 #include <QColor>
 #include <QImage>
 #include <QPaintDevice>
@@ -38,13 +40,12 @@ inline int contentInset(float scale, int minimumEdge)
     return shadowInset(scale) + std::max(minimumEdge, corner);
 }
 
-struct Palette {
-    QString profile, messages, foreground, border, accent, cover, panel, muted,
-            disabled, scroll;
-};
+using Palette = surfaces::Colors;
 
 inline Palette palette(bool light)
 {
+    if (surfaces::custom)
+        return *surfaces::custom;
     if (light)
         return {"#f0f0f4", "#ffffff", "#292631", "#d7d3de", "#684aa0", "#e1d9ef",
                 "#ffffff", "#6b6577", "#99939f", "#c3b8d1"};
@@ -251,9 +252,19 @@ inline void paint(QPainter &painter, QRect widgetRect, float scale,
     // A restrained lighter upper edge and darker lower edge create depth
     // without tinting the contents or changing the chat's palette.
     QLinearGradient rim(body.topLeft(), body.bottomRight());
-    rim.setColorAt(0, QColor(light ? "#d9d5e2" : "#494453"));
-    rim.setColorAt(0.42, QColor(light ? "#ccc7d5" : "#3a3645"));
-    rim.setColorAt(1, QColor(light ? "#bfb9ca" : "#2c2936"));
+    if (surfaces::custom)
+    {
+        const QColor edge(colors.border);
+        rim.setColorAt(0, surfaces::mix(edge, QColor(colors.foreground), 0.12));
+        rim.setColorAt(0.42, edge);
+        rim.setColorAt(1, surfaces::mix(edge, QColor(colors.profile), 0.2));
+    }
+    else
+    {
+        rim.setColorAt(0, QColor(light ? "#d9d5e2" : "#494453"));
+        rim.setColorAt(0.42, QColor(light ? "#ccc7d5" : "#3a3645"));
+        rim.setColorAt(1, QColor(light ? "#bfb9ca" : "#2c2936"));
+    }
     painter.setPen(QPen(QBrush(rim), 1.0));
     const qreal strokeRadius = std::max(0.0, radius - 0.5);
     painter.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), strokeRadius,

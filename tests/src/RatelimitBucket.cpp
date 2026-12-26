@@ -4,6 +4,7 @@
 
 #include "util/RatelimitBucket.hpp"
 #include "providers/twitch/TwitchReadJoinLimiter.hpp"
+#include "providers/twitch/RecentJoinRefusals.hpp"
 
 #include "Test.hpp"
 
@@ -138,6 +139,126 @@ void observeJoinReply(TwitchReadJoinLimiter &limiter, const QByteArray &line)
 }
 
 }  // namespace
+
+TEST(TwitchReadJoinLimiter, HintsSurviveRestartButNeverBlockJoinOrMixAccounts)
+{
+    using namespace std::chrono_literals;
+    TwitchReadJoinLimiter limiter(18, 12500ms);
+    const TwitchReadJoinLimiter::TimePoint start{};
+    const auto id = QStringLiteral("uid:17");
+    limiter.bind(id);
+    limiter.enqueue("slow");
+    ASSERT_TRUE(limiter.takeNext(start));
+    const auto reply = [](const QByteArray &line) {
+        return std::unique_ptr<Communi::IrcMessage>(
+            Communi::IrcMessage::fromData(line, nullptr));
+    };
+    const auto msg = reply("@msg-id=msg_banned :tmi.twitch.tv NOTICE #slow :denied");
+    ASSERT_TRUE(msg);
+    RecentJoinRefusals hints;
+    ASSERT_TRUE(hints.record(id, limiter.observeReply(*msg, "me"), 100));
+    EXPECT_TRUE(limiter.observeReply(*msg, "me").isEmpty());
+    EXPECT_FALSE(hints.record("anonymous", "slow", 100));
+    EXPECT_FALSE(hints.save().contains("slow"));
+    RecentJoinRefusals next;
+    next.load(hints.save(), 101);
+    EXPECT_EQ(next.priority(id, "slow", true, 101), 0);
+    EXPECT_EQ(next.priority("uid:18", "slow", false, 101), 1);
+    EXPECT_EQ(next.priority(id, "slow", false, 101), 2);
+    EXPECT_EQ(next.priority(id, "slow", false, 100 + RecentJoinRefusals::ttl), 1);
+    TwitchReadJoinLimiter session(18, 12500ms);
+    session.bind(id);
+    session.enqueue("slow");
+    for (int i = 0; i < 18; ++i)
+        session.enqueue(QString::number(i));
+    session.prioritize([&](const auto &name) { return next.priority(id, name, false, 101); });
+    for (int i = 0; i < 18; ++i)
+    {
+        const auto item = session.takeNext(start);
+        ASSERT_TRUE(item);
+        EXPECT_EQ(item->channel, QString::number(i));
+    }
+    ASSERT_FALSE(session.takeNext(start + 12499ms));
+    EXPECT_EQ(session.takeNext(start + 12500ms), TwitchReadJoinLimiter::Attempt{"slow"});
+    EXPECT_TRUE(next.clear(id, "slow"));
+    EXPECT_EQ(next.priority(id, "slow", false, 102), 1);
+    limiter.enqueue("other");
+    ASSERT_TRUE(limiter.takeNext(start));
+    const auto transient = reply(":tmi.twitch.tv 471 me #other :full");
+    ASSERT_TRUE(transient);
+    EXPECT_TRUE(limiter.observeReply(*transient, "me").isEmpty());
+}
+
+TEST(TwitchReadJoinLimiter, ActiveTabWinsNextLegalBurstAtStartupAndOnSwitch)
+{
+    using namespace std::chrono_literals;
+    const TwitchReadJoinLimiter::TimePoint start{};
+    for (const int total : {1, 18, 19, 40})
+    {
+        TwitchReadJoinLimiter limiter(18, 12500ms);
+        limiter.bind("a");
+        for (int i = 0; i < total; ++i)
+            limiter.enqueue(QString::number(i));
+        const auto visible = QString::number(total - 1);
+        limiter.prioritize([&](const QString &name) {
+            if (name == visible) return 0;
+            return name == "0" ? 2 : 1;
+        });
+        const int sent = std::min(total, 18);
+        for (int i = 0; i < sent; ++i)
+        {
+            const auto attempt = limiter.takeNext(start);
+            ASSERT_TRUE(attempt);
+            EXPECT_EQ(attempt->channel, i == 0 ? visible : QString::number(i == total - 1 ? 0 : i));
+            limiter.noteSend(true);
+            observeJoinReply(limiter, ":me!me@me.tmi.twitch.tv JOIN #" +
+                                          attempt->channel.toUtf8());
+        }
+        EXPECT_EQ(limiter.stats().queued, total);
+        EXPECT_EQ(limiter.stats().sent, sent);
+        EXPECT_FALSE(limiter.hasUnanswered());
+        if (total <= sent)
+        {
+            EXPECT_FALSE(limiter.takeNext(start + 12500ms));
+            continue;
+        }
+        // With 19 rooms only the deprioritized room 0 is still waiting.
+        const auto switched = QString::number(total == 19 ? 0 : total - 2);
+        limiter.prioritize([&](const QString &name) { return name == switched ? 0 : 1; });
+        EXPECT_FALSE(limiter.takeNext(start + 12499ms));
+        EXPECT_EQ(limiter.takeNext(start + 12500ms), TwitchReadJoinLimiter::Attempt{switched});
+    }
+}
+
+TEST(TwitchReadJoinLimiter, CancelBeforeDispatchIsFreeButRefusalAndDenialCount)
+{
+    using namespace std::chrono_literals;
+    const TwitchReadJoinLimiter::TimePoint start{};
+    TwitchReadJoinLimiter limiter(2, 12500ms);
+    limiter.bind("a");
+    for (const auto *name : {"expired", "closed", "denied", "refused", "next"})
+        limiter.enqueue(name);
+    limiter.remove("closed");
+    const auto attempt = limiter.takeNext(start, [](const auto &job) {
+        return job.channel != "expired";
+    });
+    ASSERT_TRUE(attempt);
+    EXPECT_EQ(attempt->channel, "denied");
+    limiter.noteSend(true);
+    observeJoinReply(limiter, "@msg-id=msg_banned :tmi.twitch.tv NOTICE #denied :ban");
+    observeJoinReply(limiter, "@msg-id=msg_banned :tmi.twitch.tv NOTICE #denied :ban");
+    EXPECT_EQ(limiter.takeNext(start), TwitchReadJoinLimiter::Attempt{"refused"});
+    limiter.noteSend(false);
+    EXPECT_EQ(limiter.stats().sent, 1);
+    EXPECT_EQ(limiter.stats().denied, 1);
+    EXPECT_EQ(limiter.stats().refused, 1);
+    EXPECT_FALSE(limiter.takeNext(start));
+    limiter.bind("a");
+    limiter.enqueue("next");
+    EXPECT_EQ(limiter.stats().sent, 0);
+    EXPECT_FALSE(limiter.takeNext(start + 12499ms));
+    EXPECT_EQ(limiter.takeNext(start + 12500ms), TwitchReadJoinLimiter::Attempt{"next"});
+}
 
 TEST(TwitchReadJoinLimiter, LostRepliesRetryOnceAfterFreshChannels)
 {

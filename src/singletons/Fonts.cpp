@@ -26,13 +26,11 @@ const QString BUNDLED_FAMILY = QStringLiteral("Noctis Montserrat");
 /// The same font's earlier name; profiles that still use it are moved over.
 const QString OLD_BUNDLED_FAMILY = QStringLiteral("Archive Montserrat");
 
-// A portable profile can name this app-local family even when Windows has
-// never registered it. Keep the selected family/size/weight; make its bundled
-// faces available privately before resolving or caching any chat fonts.
-void ensureSelectedBundledFont(const QString &family)
+// Register the app-local family on every launch, even when another family
+// is selected. Otherwise the picker cannot offer a way back after restart.
+void ensureBundledFont()
 {
-    if (family.compare(BUNDLED_FAMILY, Qt::CaseInsensitive) != 0 ||
-        QFontDatabase::families().contains(BUNDLED_FAMILY, Qt::CaseInsensitive))
+    if (QFontDatabase::families().contains(BUNDLED_FAMILY, Qt::CaseInsensitive))
     {
         return;
     }
@@ -254,13 +252,11 @@ Fonts::Fonts(Settings &settings)
     {
         settings.chatFontFamily.setValue(BUNDLED_FAMILY);
     }
-    ensureSelectedBundledFont(settings.chatFontFamily.getValue());
+    ensureBundledFont();
     this->fontsByType_.resize(size_t(FontStyle::EndType));
 
     this->fontChangedListener.setCB([this, &settings] {
         assertInGuiThread();
-        ensureSelectedBundledFont(settings.chatFontFamily.getValue());
-
         for (auto &map : this->fontsByType_)
         {
             map.clear();

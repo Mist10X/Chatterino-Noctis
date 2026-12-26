@@ -8,6 +8,16 @@
 #include "widgets/helper/ChannelView.hpp"
 
 #include "mocks/BaseApplication.hpp"
+#include "controllers/accounts/AccountController.hpp"
+#include "providers/twitch/TwitchAccount.hpp"
+#include "widgets/helper/ChatBanVisibility.hpp"
+#include "controllers/hotkeys/HotkeyController.hpp"
+#include "widgets/helper/SearchPopup.hpp"
+#include <QLineEdit>
+#include <QPushButton>
+#include <QToolButton>
+#include <QStyleOptionButton>
+#include <QVBoxLayout>
 #include "mocks/TwitchIrcServer.hpp"
 #include "messages/MessageElement.hpp"
 #include "messages/MessageBuilder.hpp"
@@ -65,6 +75,12 @@ public:
         return &this->twitch;
     }
 
+    AccountController *getAccounts() override
+    {
+        return &this->accounts;
+    }
+
+    AccountController accounts;
     WindowManager windowManager;
     mock::MockTwitchIrcServer twitch;
 };
@@ -577,6 +593,181 @@ TEST(ChannelViewTest, ReadTwitchAlertsStayReadAcrossReplays)
     EXPECT_EQ(alerts, 3);
 }
 
+TEST(ChannelViewTest, UnreadChatExcludesHistoryOwnSystemAndDuplicateIds)
+{
+    MockApplication app;
+    app.accounts.twitch.accounts.append(
+        std::make_shared<TwitchAccount>("own_fixture", "", "", "930117"));
+    ChannelView view(nullptr);
+    auto channel = std::make_shared<Channel>(QStringLiteral("fixture"),
+                                             Channel::Type::Twitch);
+    auto append = [&](const QString &id, MessageFlags flags = {}, QString uid = "930118") {
+        MessageBuilder builder;
+        builder->flags = flags;
+        builder->channelName = channel->getName();
+        builder->loginName = "viewer";
+        builder->userID = uid;
+        builder->id = id;
+        channel->addMessage(builder.release(), MessageContext::Repost);
+    };
+    append("snapshot");
+    view.setChannel(channel);
+    QStringList seen;
+    pajlada::Signals::ScopedConnection connection =
+        view.tabHighlightRequested.connect([&](const TabHighlight &event) {
+            ASSERT_EQ(event.state, HighlightState::NewMessage);
+            ASSERT_NE(event.message, nullptr);
+            seen.append(event.message->id);
+        });
+    append("snapshot");
+    append("history", {MessageFlag::RecentMessage});
+    append("offline", {MessageFlag::DisconnectedMessage});
+    append("own", {}, "930117");
+    append("status", {MessageFlag::System});
+    append("silent", {MessageFlag::DoNotTriggerNotification});
+    append("live");
+    append("live");
+    append("another");
+    EXPECT_EQ(seen, QStringList({"live", "another"}));
+}
+
+TEST(ChannelViewTest, SearchFiltersFollowChatFontBeforeAndAfterExpansion)
+{
+    class SearchApplication final : public MockApplication
+    {
+    public:
+        HotkeyController *getHotkeys() override
+        {
+            return &this->hotkeys;
+        }
+        HotkeyController hotkeys;
+    } app;
+
+    SearchPopup search(nullptr);
+    auto *toggle = search.findChild<QPushButton *>("SearchFilters");
+    ASSERT_NE(toggle, nullptr);
+    search.setOverrideScale(1.25F);
+    const auto checkFont = [&](QWidget *control, FontStyle style) {
+        const auto expected = app.fonts.getFont(style, search.scale());
+        const auto actual = control->font();
+        EXPECT_EQ(actual.family(), expected.family());
+        EXPECT_EQ(actual.weight(), expected.weight());
+        EXPECT_EQ(actual.styleName(), expected.styleName());
+        EXPECT_EQ(actual.pixelSize(), expected.pixelSize());
+        EXPECT_EQ(actual.pointSizeF(), expected.pointSizeF());
+    };
+    checkFont(toggle, FontStyle::ChatMedium);
+    toggle->setChecked(true);
+    const auto groups = search.findChildren<QToolButton *>("SearchGroup");
+    const auto options = search.findChildren<QCheckBox *>();
+    const auto fields = search.findChildren<QLineEdit *>();
+    ASSERT_FALSE(groups.empty());
+    ASSERT_FALSE(options.empty());
+    ASSERT_GE(fields.size(), 2);
+    for (float scale : {1.25F, 1.5F, 1.0F})
+    {
+        search.setOverrideScale(scale);
+        checkFont(toggle, FontStyle::ChatMedium);
+        for (auto *group : groups)
+            checkFont(group, FontStyle::ChatMediumBold);
+        for (auto *box : options)
+            checkFont(box, FontStyle::ChatMedium);
+        for (auto *field : fields)
+            checkFont(field, FontStyle::ChatMedium);
+    }
+    app.settings.chatFontSize = 17;
+    checkFont(groups.front(), FontStyle::ChatMediumBold);
+    checkFont(options.front(), FontStyle::ChatMedium);
+    checkFont(toggle, FontStyle::ChatMedium);
+}
+
+TEST(ChannelViewTest, BanBadgeRowAlignsWithCardsAndUsesCompactFont)
+{
+    MockApplication app;
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ChatBanVisibility preferences(directory.filePath("visibility.ini"));
+    for (const auto margins : {QMargins(8, 6, 8, 0), QMargins(10, 4, 10, 8)})
+    {
+        QWidget host;
+        QVBoxLayout layout(&host);
+        layout.setContentsMargins(0, 0, 0, 0);
+        auto *row = preferences.createRow(&host, margins);
+        layout.addWidget(row);
+        auto *box = row->findChild<QCheckBox *>();
+        ASSERT_NE(box, nullptr);
+        preferences.bind(&host, "930118");
+        QFont compact("Noctis Montserrat");
+        compact.setPixelSize(13);
+        compact.setWeight(QFont::DemiBold);
+        box->setFont(compact);
+        host.setStyleSheet("QWidget { background: #14141b; }");
+        host.resize(362, row->sizeHint().height());
+        host.ensurePolished();
+        layout.activate();
+        row->layout()->activate();
+        EXPECT_EQ(box->x(), margins.left());
+        EXPECT_GE(box->y(), margins.top());
+        EXPECT_GE(row->height() - box->geometry().bottom() - 1, margins.bottom());
+        EXPECT_EQ(box->font().family(), compact.family());
+        EXPECT_EQ(box->font().weight(), compact.weight());
+        EXPECT_EQ(box->font().pixelSize(), compact.pixelSize());
+        QStyleOptionButton option;
+        option.initFrom(box);
+        option.text = box->text();
+        const auto indicator = box->style()->subElementRect(
+            QStyle::SE_CheckBoxIndicator, &option, box);
+        const auto text = box->style()->subElementRect(
+            QStyle::SE_CheckBoxContents, &option, box);
+        EXPECT_LE(qAbs(indicator.center().y() - text.center().y()), 1);
+        EXPECT_TRUE(box->rect().contains(indicator));
+        const auto output = qEnvironmentVariable("NOCTIS_BAN_ROW_PREVIEW_DIR");
+        if (!output.isEmpty())
+        {
+            box->setText(QStringLiteral("Скрыть значок банов в чате"));
+            for (const auto checked : {false, true})
+            {
+                box->setChecked(checked);
+                ASSERT_TRUE(row->grab().save(QDir(output).filePath(
+                    QStringLiteral("row-%1-%2.png").arg(margins.left()).arg(int(checked)))));
+            }
+        }
+        preferences.bind(&host, {});
+        EXPECT_TRUE(row->isHidden());
+    }
+}
+
+TEST(ChannelViewTest, BanBadgePreferenceTracksTwitchIdAndPersistsOnlyInProfile)
+{
+    MockApplication app;
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("visibility.ini");
+    ChatBanVisibility preferences(path);
+    QWidget card, pinned;
+    auto *row = preferences.createRow(&card, {8, 6, 8, 0});
+    auto *pinnedRow = preferences.createRow(&pinned, {10, 4, 10, 8});
+    auto *toggle = row->findChild<QCheckBox *>();
+    auto *other = pinnedRow->findChild<QCheckBox *>();
+    ASSERT_TRUE(toggle && other);
+    preferences.bind(&card, "930118");
+    preferences.bind(&pinned, "930118");
+    EXPECT_FALSE(toggle->isChecked());
+    toggle->click();
+    EXPECT_TRUE(other->isChecked());
+    EXPECT_TRUE(preferences.hidden("930118"));
+    EXPECT_FALSE(preferences.hidden("930119"));
+    EXPECT_TRUE(ChatBanVisibility(path).hidden("930118"));
+    EXPECT_FALSE(ChatBanVisibility(directory.filePath("other.ini")).hidden("930118"));
+    preferences.bind(&card, "930119");
+    EXPECT_FALSE(toggle->isChecked());
+    preferences.bind(&card, "kick:930118");
+    EXPECT_TRUE(row->isHidden());
+    EXPECT_FALSE(preferences.setHidden("login", true));
+    other->click();
+    EXPECT_FALSE(ChatBanVisibility(path).hidden("930118"));
+}
+
 TEST(ChannelViewTest, TabAlertsOnlyForLiveMessages)
 {
     MockApplication app;
@@ -885,6 +1076,40 @@ TEST(ChannelViewTest, TwitchUsercardMessageCountUsesOnlyAuthorizedConnectionData
     connection["__typename"] = "ViewerCardModLogsMessagesError";
     EXPECT_FALSE(TwitchGql::parseUsercardMessageCount(response(connection), "1001"));
     EXPECT_FALSE(TwitchGql::parseUsercardMessageCount(QJsonObject{}, "1001"));
+}
+
+TEST(ChannelViewTest, AppealContextUsesOnlyEarlierMessagesAndPreservesRedactions)
+{
+    struct Row { QDateTime time; };
+    const auto ban = QDateTime::fromSecsSinceEpoch(100);
+    const QVector<Row> rows{{ban.addSecs(-1)}, {ban.addMSecs(-1)}, {ban}, {ban.addSecs(1)}};
+    EXPECT_EQ(appealcontext::lastBefore(rows, ban), &rows.at(1));
+    EXPECT_EQ(appealcontext::lastBefore(rows, ban.addSecs(-2)), nullptr);
+    EXPECT_EQ(appealcontext::lastBefore(rows, {}), nullptr);
+    EXPECT_EQ(appealcontext::lastBefore(QVector<Row>{}, ban), nullptr);
+    QJsonObject deleted{{"__typename", "ViewerCardModLogsChatMessage"}, {"id", "removed"},
+        {"sender", QJsonObject{{"id", "42"}, {"login", "user"}}},
+        {"isDeleted", true}, {"sentAt", "2026-12-24T11:00:00Z"}};
+    const auto response = [&] {
+        QJsonObject messages{{"edges", QJsonArray{QJsonObject{{"node", deleted}}}},
+                             {"pageInfo", QJsonObject{{"hasNextPage", false}}}};
+        return QJsonObject{{"data", QJsonObject{{"viewerCardModLogs", QJsonObject{{"messages", messages}}}}}};
+    };
+    auto card = TwitchGql::parseUsercardMessagePage(response(), "42", {});
+    ASSERT_TRUE(card);
+    EXPECT_TRUE(card->messages.isEmpty());
+    auto page = TwitchGql::parseSenderHistoryPage(response(), "42", {}, true);
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->messages.size(), 1);
+    EXPECT_TRUE(page->messages.front().isDeleted);
+    EXPECT_TRUE(page->messages.front().text.isEmpty());
+    EXPECT_FALSE(TwitchGql::parseSenderHistoryPage(response(), "43", {}, true));
+    deleted["sender"] = QJsonObject{{"id", "42"}};
+    deleted["content"] = QJsonObject{{"text", "context"}};
+    page = TwitchGql::parseSenderHistoryPage(response(), "42", {}, true);
+    ASSERT_TRUE(page);
+    ASSERT_EQ(page->messages.size(), 1);
+    EXPECT_EQ(page->messages.front().text, "context");
 }
 
 TEST(ChannelViewTest, TwitchUsercardHistoryRejectsDeniedMalformedAndStalledPages)

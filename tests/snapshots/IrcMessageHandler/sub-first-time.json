@@ -91,9 +91,8 @@
             ],
             "externalBadges": [
             ],
-            "flags": "System|Highlighted|Collapsed|Subscription",
+            "flags": "System|Collapsed|Subscription",
             "frozen": false,
-            "highlightColor": "#64c466ff",
             "id": "fe390424-ab89-4c33-bb5a-53c6e5214b9f",
             "localizedName": "",
             "loginName": "byebyeheart",

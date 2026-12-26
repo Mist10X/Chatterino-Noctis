@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/irc/IrcConnection2.hpp"
+#include "providers/irc/IrcConnectionLog.hpp"
 #include "providers/irc/IrcHeartbeat.hpp"
 
 #include "Application.hpp"
@@ -14,9 +15,7 @@
 
 #include <QDateTime>
 #include <QDir>
-#include <QFile>
 #include <QHostAddress>
-#include <QMutex>
 #include <QSslCipher>
 #include <QSslSocket>
 
@@ -306,30 +305,13 @@ QString IrcConnection::lastError() const
 
 void IrcConnection::logEvent(const QString &text) const
 {
-    // Small rolling file inside the profile: what happened to the chat
-    // connection and why (no tokens, no messages).
-    static QMutex mutex;
     auto *app = tryGetApp();
-    if (app == nullptr)
-    {
+    if (!app || app->getPaths().messageLogDirectory.isEmpty())
         return;
-    }
-    QMutexLocker locker(&mutex);
-    const auto path =
-        QDir(app->getPaths().messageLogDirectory).filePath("connection.log");
-    QFile file(path);
-    if (file.size() > 1024 * 1024)
-    {
-        QFile::remove(path + ".old");
-        QFile::rename(path, path + ".old");
-    }
-    if (file.open(QIODevice::Append | QIODevice::Text))
-    {
-        file.write((QDateTime::currentDateTime().toString(
-                        "yyyy-MM-dd HH:mm:ss.zzz") +
-                    QStringLiteral(" [%1] ").arg(this->label_) + text + '\n')
-                       .toUtf8());
-    }
+    static irc::ConnectionLog log;
+    log.append(QDir(app->getPaths().messageLogDirectory).filePath("connection.log"),
+               (QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss.zzz") +
+                QStringLiteral(" [%1] ").arg(this->label_) + text + '\n').toUtf8());
 }
 
 void IrcConnection::open()

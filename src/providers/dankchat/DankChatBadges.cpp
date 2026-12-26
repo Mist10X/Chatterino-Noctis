@@ -4,6 +4,7 @@
 
 #include "providers/dankchat/DankChatBadges.hpp"
 
+#include "Application.hpp"
 #include "common/Literals.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
@@ -12,6 +13,10 @@
 #include "messages/Image.hpp"
 #include "messages/ImageSet.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "singletons/WindowManager.hpp"
+
+#include <QCoreApplication>
+#include <QPointer>
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -45,8 +50,12 @@ const QString DANKCHAT_FILTERED_TYPE = u"DankChat Top Supporter"_s;
 
 void DankChatBadges::initialize()
 {
-    QTimer::singleShot(3500, [this] {
-        this->load();
+    auto *app = tryGetApp();
+    if (!app || app->isTest() || isAppAboutToQuit())
+        return;
+    QTimer::singleShot(3500, app->getWindows(), [] {
+        if (!isAppAboutToQuit())
+            getApp()->getDankChatBadges()->load();
     });
 }
 
@@ -67,7 +76,9 @@ void DankChatBadges::load()
     NetworkRequest(u"https://flxrs.com/api/badges"_s)
         .concurrent()
         .timeout(10000)
-        .onSuccess([this](const NetworkResult &result) {
+        .onSuccess([owner = QPointer<WindowManager>(getApp()->getWindows())](const NetworkResult &result) {
+            if (isAppAboutToQuit())
+                return;
             const auto arr = result.parseJsonArray();
 
             std::unordered_map<QString, EmotePtr> typeToEmote;
@@ -131,11 +142,17 @@ void DankChatBadges::load()
 
             const auto count = map.size();
 
-            {
-                std::unique_lock lock(this->mutex_);
-                this->badgeMap_ = std::move(map);
-            }
-            notifyGlobalChatBadgesChanged();
+            QMetaObject::invokeMethod(QCoreApplication::instance(),
+                [owner, badges = std::move(map)]() mutable {
+                    if (!owner || isAppAboutToQuit())
+                        return;
+                    auto *provider = getApp()->getDankChatBadges();
+                    {
+                        std::unique_lock lock(provider->mutex_);
+                        provider->badgeMap_.swap(badges);
+                    }
+                    notifyGlobalChatBadgesChanged();
+                }, Qt::QueuedConnection);
 
             qCDebug(chatterinoApp)
                 << "[DankChat] Loaded badges for" << count << "users";

@@ -5,5 +5,5 @@
   "min_cooldown_seconds": 5,
   "min_channel_cooldown_seconds": 0,
   "max_rules": 100,
-  "engine": "matcher.lua"
+  "engine": "legacy-compatible-v1"
 }

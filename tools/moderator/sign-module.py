@@ -5,6 +5,7 @@ Requires Python 3 and an OpenSSL 3 executable on PATH.
 """
 import argparse
 import base64
+import hashlib
 import ctypes
 from ctypes import wintypes
 import datetime as dt
@@ -96,6 +97,22 @@ def access_fields(spec):
     return dict(fields, access_mode="open", revoked_twitch_ids=sorted(revoked))
 
 
+def select_engine(spec, previous):
+    """No executable source paths are accepted from the signing spec."""
+    if spec.get("engine") == "noctis-native-v1":
+        return "noctis-native-v1"
+    if spec.get("engine") != "legacy-compatible-v1":
+        raise ValueError("Unsupported policy engine")
+    envelope = json.loads(previous.read_text(encoding="utf-8"))
+    raw = base64.b64decode(envelope["payload"], validate=True)
+    source = json.loads(raw)["engine"]
+    if hashlib.sha256(source.encode("utf-8")).hexdigest() != (
+        "840f48481d27b38adfad7358c521fc49300177bcc6d9b432fa11e565f6be5f7f"
+    ):
+        raise ValueError("The published compatibility engine has changed")
+    return source
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init-key", action="store_true")
@@ -117,11 +134,8 @@ def main():
         parser.error("--spec and --output required")
     spec = json.loads(args.spec.read_text(encoding="utf-8"))
     access = access_fields(spec)
+    source = select_engine(spec, args.spec.resolve().parents[2] / "moderator" / "module.json")
     pem = dpapi(key_file.read_bytes(), False)
-    source_file = args.spec.parent / spec["engine"]
-    source = source_file.read_text(encoding="utf-8")
-    if len(source.encode("utf-8")) > 16384:
-        raise ValueError("engine too large")
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     payload = dict(schema=1, revision=spec["revision"], module_version=spec["module_version"],
                    issued_at=now.isoformat(), expires_at=(now+dt.timedelta(days=90)).isoformat(),

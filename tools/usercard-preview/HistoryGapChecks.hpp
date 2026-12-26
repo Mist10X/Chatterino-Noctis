@@ -4,7 +4,10 @@
 #include "OwnTimeoutChecks.hpp"
 #include "PublicLogsChecks.hpp"
 
+#include <QElapsedTimer>
 #include <QUrlQuery>
+
+#include <algorithm>
 
 namespace chatterino::preview {
 
@@ -35,10 +38,14 @@ inline bool checkHistoryGaps(
     QByteArray primary, secondary, raw;
     int primaryStatus = 200, secondaryStatus = 200;
     QList<QUrl> requests;
+    QElapsedTimer rateLimitClock;
+    QList<qint64> rateLimitTimes;
     responder = [&](const QUrl &url, QTcpSocket *socket) {
         if (!url.path().endsWith("/" + name))
             return false;
         requests.push_back(url);
+        if (rateLimitClock.isValid())
+            rateLimitTimes.push_back(rateLimitClock.elapsed());
         const bool first = url.path().startsWith("/recent/");
         const bool second = url.path().startsWith("/backup/");
         const auto &body = first ? primary : second ? secondary : raw;
@@ -51,7 +58,7 @@ inline bool checkHistoryGaps(
     };
     bool passed = true;
     auto check = [&](const QString &key, const QStringList &ids, int expectedRequests,
-                     bool scoped = false) {
+                     bool scoped = false, int timeoutMs = 7000) {
         requests.clear();
         auto room = std::make_shared<TwitchChannel>(name);
         ChannelView view(nullptr);
@@ -59,7 +66,7 @@ inline bool checkHistoryGaps(
         room->addSystemMessage("joined fixture");
         TwitchChannelTestAccess::loadStartupHistory(*room);
         const bool finished = publiclogchecks::waitUntil(
-            [&] { return !room->isLoadingRecentMessages(); }, 7000);
+            [&] { return !room->isLoadingRecentMessages(); }, timeoutMs);
         QStringList shown;
         bool historical = true;
         for (const auto &layout : view.getMessagesSnapshot())
@@ -162,8 +169,21 @@ inline bool checkHistoryGaps(
     secondaryStatus = 200;
     primaryStatus = 403;
     check("primaryRefusal", {}, 1);
+    // Without Retry-After the client retries this provider after 1, 2 and
+    // 4 seconds, then stops. Allow Qt coarse timers their early-fire margin.
     primaryStatus = 429;
-    check("primaryRateLimit", {}, 1);
+    rateLimitClock.start();
+    check("primaryRateLimit", {}, 4, false, 15000);
+    const bool backoff = rateLimitTimes.size() == 4 &&
+                         rateLimitTimes[1] - rateLimitTimes[0] >= 900 &&
+                         rateLimitTimes[2] - rateLimitTimes[1] >= 1800 &&
+                         rateLimitTimes[3] - rateLimitTimes[2] >= 3600;
+    const bool onlyPrimary = std::all_of(requests.cbegin(), requests.cend(), [](const QUrl &url) {
+        return url.path().startsWith("/recent/");
+    });
+    checks.insert("rateLimitBackoff", backoff);
+    checks.insert("rateLimitOnlyPrimary", onlyPrimary);
+    passed &= backoff && onlyPrimary;
     responder = {};
     qunsetenv("CHATTERINO2_RECENT_MESSAGES_RAW_URL");
     return passed;

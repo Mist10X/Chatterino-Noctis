@@ -95,9 +95,8 @@
             ],
             "externalBadges": [
             ],
-            "flags": "System|Highlighted|Collapsed|Subscription",
+            "flags": "System|Collapsed|Subscription",
             "frozen": false,
-            "highlightColor": "#64c466ff",
             "id": "327249bb-81bc-4f87-8b43-c05720a2dd64",
             "localizedName": "",
             "loginName": "foly__",

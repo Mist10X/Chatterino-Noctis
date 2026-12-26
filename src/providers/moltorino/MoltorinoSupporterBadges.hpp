@@ -1,6 +1,7 @@
 #pragma once
 
 #include "messages/Emote.hpp"
+#include "providers/BadgeCacheWork.hpp"
 
 #include <QByteArray>
 #include <QDateTime>
@@ -34,10 +35,8 @@ public:
 private:
     void refreshInternal(bool force, std::optional<int> minimumVersion);
     void finishRequest();
-    void loadCache();
-    void saveCache(const QByteArray &payload) const;
-    bool applyPayload(const QByteArray &payload, bool fromCache,
-                      std::optional<int> minimumVersion = std::nullopt);
+    void prepare(std::optional<QByteArray> input, std::optional<int> minimumVersion);
+    BadgeCacheWork cache_;
 
     mutable std::shared_mutex mutex_;
     std::unordered_map<QString, std::vector<MoltorinoSupporterBadge>>

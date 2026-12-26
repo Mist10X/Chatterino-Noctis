@@ -391,3 +391,47 @@ TEST(PublicLogCount, TwitchAggregateDoesNotDoubleCountOtherSources)
     count.clearTwitch();
     EXPECT_EQ(count.display(), "2");
 }
+
+#include "widgets/dialogs/UsercardHistoryWalk.hpp"
+
+TEST(PublicLogCount, UsercardWalkSkipsKnownPagesAndStopsAtNewRows)
+{
+    UsercardHistoryWalk walk;
+    walk.beginLogs(true);
+    for (int page = 0; page < 40; ++page)
+    {
+        ASSERT_TRUE(walk.continueLogs(false, true));
+    }
+    EXPECT_FALSE(walk.continueLogs(true, true));
+    EXPECT_FALSE(walk.continueLogs(false, false));
+    walk.beginLogs(false);
+    EXPECT_FALSE(walk.continueLogs(false, true));
+    walk.beginLogs(true);
+    for (int page = 1; page < UsercardHistoryWalk::LOG_PAGE_LIMIT; ++page)
+    {
+        EXPECT_TRUE(walk.continueLogs(false, true));
+    }
+    EXPECT_FALSE(walk.continueLogs(false, true));
+}
+
+TEST(PublicLogCount, UsercardWalkRejectsCyclesAndWrongDirection)
+{
+    UsercardHistoryWalk walk;
+    EXPECT_GT(walk.beginTwitch("first", true, false), 20);
+    ASSERT_TRUE(walk.advanceTwitch("second"));
+    EXPECT_FALSE(walk.advanceTwitch("first"));
+    EXPECT_FALSE(walk.advanceTwitch("second"));
+    EXPECT_FALSE(walk.advanceTwitch({}));
+    walk.knownIds.insert("seen");
+    EXPECT_EQ(walk.beginTwitch({}, false, false), 2);
+    EXPECT_TRUE(walk.knownIds.isEmpty());
+    EXPECT_TRUE(walk.advanceTwitch("first"));
+
+    const auto at = QDateTime::fromMSecsSinceEpoch(100000);
+    EXPECT_TRUE(UsercardHistoryWalk::isOlder(at, "b", at, "a", false));
+    EXPECT_TRUE(UsercardHistoryWalk::isOlder(at, "b", at.addSecs(-1), "x", false));
+    EXPECT_FALSE(UsercardHistoryWalk::isOlder(at, "b", at, "b", false));
+    EXPECT_FALSE(UsercardHistoryWalk::isOlder(at, "b", at.addSecs(1), "a", false));
+    EXPECT_FALSE(UsercardHistoryWalk::isOlder({}, {}, {}, "a", true));
+    EXPECT_FALSE(UsercardHistoryWalk::isOlder({}, {}, at, {}, true));
+}

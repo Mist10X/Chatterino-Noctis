@@ -5,6 +5,7 @@
 #include "providers/twitch/TwitchAccount.hpp"
 
 #include "providers/twitch/AutoReplyFollowage.hpp"
+#include "providers/twitch/eventsub/HeldQueue.hpp"
 
 #include "Application.hpp"
 #include "common/Channel.hpp"
@@ -287,14 +288,29 @@ const std::unordered_set<QString> &TwitchAccount::blockedUserLogins() const
     return this->ignoresUserLogins_;
 }
 
+namespace {
+void resolveChatHold(const QString &actor, const QString &msgID)
+{
+    // Clicks may originate in the aggregate AutoMod channel. Resolve only
+    // this moderator's pending copy of the exact Twitch message ID.
+    const auto id = QStringLiteral("automod_") + msgID;
+    for (const auto &key : heldqueue::feeds().keys())
+    {
+        if (key.second == actor && heldqueue::snapshot(key.first, actor).pending.contains(id))
+            heldqueue::resolve(key.first, actor, id);
+    }
+}
+}  // namespace
+
 void TwitchAccount::autoModAllow(const QString &msgID, ChannelPtr channel) const
 {
     getHelix()->manageAutoModMessages(
         this->getUserId(), msgID, "ALLOW",
-        [] {
-
-        },
-        [channel](auto error) {
+        [actor = this->getUserId(), msgID] { resolveChatHold(actor, msgID); },
+        [channel, actor = this->getUserId(), msgID](auto error) {
+            if (error == HelixAutoModMessageError::MessageAlreadyProcessed ||
+                error == HelixAutoModMessageError::MessageNotFound)
+                resolveChatHold(actor, msgID);
             QString errorMessage("Failed to allow AutoMod message - ");
 
             switch (error)
@@ -335,10 +351,11 @@ void TwitchAccount::autoModDeny(const QString &msgID, ChannelPtr channel) const
 {
     getHelix()->manageAutoModMessages(
         this->getUserId(), msgID, "DENY",
-        [] {
-
-        },
-        [channel](auto error) {
+        [actor = this->getUserId(), msgID] { resolveChatHold(actor, msgID); },
+        [channel, actor = this->getUserId(), msgID](auto error) {
+            if (error == HelixAutoModMessageError::MessageAlreadyProcessed ||
+                error == HelixAutoModMessageError::MessageNotFound)
+                resolveChatHold(actor, msgID);
             QString errorMessage("Failed to deny AutoMod message - ");
 
             switch (error)

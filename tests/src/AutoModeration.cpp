@@ -67,6 +67,7 @@ TEST(AutoModeration, SpamRetainsCompatibleSeriesAndIsolatesRooms)
     cfg.warning = "new";
     EXPECT_TRUE(previous.compatibleWith(cfg));
     EXPECT_EQ(hit("51/1", "f", 150000), SpamResult::Warn);
+    info.acceptWarning();
     EXPECT_EQ(info.count, 3);
     EXPECT_EQ(hit("51/1", "g", 150001), SpamResult::None);
     EXPECT_EQ(info.step, SpamStep::AlreadyWarned);
@@ -170,6 +171,7 @@ TEST(AutoModeration, SpamIgnoresOnlyLaughterAndKeepsConsecutiveSemantics)
         if (consecutive)
             EXPECT_EQ(hit("haha 67"), SpamResult::None);
         EXPECT_EQ(hit("haha 67"), SpamResult::Warn);
+        progress.acceptWarning();
         EXPECT_EQ(hit("haha 67"), SpamResult::Punish);
         EXPECT_EQ(hit(QStringLiteral("ахаха, текст")), SpamResult::None);
         EXPECT_EQ(hit(QStringLiteral("ахаха, текст")), SpamResult::Warn);
@@ -181,6 +183,29 @@ TEST(AutoModeration, SpamIgnoresOnlyLaughterAndKeepsConsecutiveSemantics)
     EXPECT_TRUE(match(c, "HAHA", {})); // An explicit moderation rule still takes priority.
 }
 
+TEST(AutoModeration, SpamWarningRequiresAcceptedSendForSameSeries)
+{
+    SpamDetector detector;
+    AntiSpamConfig cfg;
+    cfg.warn = cfg.punish = true;
+    cfg.warnAt = 2;
+    cfg.punishAt = 3;
+    SpamProgress first, second;
+    EXPECT_EQ(detector.observe(cfg, "1/2", "a", "echo", 1, &first), SpamResult::None);
+    EXPECT_EQ(detector.observe(cfg, "1/3", "b", "echo", 1, &second), SpamResult::None);
+    EXPECT_EQ(detector.observe(cfg, "1/2", "c", "echo", 2, &first), SpamResult::Warn);
+    EXPECT_EQ(detector.observe(cfg, "1/3", "d", "echo", 2, &second), SpamResult::Warn);
+    first.acceptWarning(); // the other warning hit the channel cooldown
+    EXPECT_EQ(detector.observe(cfg, "1/2", "e", "echo", 3), SpamResult::Punish);
+    EXPECT_EQ(detector.observe(cfg, "1/3", "f", "echo", 3, &second), SpamResult::Warn);
+    EXPECT_EQ(detector.observe(cfg, "1/3", "g", "different", 4), SpamResult::None);
+    second.acceptWarning(); // late acknowledgment must not arm a new series
+    EXPECT_EQ(detector.observe(cfg, "1/3", "h", "different", 5, &second), SpamResult::Warn);
+    EXPECT_EQ(detector.observe(cfg, "1/3", "i", "different", 6, &second), SpamResult::Warn);
+    second.acceptWarning();
+    EXPECT_EQ(detector.observe(cfg, "1/3", "j", "different", 7), SpamResult::Punish);
+}
+
 TEST(AutoModeration, SpamWindowsCountFreshUniqueMessagesPerAuthorAndRoom)
 {
     SpamDetector detector;
@@ -188,7 +213,11 @@ TEST(AutoModeration, SpamWindowsCountFreshUniqueMessagesPerAuthorAndRoom)
     cfg.warn = cfg.punish = true;
     auto hit = [&](const QString &event, const QString &text, qint64 at,
                    const QString &key = "1/2") {
-        return detector.observe(cfg, key, event, text, at);
+        SpamProgress progress;
+        const auto result = detector.observe(cfg, key, event, text, at, &progress);
+        if (result == SpamResult::Warn)
+            progress.acceptWarning();
+        return result;
     };
     EXPECT_EQ(hit("a", "One  TWO", 1), SpamResult::None);
     EXPECT_EQ(hit("a", "one two", 1), SpamResult::None);
@@ -510,6 +539,38 @@ TEST(AutoModeration, RoleRosterMustBeCompleteAndAgreeWithCurrentModerator)
     EXPECT_EQ(checkRoleSnapshot(mods,QJsonArray{QJsonObject{{"login","missing_id"}}},
                                "100","200","400","ordinary"),RoleSnapshot::Unknown);
     EXPECT_EQ(checkRoleSnapshot(mods,mods,"100","200","400","ordinary"),RoleSnapshot::Unknown);
+}
+
+TEST(AutoModeration, CachedWordsRespectUnicodeBoundaries)
+{
+    EXPECT_FALSE(containsWholePhrase(QStringLiteral("a𐐀x"), "x"));
+    EXPECT_FALSE(containsWholePhrase(QStringLiteral("x\u0301"), "x"));
+    EXPECT_FALSE(containsWholePhrase("a_x", "x"));
+    EXPECT_TRUE(containsWholePhrase("x_ x", "x"));
+    EXPECT_TRUE(containsWholePhrase(QStringLiteral("🤖x!"), "x"));
+}
+
+TEST(AutoModeration, BatchReservationAndCompletionSurviveRestartInOrder)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath("account.json");
+    ActionHistory history;
+    ActionLog file(path);
+    ASSERT_TRUE(file.load({}, history));
+    QJsonObject a{{"id", "1"}, {"at", 1000000}, {"status", "Pending action"}};
+    QJsonObject b{{"id", "2"}, {"at", 1000010}, {"status", "Pending action"}};
+    ASSERT_TRUE(file.writeBatch({a, b}));
+    a.insert("status", "Action confirmed");
+    b.insert("status", "Skipped");
+    ASSERT_TRUE(file.writeBatch({b, a}));
+    ActionLog restart(path);
+    ASSERT_TRUE(restart.load({}, history));
+    EXPECT_EQ(history.entries.value("1"), a);
+    EXPECT_EQ(history.entries.value("2"), b);
+    ASSERT_TRUE(QFile::remove(path + ".events"));
+    EXPECT_FALSE(restart.writeBatch({a, b}));
+    EXPECT_FALSE(restart.write(a));
 }
 
 TEST(AutoModeration, FullLegacyJournalRollsAndNeverReplaysReservations)

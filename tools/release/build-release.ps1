@@ -73,6 +73,19 @@ if ($engineInfo.OriginalFilename -ne $engineName -or $engineInfo.ProductVersion 
     $engineInfo.FileVersion -ne $Version -or $engineInfo.ProductName -ne $versionInfo.ProductName) {
     throw "Noctis Automation version mismatch. Expected $Version."
 }
+# The preflight lives alongside the closed implementation and never ships.
+$cachePath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($exePath))) 'CMakeCache.txt'
+$sdk = $env:NOCTIS_AUTOMATION_SOURCE
+if (Test-Path -LiteralPath $cachePath) {
+    $sdk = [regex]::Match((Get-Content $cachePath -Raw), '(?m)^NOCTIS_AUTOMATION_SOURCE:PATH=([^\r\n]+)').Groups[1].Value
+}
+if (-not $sdk) { throw 'Official packaging requires NOCTIS_AUTOMATION_SOURCE.' }
+$guard = Join-Path $sdk 'release/guard.py'
+if (-not (Test-Path -LiteralPath $guard -PathType Leaf)) { throw 'Missing private release preflight.' }
+function Invoke-AutomationPreflight([string] $Phase) {
+    & py -3 -B $guard $Phase $repo.Path $Out $Version
+    if ($LASTEXITCODE -ne 0) { throw "Automation preflight ($Phase) failed." }
+}
 # Old shortcuts and existing Run entries launch this forwarding executable.
 $launcher = Join-Path (Split-Path -LiteralPath $exePath) 'Leafyrino.exe'
 $launcherInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($launcher)
@@ -168,8 +181,11 @@ $bad = Get-ChildItem $staging -Recurse -File | Where-Object {
 if ($bad) { throw "Token-like text in: $($bad.FullName -join ', ')" }
 
 # 4. Installer.
-& $Iscc "/DAppVersion=$Version" "/DStagingDir=$staging" "/DOutputDir=$dist" (Join-Path $here 'ChatterinoNoctis.iss') | Out-Host
+Invoke-AutomationPreflight 'before'
+& $Iscc "/DAppVersion=$Version" "/DStagingDir=$staging" "/DOutputDir=$dist" (Join-Path $here 'ChatterinoNoctis.iss') | Tee-Object -Variable compilerLog | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+
+[IO.File]::WriteAllLines((Join-Path $Out 'iscc.log'), [string[]]$compilerLog, [Text.UTF8Encoding]::new($false))
 
 # 5. Portable zip: the same files in one folder.
 $portableName = "ChatterinoNoctis-$Version-portable"
@@ -187,4 +203,5 @@ $sums = Get-ChildItem $dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sor
     '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
 }
 [IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), $sums)
+Invoke-AutomationPreflight 'after'
 Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize | Out-Host

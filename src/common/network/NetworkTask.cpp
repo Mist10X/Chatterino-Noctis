@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "common/network/NetworkTask.hpp"
+#include "providers/seventv/SeventvSnapshotStatus.hpp"
 #include "common/network/RequestHints.hpp"
 #include "common/network/PublicContentPath.hpp"
 
@@ -247,9 +248,12 @@ void NetworkTask::run()
         this->publicDirectKey_ = noctis::DirectRouteCooldown::key(
             this->data_->request.url(),
             this->data_->request.attribute(noctis::BackgroundChatterAttribute).toBool());
-        this->publicDirectAttempt_ = !credential || publicDirectRoutes.shouldTry(
-            this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
-            this->publicDirectGeneration_);
+        const bool retrySnapshot = this->data_->request
+            .attribute(seventv::IncompleteSnapshotRetry).toBool();
+        this->publicDirectAttempt_ = !credential ||
+            (!retrySnapshot && publicDirectRoutes.shouldTry(
+                this->publicDirectKey_, QDateTime::currentMSecsSinceEpoch(),
+                this->publicDirectGeneration_));
         if (!this->publicDirectAttempt_)
             this->reply_ = this->createPublicRelayReply();
     }

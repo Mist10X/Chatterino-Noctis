@@ -945,6 +945,7 @@ void Application::stop()
     this->dankChatBadges.reset();
     this->chatsenBadges.reset();
     this->bluzyrinoBadges.reset();
+    this->moltorinoSupporterBadges.reset();
     this->jilChatBadges.reset();
     this->limerinoBadges.reset();
     this->badgeHQBadges.reset();

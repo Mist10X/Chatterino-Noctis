@@ -12,6 +12,7 @@
 #include "providers/twitch/TwitchChannel.hpp"
 #include "providers/twitch/TwitchIrcServer.hpp"
 #include "providers/twitch/TwitchReadJoinLimiter.hpp"
+#include "providers/twitch/RecentJoinRefusals.hpp"
 #include "singletons/Settings.hpp"
 #include "singletons/WindowManager.hpp"
 #include "util/QStringHash.hpp"  // IWYU pragma: keep
@@ -252,6 +253,7 @@ private:
     QString currentReadIdentity() const;
     bool isCurrentReadIdentity() const;
     void drainJoins();
+    void logJoinProgress();
     void confirmJoin(const QString &name);
 
     QObjectPtr<IrcConnection> connection = nullptr;
@@ -259,6 +261,8 @@ private:
     // Our rate limiting bucket for the Twitch join rate limits
     // https://dev.twitch.tv/docs/irc/guide#rate-limits
     TwitchReadJoinLimiter joinLimiter;
+    QStringSetting joinRefusalCache{"/twitch/irc/recentJoinOrder", ""};
+    RecentJoinRefusals joinRefusals;
     QTimer joinTimer;
     bool authenticatedRead = false;
     QSet<QString> joinedChannels;
@@ -344,7 +348,7 @@ bool TwitchReadConnectionPoolSingle::isCurrentReadIdentity() const
     return this->joinLimiter.belongsTo(this->currentReadIdentity());
 }
 
-void TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
+QString TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
                                          const QString &nick)
 {
     const auto command = message.command();
@@ -353,7 +357,7 @@ void TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
     {
         if (message.nick().compare(nick, Qt::CaseInsensitive) != 0)
         {
-            return;
+            return {};
         }
         target = message.parameter(0);
     }
@@ -367,14 +371,34 @@ void TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
     {
         if (message.parameter(0).compare(nick, Qt::CaseInsensitive) != 0)
         {
-            return;
+            return {};
         }
         target = message.parameter(command == "353" ? 2 : 1);
     }
     if (target.startsWith(u'#'))
     {
-        this->answered(target.mid(1).toLower());
+        if (this->answered(target.mid(1).toLower()) &&
+            (command.startsWith(u'4') || command.startsWith(u'5') ||
+             (command == "NOTICE" &&
+              (message.tag("msg-id").toString() == "msg_banned" ||
+               message.tag("msg-id").toString() == "msg_channel_suspended"))))
+        {
+            ++this->stats_.denied;
+            // Do not remember generic rate limits or transient server errors.
+            if (command == "NOTICE" || command == "403" || command == "474")
+                return target.mid(1).toLower();
+        }
     }
+    return {};
+}
+
+void TwitchReadConnectionPoolSingle::logJoinProgress()
+{
+    const auto &s = this->joinLimiter.stats();
+    this->connection->logEvent(
+        QStringLiteral("joins queued=%1 sent=%2 denied=%3 confirmed=%4 refused=%5")
+            .arg(s.queued).arg(s.sent).arg(s.denied)
+            .arg(this->joinedChannels.size()).arg(s.refused));
 }
 
 void TwitchReadConnectionPoolSingle::drainJoins()
@@ -384,35 +408,38 @@ void TwitchReadConnectionPoolSingle::drainJoins()
     {
         return;
     }
+    const auto start = TwitchReadJoinLimiter::Clock::now();
+    if (this->joinLimiter.hasPending() &&
+        this->joinLimiter.nextDelay(start) == std::chrono::milliseconds(0))
+    {
+        const auto visible = getApp()->getWindows()->getVisibleChannelNames();
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        const auto identity = this->currentReadIdentity();
+        this->joinLimiter.prioritize([&](const QString &name) {
+            const auto it = this->channels.find(name);
+            const auto channel = it == this->channels.end() ? nullptr : it->second.lock();
+            if (!channel || (this->authenticatedRead && channel->ownRestriction().kind ==
+                             TwitchChannel::OwnRestriction::Kind::Banned)) return 2;
+            return this->joinRefusals.priority(identity, name, visible.contains(name), now);
+        });
+    }
+    const auto eligible = [this](const TwitchReadJoinLimiter::Attempt &attempt) {
+        const auto it = this->channels.find(attempt.channel);
+        if (it == this->channels.end()) return false;
+        const auto channel = it->second.lock();
+        return channel && (!attempt.retry ||
+            (!this->joinedChannels.contains(attempt.channel) &&
+             channel->ownRestriction().kind != TwitchChannel::OwnRestriction::Kind::Banned));
+    };
     while (this->connection->isConnected() && this->isCurrentReadIdentity())
     {
-        auto attempt =
-            this->joinLimiter.takeNext(TwitchReadJoinLimiter::Clock::now());
-        if (!attempt)
-        {
-            break;
-        }
-        const auto &name = attempt->channel;
-        const auto it = this->channels.find(name);
-        if (it == this->channels.end() || it->second.expired())
-        {
-            this->joinLimiter.remove(name);
-            continue;
-        }
+        auto attempt = this->joinLimiter.takeNext(TwitchReadJoinLimiter::Clock::now(), eligible);
+        if (!attempt) break;
         if (attempt->retry)
-        {
-            const auto channel = it->second.lock();
-            if (!channel || this->joinedChannels.contains(name) ||
-                channel->ownRestriction().kind ==
-                    TwitchChannel::OwnRestriction::Kind::Banned)
-            {
-                continue;
-            }
-            this->connection->logEvent(
-                QStringLiteral("retrying unanswered channel join once"));
-        }
-        qCDebug(chatterinoIrc) << "Joining" << name;
-        this->connection->sendRaw("JOIN #" + name);
+            this->connection->logEvent(QStringLiteral("retrying unanswered channel join once"));
+        const bool sent = this->connection->sendRaw("JOIN #" + attempt->channel);
+        this->joinLimiter.noteSend(sent);
+        if (!sent) this->logJoinProgress();
     }
     if (!this->connection->isConnected() || !this->isCurrentReadIdentity())
     {
@@ -422,6 +449,7 @@ void TwitchReadConnectionPoolSingle::drainJoins()
     {
         if (this->joinLimiter.hasPending())
         {
+            this->logJoinProgress();
             this->connection->logEvent(
                 QStringLiteral("channel join pending; account limit, wait %1 ms")
                     .arg(delay->count()));
@@ -457,6 +485,7 @@ void TwitchReadConnectionPoolSingle::reconnect()
     this->authenticatedRead = getSettings()->twitchReadConnectionMode ==
                               TwitchReadConnectionMode::Authenticated;
     this->joinLimiter.bind(this->currentReadIdentity());
+    this->joinRefusals.load(this->joinRefusalCache.getValue(), QDateTime::currentSecsSinceEpoch());
     TwitchIrcServer::initializeConnection(
         this->connection.get(), TwitchIrcServer::ConnectionType::Read);
 }
@@ -489,10 +518,17 @@ void TwitchReadConnectionPoolSingle::onMessageReceived(Communi::IrcMessage *msg)
     }
     if (this->joinLimiter.hasUnanswered())
     {
-        this->joinLimiter.observeReply(*msg, this->connection->nickName());
+        const auto denied = this->joinLimiter.observeReply(*msg, this->connection->nickName());
+        if (!denied.isEmpty() && this->authenticatedRead &&
+            this->joinRefusals.record(this->currentReadIdentity(), denied,
+                                      QDateTime::currentSecsSinceEpoch()))
+        {
+            this->joinRefusalCache.setValue(this->joinRefusals.save());
+        }
         if (!this->joinLimiter.hasUnanswered() && !this->joinLimiter.hasPending())
         {
             this->joinTimer.stop();
+            if (msg->command() != "JOIN") this->logJoinProgress();
         }
     }
     if (msg->type() == Communi::IrcMessage::Type::Private)
@@ -534,6 +570,10 @@ void TwitchReadConnectionPoolSingle::confirmJoin(const QString &name)
         if (auto channel = it->second.lock())
         {
             this->joinedChannels.insert(name);
+            if (this->authenticatedRead && this->joinRefusals.clear(this->currentReadIdentity(), name))
+                this->joinRefusalCache.setValue(this->joinRefusals.save());
+            if (!this->joinLimiter.hasUnanswered() && !this->joinLimiter.hasPending())
+                this->logJoinProgress();
             this->connection->logEvent(QStringLiteral("channel joined: ") + name);
             const std::array<ChannelPtr, 1> confirmed{channel};
             appendConnectedMessage(confirmed);
@@ -547,28 +587,9 @@ void TwitchReadConnectionPoolSingle::onConnected()
     {
         return;
     }
-    std::vector<ChannelPtr> activeChannels;
-    activeChannels.reserve(this->channels.size());
+    // Visibility is sampled per batch in drainJoins, including after a long wait.
     for (const auto &[name, weak] : this->channels)
-    {
-        if (auto channel = weak.lock())
-        {
-            activeChannels.push_back(channel);
-        }
-    }
-
-    // put the visible channels first
-    auto visible = getApp()->getWindows()->getVisibleChannelNames();
-
-    std::ranges::stable_partition(activeChannels, [&](const auto &chan) {
-        return visible.contains(chan->getName());
-    });
-
-    // join channels
-    for (const auto &channel : activeChannels)
-    {
-        this->joinLimiter.enqueue(channel->getName());
-    }
+        if (!weak.expired()) this->joinLimiter.enqueue(name);
     this->drainJoins();
 }
 

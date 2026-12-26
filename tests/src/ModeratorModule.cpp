@@ -326,7 +326,7 @@ QJsonObject payload(const QDateTime &now)
 {
     return {{"schema", 1}, {"revision", 1}, {"module_version", "1.0.0"},
             {"issued_at", now.toString(Qt::ISODate)}, {"expires_at", now.addDays(1).toString(Qt::ISODate)},
-            {"allowed_twitch_ids", QJsonArray{"1000"}}, {"engine", "return function(t,r) return 1 end"},
+            {"allowed_twitch_ids", QJsonArray{"1000"}}, {"engine", "noctis-native-v1"},
             {"min_cooldown_seconds", 5}, {"max_rules", 100}};
 }
 }
@@ -471,21 +471,21 @@ TEST(ModeratorModule, SignedChannelCooldownIsBackwardCompatible)
     EXPECT_FALSE(verifyPolicy(fixture.envelope(body), fixture.publicKey, now));
 }
 
-#ifdef CHATTERINO_HAVE_PLUGINS
-TEST(ModeratorModule, DownloadedMatcherIsBoundedAndCannotRunHostActions)
+TEST(ModeratorModule, UnknownSignedEngineFailsClosed)
 {
-    Matcher matcher(R"(return function(text, rules)
-        local best, n
-        for i=1,#rules do
-            local r=rules[i]
-            for j=1,#r.triggers do
-                local t=r.triggers[j]
-                if r.exact and text==t then return i end
-                if not r.exact and string.find(text,t,1,true) and (not n or #t<n) then best,n=i,#t end
-            end
-        end
-        return best
-    end)");
+    FixtureKey fixture;
+    auto now = QDateTime::currentDateTimeUtc();
+    auto body = payload(now);
+    body["engine"] = "noctis-native-v2";
+    EXPECT_FALSE(verifyPolicy(fixture.envelope(body), fixture.publicKey, now));
+    Matcher unsupported("unknown");
+    EXPECT_FALSE(unsupported.valid());
+    EXPECT_FALSE(unsupported.match("x", {{{"x"},true}}));
+}
+
+TEST(ModeratorModule, LocalMatcherIsBoundedAndCannotRunHostActions)
+{
+    Matcher matcher("noctis-native-v1");
     ASSERT_TRUE(matcher.valid());
     const std::vector<MatchRule> rules{{{"что за игра"}, false},
                                        {{"игра"}, false},
@@ -493,17 +493,10 @@ TEST(ModeratorModule, DownloadedMatcherIsBoundedAndCannotRunHostActions)
     EXPECT_EQ(matcher.match("  ЧТО ЗА игра  ", rules), 1U);
     EXPECT_EQ(matcher.match("игра", rules), 2U);
     EXPECT_FALSE(matcher.match("unknown", rules));
-    Matcher outOfBounds("return function() return 10000 end");
-    ASSERT_TRUE(outOfBounds.valid());
-    EXPECT_FALSE(outOfBounds.match("test", rules));
-    Matcher scriptWithIO("return function() return io.open('anything') end");
-    ASSERT_TRUE(scriptWithIO.valid());
-    EXPECT_FALSE(scriptWithIO.match("test", rules));
-    Matcher looping("return function() while true do end end");
-    ASSERT_TRUE(looping.valid());
-    EXPECT_FALSE(looping.match("test", rules));
-    Matcher badInitialization("while true do end");
-    EXPECT_FALSE(badInitialization.valid());
+    EXPECT_FALSE(matcher.match(QString(501, 'x'), rules));
+    EXPECT_FALSE(matcher.match("игра", std::vector<MatchRule>(201, rules.front())));
+    EXPECT_EQ(matcher.match("аб cde", {{{"аб"},false},{{"cde"},false}}), 1U);
+    EXPECT_EQ(matcher.match("aa bb", {{{"aa"},false},{{"bb"},false}}), 0U);
     EXPECT_FALSE(validReply("/ban viewer"));
     EXPECT_FALSE(validReply("  .timeout viewer 30"));
     EXPECT_FALSE(validReply(QStringLiteral("hello\nworld")));
@@ -512,18 +505,7 @@ TEST(ModeratorModule, DownloadedMatcherIsBoundedAndCannotRunHostActions)
 
 TEST(ModeratorModule, WordSetsUseSignedSelectionAndPreserveLegacyPriority)
 {
-    Matcher matcher(R"(return function(text, rules)
-        local best, n
-        for i=1,#rules do
-            local r=rules[i]
-            for j=1,#r.triggers do
-                local t=r.triggers[j]
-                if r.exact and text==t then return i end
-                if not r.exact and string.find(text,t,1,true) and (not n or #t<n) then best,n=i,#t end
-            end
-        end
-        return best
-    end)");
+    Matcher matcher("noctis-native-v1");
     ASSERT_TRUE(matcher.valid());
     const std::vector<MatchRule> rules{
         {{QStringLiteral("давно пузатую смотрите"), QStringLiteral("когда начал фильм")}, true, true},
@@ -544,11 +526,5 @@ TEST(ModeratorModule, WordSetsUseSignedSelectionAndPreserveLegacyPriority)
     EXPECT_FALSE(matcher.match(QStringLiteral("пузатую смотрите"), rules));
     EXPECT_FALSE(matcher.match("?!", rules));
     const std::vector<MatchRule> onlyWords{rules[0]};
-    Matcher veto("return function() return nil end");
-    Matcher invalid("return function() return 999 end");
-    Matcher always("return function() return 1 end");
-    EXPECT_FALSE(veto.match(QStringLiteral("давно пузатую смотрите"), onlyWords));
-    EXPECT_FALSE(invalid.match(QStringLiteral("давно пузатую смотрите"), onlyWords));
-    EXPECT_FALSE(always.match(QStringLiteral("давно смотрите"), onlyWords));
+    EXPECT_FALSE(matcher.match(QStringLiteral("давно смотрите"), onlyWords));
 }
-#endif

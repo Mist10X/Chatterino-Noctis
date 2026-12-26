@@ -558,12 +558,23 @@ void Connection::onAutomodMessageHold(
     }, payload.event.reason);
     runInGuiThread([channel, message, messageAlert, room, sender, author, messageId, text, held,
                     time, reason, actor = this->twitchUserID] {
-        if (!actor.isEmpty() && channel->roomId() == room && !messageId.isEmpty() &&
-            !heldqueue::hold(room, actor, message->id,
-                             {message, sender, text, reason, held.isValid() ? held : time}))
-            return; // A redelivery must not trigger another alert or automoderation.
+        // The socket may belong to a previous account by the time the GUI
+        // processes this event. Actorless snapshots only render in tests.
+        if (actor.isEmpty())
+        {
+            if (!getApp()->isTest()) return;
+        }
+        else
+        {
+            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+            if (!account || account->isAnon() || account->getUserId() != actor ||
+                room.isEmpty() || channel->roomId() != room || messageId.isEmpty() ||
+                !heldqueue::hold(room, actor, message->id,
+                                 {message, sender, text, reason, held.isValid() ? held : time}))
+                return;
+        }
         MessageBuilder::triggerHighlights(channel.get(), messageAlert);
-        if (held.isValid())
+        if (!actor.isEmpty() && held.isValid())
             observeAutoModerationHeldMessage(*channel, room, sender, author,
                 messageId, text, held.toMSecsSinceEpoch(), time.toMSecsSinceEpoch());
 
@@ -603,8 +614,19 @@ void Connection::onAutomodMessageUpdate(
         QString::fromStdString(event.status).toLower(), chronoToQDateTime(metadata.messageTimestamp)};
     runInGuiThread([channel, id, decision, actor = this->twitchUserID,
                     room = event.broadcasterUserID.qt()] {
-        if (!actor.isEmpty() && channel->roomId() == room)
+        if (!actor.isEmpty())
+        {
+            if (room.isEmpty() || channel->roomId() != room)
+                return;
+            // Close the original actor's queue, but never touch the chat
+            // now displayed for another account.
             heldqueue::resolve(room, actor, id, decision);
+            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+            if (!account || account->isAnon() || account->getUserId() != actor)
+                return;
+        }
+        else if (!getApp()->isTest())
+            return;
         channel->disableMessage(id);
     });
 }

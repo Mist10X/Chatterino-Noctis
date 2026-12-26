@@ -7,6 +7,10 @@
 
 #include "Application.hpp"
 #include "common/Args.hpp"
+#include "common/ProfileDiskQueue.hpp"
+
+#include <QElapsedTimer>
+#include <QScopedValueRollback>
 #include "common/Channel.hpp"
 #include "common/QLogging.hpp"
 #ifndef Q_OS_MACOS
@@ -62,6 +66,10 @@
 using namespace Qt::Literals;
 
 namespace {
+
+// Only timer saves may return before the layout is durable. Explicit saves
+// (including a restart or export) must observe all earlier work first.
+bool periodicLayoutSave = false;
 
 bool layoutAlreadySaved(const QString &path, const QByteArray &serialized)
 {
@@ -314,6 +322,7 @@ WindowManager::WindowManager(const Args &appArgs_, const Paths &paths,
     this->saveTimer->setSingleShot(true);
 
     QObject::connect(this->saveTimer, &QTimer::timeout, [] {
+        QScopedValueRollback<bool> periodic(periodicLayoutSave, true);
         getApp()->getWindows()->save();
     });
 
@@ -324,7 +333,11 @@ WindowManager::WindowManager(const Args &appArgs_, const Paths &paths,
     this->updateWordTypeMask();
 }
 
-WindowManager::~WindowManager() = default;
+WindowManager::~WindowManager()
+{
+    ProfileDiskQueue::layouts().flush();
+    ProfileDiskQueue::badges().flush();
+}
 
 MessageElementFlags WindowManager::getWordFlags()
 {
@@ -951,6 +964,8 @@ void WindowManager::save()
     }
 
     qCDebug(chatterinoWindowmanager) << "Saving";
+    QElapsedTimer prepare;
+    prepare.start();
     assertInGuiThread();
 
     if (this->windows_.empty())
@@ -1077,38 +1092,70 @@ void WindowManager::save()
     obj.insert("windows", windowArr);
     document.setObject(obj);
 
-    const auto serialized = document.toJson(QJsonDocument::Indented);
-    if (layoutAlreadySaved(this->windowLayoutFilePath, serialized))
+    if (prepare.elapsed() > 100)
+        qCWarning(chatterinoWindowmanager) << "Slow layout snapshot (ms)" << prepare.elapsed();
+    auto write = [document = std::move(document),
+                  filePath = this->windowLayoutFilePath] {
+        QElapsedTimer clock;
+        clock.start();
+        const auto serialized = document.toJson(QJsonDocument::Indented);
+        const auto encoded = clock.elapsed();
+        if (layoutAlreadySaved(filePath, serialized))
+        {
+            return;
+        }
+
+        const auto compared = clock.elapsed();
+        qint64 beforeCommit = 0;
+        qint64 commitTime = 0;
+        std::error_code ec;
+        pajlada::Settings::Backup::saveWithBackup(
+            qStringToStdPath(filePath),
+            {.enabled = true, .numSlots = 9},
+            [&](const auto &path, auto &ec) {
+                QSaveFile file(stdPathToQString(path));
+                if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                {
+                    ec = std::make_error_code(std::errc::io_error);
+                    return;
+                }
+
+                const bool written = file.write(serialized) == serialized.size();
+                beforeCommit = clock.elapsed();
+                const bool saved = written && file.commit();
+                commitTime = clock.elapsed() - beforeCommit;
+                if (!saved || file.error() != QFile::NoError)
+                {
+                    ec = std::make_error_code(std::errc::io_error);
+                }
+            },
+            ec);
+
+        if (ec)
+        {
+            // TODO(Qt 6.5): drop fromStdString
+            qCWarning(chatterinoWindowmanager)
+                << "Failed to save windowlayout"
+                << QString::fromStdString(ec.message());
+        }
+        if (clock.elapsed() > 100)
+        {
+            qCWarning(chatterinoWindowmanager)
+                << "Slow layout save (ms) encode/check/backup+write/commit/total"
+                << encoded << compared - encoded
+                << (beforeCommit ? beforeCommit - compared : 0)
+                << commitTime << clock.elapsed();
+        }
+    };
+    auto &queue = ProfileDiskQueue::layouts();
+    if (periodicLayoutSave)
     {
-        return;
+        queue.replacePending(std::move(write));
     }
-
-    std::error_code ec;
-    pajlada::Settings::Backup::saveWithBackup(
-        qStringToStdPath(this->windowLayoutFilePath),
-        {.enabled = true, .numSlots = 9},
-        [&](const auto &path, auto &ec) {
-            QSaveFile file(stdPathToQString(path));
-            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            {
-                ec = std::make_error_code(std::errc::io_error);
-                return;
-            }
-
-            if (file.write(serialized) != serialized.size() ||
-                !file.commit() || file.error() != QFile::NoError)
-            {
-                ec = std::make_error_code(std::errc::io_error);
-            }
-        },
-        ec);
-
-    if (ec)
+    else
     {
-        // TODO(Qt 6.5): drop fromStdString
-        qCWarning(chatterinoWindowmanager)
-            << "Failed to save windowlayout"
-            << QString::fromStdString(ec.message());
+        queue.flush();
+        write();
     }
 }
 
@@ -1288,6 +1335,8 @@ void WindowManager::closeAll()
     qCDebug(chatterinoWindowmanager) << "Shutting down (closing windows)";
     this->shuttingDown_ = true;
     this->saveTimer->stop();
+    ProfileDiskQueue::layouts().flush();
+    ProfileDiskQueue::badges().flush();
 
     for (Window *window : this->windows_)
     {
@@ -1307,6 +1356,7 @@ void WindowManager::incGeneration()
 
 ExpectedStr<WindowLayout> WindowManager::loadWindowLayoutFromFile() const
 {
+    ProfileDiskQueue::layouts().flush();
     return WindowLayout::loadFromFile(this->windowLayoutFilePath);
 }
 
@@ -1380,7 +1430,9 @@ void WindowManager::applyWindowLayout(const WindowLayout &layout)
             }
         }
 
-        // open tabs
+        // Keep channel registration and selection synchronous. Only defer
+        // measuring and positioning the growing tab strip until it is complete.
+        window.getNotebook().setRestoringTabs(true);
         for (const auto &tab : windowData.tabs_)
         {
             SplitContainer *page = window.getNotebook().addPage(false);
@@ -1415,6 +1467,7 @@ void WindowManager::applyWindowLayout(const WindowLayout &layout)
                 page->applyFromDescriptor(*tab.rootNode_);
             }
         }
+        window.getNotebook().setRestoringTabs(false);
         // Set state before showing; otherwise a minimized or maximized window
         // briefly opens in normal geometry and startup may override its state.
         switch (windowData.state_)

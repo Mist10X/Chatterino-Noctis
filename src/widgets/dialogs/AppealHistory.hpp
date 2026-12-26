@@ -108,12 +108,29 @@ public:
         key_ = key;
         uid_ = uid;
         login_ = login;
+        banTime_ = {};
         reload();
+    }
+
+    void setBanTime(const QDateTime &stamp)
+    {
+        if (banTime_ == stamp) return;
+        banTime_ = stamp;
+        autoPages_ = 0;
+        focusBan_ = stamp.isValid();
+        if (current_ == Chat)
+        {
+            saveOffset();
+            render();
+        }
+        seekBan();
     }
 
     void reload()
     {
         ++generation_;
+        autoPages_ = 0;
+        focusBan_ = banTime_.isValid();
         feeds_ = {};
         totals_->clear();
         const QSignalBlocker block(tabs_);
@@ -150,6 +167,21 @@ public:
     }
 
 private:
+    const Entry *beforeBan() const
+    {
+        if (!banTime_.isValid()) return nullptr;
+        return appealcontext::lastBefore(feeds_[Chat].entries, banTime_);
+    }
+
+    void seekBan()
+    {
+        const auto &feed = feeds_[Chat];
+        if (!isVisible() || !banTime_.isValid() || feed.loading || feed.failed ||
+            feed.cursor.isEmpty() || autoPages_ >= 3 || beforeBan()) return;
+        ++autoPages_;
+        fetch(Chat);
+    }
+
     bool accepts(quint64 generation) const
     {
         return generation == generation_ && !uid_.isEmpty() && (preview_ || valid_());
@@ -270,6 +302,7 @@ private:
                 totals_->setText(uiText("Partial history"));
         }
         if (current_ == section) render();
+        if (section == Chat) seekBan();
     }
 
     void saveOffset()
@@ -287,6 +320,10 @@ private:
         QString notice;
         if (feed.failed) notice = uiText("Twitch could not load this history. Check access or retry.");
         else if (feed.partial) notice = uiText("Twitch returned only part of this history.");
+        else if (current_ == Chat && banTime_.isValid() && feed.started &&
+                 !feed.loading && !beforeBan())
+            notice = feed.cursor.isEmpty() ? uiText("No earlier chat message returned by Twitch.")
+                                           : uiText("No message before the ban on loaded pages.");
         status_->setText(notice);
         status_->setVisible(!notice.isEmpty());
         QString empty;
@@ -317,6 +354,8 @@ private:
         accent.setFontWeight(QFont::DemiBold);
         const bool light = theme->isLightTheme();
         const auto &feed = feeds_[current_];
+        const auto *context = current_ == Chat ? beforeBan() : nullptr;
+        int focus = -1;
         QDate date;
         for (const auto &row : feed.entries)
         {
@@ -331,6 +370,12 @@ private:
             QTextBlockFormat line;
             line.setTopMargin(4);
             out.setBlockFormat(line);
+            if (&row == context)
+            {
+                focus = out.position();
+                accent.setForeground(QColor(light ? "#7043aa" : "#c2b1ff"));
+                out.insertText(uiText("Before ban") + "  ·  ", accent);
+            }
             out.insertText(local.toString("HH:mm:ss") + "   ", muted);
             if (!row.label.isEmpty())
             {
@@ -344,11 +389,22 @@ private:
                                                    (light ? "#6345ac" : "#c2b1ff")));
                 out.insertText(row.label + "   ", accent);
             }
-            out.insertText(row.body, normal);
+            if (current_ == Chat && row.body.isEmpty())
+                out.insertText(uiText("Twitch withheld the message text."), muted);
+            else
+                out.insertText(row.body, normal);
         }
         doc->setLayoutEnabled(true);
         auto *scroll = text_->verticalScrollBar();
         scroll->setValue(scroll->maximum() - feed.offsetFromEnd);
+        if (focusBan_ && focus >= 0)
+        {
+            focusBan_ = false;
+            QTextCursor cursor(doc);
+            cursor.setPosition(focus);
+            text_->setTextCursor(cursor);
+            text_->ensureCursorVisible();
+        }
         text_->setUpdatesEnabled(true);
         rendering_ = false;
     }
@@ -376,6 +432,9 @@ private:
     std::function<bool()> valid_;
     std::function<std::pair<QString, bool>()> token_;
     quint64 generation_ = 0;
+    QDateTime banTime_;
+    int autoPages_ = 0;
+    bool focusBan_ = false;
     int current_ = Chat;
     std::array<Feed, 3> feeds_;
 };

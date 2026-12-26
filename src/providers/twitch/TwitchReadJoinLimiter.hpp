@@ -34,6 +34,31 @@ public:
     {
     }
 
+    struct JoinStats {
+        int queued = 0;
+        int sent = 0;
+        int denied = 0;
+        int refused = 0;
+    };
+
+    const JoinStats &stats() const { return this->stats_; }
+    void noteSend(bool accepted)
+    {
+        if (accepted) ++this->stats_.sent;
+        else ++this->stats_.refused;
+    }
+
+    // Re-evaluate the selection only when another burst can actually run.
+    // Previously known inaccessible rooms are checked after readable ones.
+    template <class Priority>
+    void prioritize(Priority priority)
+    {
+        std::stable_sort(this->pending_.begin(), this->pending_.end(),
+                         [&](const auto &a, const auto &b) {
+            return priority(a) < priority(b);
+        });
+    }
+
     void bind(QString identity)
     {
         this->clearPending();
@@ -47,6 +72,7 @@ public:
 
     void clearPending()
     {
+        this->stats_ = {};
         this->pending_.clear();
         this->waiting_.clear();
     }
@@ -58,6 +84,7 @@ public:
             // A deliberate rejoin supersedes the old attempt.
             this->answered(channel);
             this->pending_.push_back(std::move(channel));
+            ++this->stats_.queued;
         }
     }
 
@@ -79,28 +106,33 @@ public:
 
     // Only the read connection may supply evidence. A channel-specific
     // denial cancels the retry, but is never a successful JOIN.
-    void observeReply(const Communi::IrcMessage &message, const QString &nick);
+    // Return a room only for an unambiguous refusal of a pending JOIN.
+    QString observeReply(const Communi::IrcMessage &message, const QString &nick);
 
     std::optional<Attempt> takeNext(TimePoint now)
     {
-        const auto delay = this->nextDelay(now);
-        if (!delay || delay->count() != 0)
+        return this->takeNext(now, [](const Attempt &) { return true; });
+    }
+
+    template <typename Eligible>
+    std::optional<Attempt> takeNext(TimePoint now, Eligible eligible)
+    {
+        // Only pre-dispatch cancellations are free. A failed socket write
+        // can be ambiguous and must continue to consume the shared budget.
+        while (true)
         {
-            return std::nullopt;
+            const auto delay = this->nextDelay(now);
+            if (!delay || delay->count() != 0) return std::nullopt;
+            const bool retry = this->pending_.empty();
+            Attempt next{retry ? this->waiting_.front().channel : this->pending_.front(), retry};
+            if (retry) this->waiting_.pop_front();
+            else this->pending_.pop_front();
+            if (!eligible(next)) continue;
+            this->spent_[*this->identity_].push_back(now);
+            if (!retry)
+                this->waiting_.push_back({next.channel, now + this->cooldown_});
+            return next;
         }
-        this->spent_[*this->identity_].push_back(now);
-        if (!this->hasPending())
-        {
-            // Retry just once, without PART or another socket. Fresh joins
-            // always go first and both attempts spend the same account budget.
-            auto channel = std::move(this->waiting_.front().channel);
-            this->waiting_.pop_front();
-            return Attempt{std::move(channel), true};
-        }
-        auto channel = std::move(this->pending_.front());
-        this->pending_.pop_front();
-        this->waiting_.push_back({channel, now + this->cooldown_});
-        return Attempt{std::move(channel)};
     }
 
     std::optional<std::chrono::milliseconds> nextDelay(TimePoint now)
@@ -146,15 +178,19 @@ private:
         TimePoint retryAt;
     };
 
-    void answered(const QString &channel)
+    bool answered(const QString &channel)
     {
         const auto it =
             std::ranges::find(this->waiting_, channel, &Waiting::channel);
         if (it != this->waiting_.end())
         {
             this->waiting_.erase(it);
+            return true;
         }
+        return false;
     }
+
+    JoinStats stats_;
 
     size_t capacity_;
     std::chrono::milliseconds cooldown_;

@@ -882,7 +882,7 @@ public:
         "/highlighting/elevatedMessageHighlight/color", ""};
 
     BoolSetting enableSubHighlight = {
-        "/highlighting/subHighlight/subsHighlighted", true};
+        "/highlighting/subHighlight/subsHighlighted", false};
     BoolSetting enableSubHighlightSound = {
         "/highlighting/subHighlight/enableSound", false};
     BoolSetting enableSubHighlightTaskbar = {
@@ -892,7 +892,7 @@ public:
     QStringSetting subHighlightColor = {"/highlighting/subHighlightColor", ""};
 
     BoolSetting enableWatchStreakHighlight = {
-        "/highlighting/watchStreak/enabled", true};
+        "/highlighting/watchStreak/enabled", false};
     QStringSetting watchStreakHighlightColor = {
         "/highlighting/watchStreak/color", ""};
 
@@ -1520,6 +1520,8 @@ private:
     };
     BoolSetting noctisUnlistedSevenTVDefaultApplied = {
         "/misc/noctisUnlistedSevenTVDefaultApplied", false};
+    BoolSetting noctisHighlightDefaultsApplied = {
+        "/misc/noctisHighlightDefaultsApplied", false};
     BoolSetting noctisFontDefaultsApplied = {
         "/misc/noctisFontDefaultsApplied", false};
     BoolSetting noctisThemeIrcDefaultsApplied = {

@@ -65,3 +65,7 @@ $version = Read-Host 'Version from src/common/Mist1XVersion.hpp'
 ## License
 
 The public client source is distributed under [MIT](LICENSE). Official builds also include Noctis Automation for automatic replies and moderation. The proprietary portions of that module and its host integration have [separate terms](LICENSES/NoctisAutomation.txt). A source build works without those features and never downloads their implementation. Existing MIT releases and third-party licenses are unchanged. See [LICENSES](LICENSES) and [README-Leafyrino.md](README-Leafyrino.md).
+
+Official packaging requires a clean release commit and the private SDK preflight. It compares the Git tree, source ZIP, signed policy, compiler inputs and packaged files before recording checksums outside the repository.
+
+The official matcher runs locally in NoctisAutomation.dll. The signed access policy on main retains a fixed legacy payload solely for older clients. Current clients never execute it.

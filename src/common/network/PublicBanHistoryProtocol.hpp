@@ -14,6 +14,8 @@ inline QNetworkRequest makeRequest(const QUrl &url, int timeoutMs, bool channelD
     // Both challenge and proof opt in. Legacy servers can still return v1.
     request.setRawHeader("X-Noctis-Ban-History", channelDetail ? "3" : "2");
     request.setRawHeader("X-Noctis-Ban-Context", "2");
+    // Older servers continue to return a pair when they ignore this extension.
+    request.setRawHeader("X-Noctis-Ban-Third", "1");
     return request;
 }
 
@@ -120,9 +122,10 @@ inline std::optional<PublicBanHistoryPage> readPage(const QJsonObject &response,
         const auto liftedAt = lift.toInteger();
         const auto message = row.value("last_message");
         const auto previous = row.value("previous_message");
+        const auto third = row.value("third_message");
         const auto automod = row.value("automod");
         const auto count = row.value("ban_count").toInteger(-1);
-        if (row.size() != (hasLift ? 6 : 5) + int(counted) + int(!previous.isUndefined()) ||
+        if (row.size() != (hasLift ? 6 : 5) + int(counted) + int(!previous.isUndefined()) + int(!third.isUndefined()) ||
             (!counted && row.contains("ban_count")) ||
             (counted && (count < 1 || count > total - pageCount ||
                          seenChannels.contains(channel))) ||
@@ -144,6 +147,14 @@ inline std::optional<PublicBanHistoryPage> readPage(const QJsonObject &response,
                 earlier.size() > 1000 || earlier.toUcs4().size() > 500)
                 return std::nullopt;
             lastMessage = QStringLiteral("• ") + earlier + QStringLiteral("\n• ") + lastMessage;
+        }
+        if (!third.isUndefined())
+        {
+            const auto oldest = third.toString();
+            if (previous.isUndefined() || oldest.trimmed().isEmpty() ||
+                oldest.size() > 1000 || oldest.toUcs4().size() > 500)
+                return std::nullopt;
+            lastMessage.prepend(QStringLiteral("• ") + oldest + u'\n');
         }
 
         latest = at;

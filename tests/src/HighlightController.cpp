@@ -228,6 +228,45 @@ protected:
     mock::Helix *mockHelix;
 };
 
+TEST(HighlightControllerTestDefaults, NewProfilesStartWithoutStreaksOrSubs)
+{
+    mock::BaseApplication app;
+    app.settings.disableSave();
+    EXPECT_FALSE(app.settings.enableWatchStreakHighlight.getValue());
+    EXPECT_FALSE(app.settings.enableSubHighlight.getValue());
+}
+
+TEST(HighlightControllerTestDefaults, ExistingProfilesDisableStreaksAndSubsOnce)
+{
+    mock::BaseApplication app(QStringLiteral(R"({
+        "highlighting": {
+            "watchStreak": {"enabled": true, "color": "#198765"},
+            "subHighlight": {"subsHighlighted": true, "enableSound": true}
+        }
+    })"), true);
+    app.settings.disableSave();
+    const BoolSetting applied("/misc/noctisHighlightDefaultsApplied", false);
+    EXPECT_TRUE(applied.getValue());
+    EXPECT_FALSE(app.settings.enableWatchStreakHighlight.getValue());
+    EXPECT_FALSE(app.settings.enableSubHighlight.getValue());
+    EXPECT_TRUE(app.settings.enableSubHighlightSound.getValue());
+    EXPECT_EQ(app.settings.watchStreakHighlightColor.getValue(), "#198765");
+}
+
+TEST(HighlightControllerTestDefaults, ManualHighlightChoicesSurviveNextLaunch)
+{
+    mock::BaseApplication app(QStringLiteral(R"({
+        "misc": {"noctisHighlightDefaultsApplied": true},
+        "highlighting": {
+            "watchStreak": {"enabled": true},
+            "subHighlight": {"subsHighlighted": true}
+        }
+    })"), true);
+    app.settings.disableSave();
+    EXPECT_TRUE(app.settings.enableWatchStreakHighlight.getValue());
+    EXPECT_TRUE(app.settings.enableSubHighlight.getValue());
+}
+
 TEST_F(HighlightControllerTest, LoggedInAndConfigured)
 {
     configure(SETTINGS_DEFAULT, false);

@@ -1,5 +1,6 @@
 #include "providers/ffzap/FfzApBadges.hpp"
 
+#include "Application.hpp"
 #include "common/Literals.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
@@ -7,6 +8,10 @@
 #include "messages/Emote.hpp"
 #include "messages/Image.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "singletons/WindowManager.hpp"
+
+#include <QCoreApplication>
+#include <QPointer>
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -31,8 +36,12 @@ static const std::unordered_map<QString, QString> FFZAP_HELPERS = {
 
 void FfzApBadges::initialize()
 {
-    QTimer::singleShot(3500, [this] {
-        this->load();
+    auto *app = tryGetApp();
+    if (!app || app->isTest() || isAppAboutToQuit())
+        return;
+    QTimer::singleShot(3500, app->getWindows(), [] {
+        if (!isAppAboutToQuit())
+            getApp()->getFfzApBadges()->load();
     });
 }
 
@@ -51,7 +60,9 @@ void FfzApBadges::load()
     NetworkRequest(u"https://api.ffzap.com/v1/supporters"_s)
         .concurrent()
         .timeout(10000)
-        .onSuccess([this](const NetworkResult &result) {
+        .onSuccess([owner = QPointer<WindowManager>(getApp()->getWindows())](const NetworkResult &result) {
+            if (isAppAboutToQuit())
+                return;
             const auto arr = result.parseJsonArray();
 
             std::unordered_map<QString, Badge> map;
@@ -98,14 +109,21 @@ void FfzApBadges::load()
                 };
             }
 
-            {
-                std::unique_lock lock(this->mutex_);
-                this->badgeMap_ = std::move(map);
-            }
-            notifyGlobalChatBadgesChanged();
+            const auto count = map.size();
+            QMetaObject::invokeMethod(QCoreApplication::instance(),
+                [owner, badges = std::move(map)]() mutable {
+                    if (!owner || isAppAboutToQuit())
+                        return;
+                    auto *provider = getApp()->getFfzApBadges();
+                    {
+                        std::unique_lock lock(provider->mutex_);
+                        provider->badgeMap_.swap(badges);
+                    }
+                    notifyGlobalChatBadgesChanged();
+                }, Qt::QueuedConnection);
 
             qCDebug(chatterinoApp)
-                << "[FFZ:AP] Loaded" << this->badgeMap_.size() << "badges";
+                << "[FFZ:AP] Loaded" << count << "badges";
         })
         .onError([](const NetworkResult &result) {
             qCWarning(chatterinoApp)

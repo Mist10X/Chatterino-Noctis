@@ -83,7 +83,6 @@
 #    ifdef NOCTIS_PUBLIC_RELAY
 #        include "common/network/PublicServerNoticeProtocol.hpp"
 #        include "widgets/helper/PublicServerNoticeBanner.hpp"
-#        include <QTemporaryDir>
 #    endif
 #    include "widgets/TooltipWidget.hpp"
 #    include <QHoverEvent>
@@ -98,6 +97,7 @@
 #    include "HistoryChecks.hpp"
 #    include "RolesChecks.hpp"
 #    include "widgets/dialogs/UserInfoPopup.hpp"
+#    include "widgets/dialogs/UsercardInventory.hpp"
 #    include "widgets/helper/UsercardResizeGrip.hpp"
 #    include "widgets/helper/UsercardChrome.hpp"
 #    include "widgets/helper/RoundAvatar.hpp"
@@ -167,6 +167,7 @@
 #include <QTabWidget>
 #include <QTextBrowser>
 #include <QTextEdit>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -3573,6 +3574,17 @@ int main(int argc, char **argv)
             filters->click();
             owntimeout::pump(60);
             report("Filters collapse without modifying the journal", !kind->isVisible());
+            QLineEdit *query = nullptr;
+            for (auto *line : tabs->widget(0)->findChildren<QLineEdit *>())
+                if (line->placeholderText() == uiText("Search loaded actions"))
+                    query = line;
+            if (query)
+                query->setText(QStringLiteral("recovered from page six"));
+            report("Search also matches the older line in the selected action's context",
+                   query && !journal->isRowHidden(0) && journal->isRowHidden(1) &&
+                   !journal->item(0, 4)->text().contains(QStringLiteral("page six")));
+            if (query)
+                query->clear();
         }
         QPushButton *refresh = nullptr;
         if (tabs)
@@ -3996,7 +4008,20 @@ int main(int argc, char **argv)
                     auto *area = popup.findChild<QScrollArea *>("UsercardBadgeScroll");
                     if (area)
                     {
-                        for (const int count : {3, 12, 19, 229})
+                        auto *pages = popup.findChild<QTabWidget *>("UsercardContent");
+                        current.messages = std::make_shared<Channel>("archive_room", Channel::Type::None);
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            MessageBuilder line;
+                            auto &msg = line.message();
+                            msg.id = QStringLiteral("short-%1").arg(i);
+                            msg.userID = current.userId;
+                            msg.loginName = current.login;
+                            msg.messageText = QStringLiteral("Sample %1").arg(i);
+                            line.emplace<TextElement>(msg.messageText, MessageElementFlag::Text);
+                            current.messages->addMessage(line.release(), MessageContext::Repost);
+                        }
+                        for (const int count : {0, 3, 12, 19, 229})
                         {
                             popup.setProperty("inventoryFixture", bundle);
                             popup.setProperty("inventoryPixmaps", icons);
@@ -4004,7 +4029,13 @@ int main(int argc, char **argv)
                             popup.setOfflinePreviewData(current);
                             popup.resize(width, height);
                             owntimeout::pump(160);
-                            int previous = area->height(), frames = 0, jumps = 0, peak = 0;
+                            // A pending lookup has no icons yet, but Twitch
+                            // remains selected until it confirms an empty set.
+                            if (count == 0)
+                                static_cast<UsercardInventory *>(inventory)->setMetrics(-1, popup.scale());
+                            const int base = popup.height();
+                            const int collapsed = area->height();
+                            int previous = collapsed, frames = 0, jumps = 0, peak = 0;
                             qint64 first = -1, last = -1;
                             QElapsedTimer clock;
                             QTimer sample;
@@ -4031,6 +4062,48 @@ int main(int argc, char **argv)
                             check("inventory keeps expanding smoothly for small and large sets",
                                   last - first >= 420 && frames >= 17 && !jumps &&
                                   strip->property("badgeRevealProgress").toDouble() == 1.);
+                            if (count <= 3 || count == 229)
+                            {
+                                const int growth = popup.height() - base;
+                                if (count <= 3)
+                                    check("a single line reserves only visible tabs",
+                                          growth <= area->height() - collapsed + 4);
+                                if (count == 0)
+                                {
+                                    const int compact = area->height();
+                                    static_cast<UsercardInventory *>(inventory)->setMetrics(-2, popup.scale());
+                                    owntimeout::pump(120);
+                                    check("a failed lookup doesn't allocate empty rows", area->height() == compact);
+                                    tab(2)->click();
+                                    owntimeout::pump(280);
+                                    check("switching to a populated page reveals items",
+                                          scroll->isVisible() && area->height() > compact);
+                                    tab(0)->click();
+                                    owntimeout::pump(180);
+                                }
+                                bool anchored = true, flashed = false;
+                                int samples = 0;
+                                QTimer closing;
+                                QObject::connect(&closing, &QTimer::timeout, &closing, [&] {
+                                    const auto fraction = strip->property("badgeRevealProgress").toDouble();
+                                    if (fraction <= 0 || fraction >= 1)
+                                        return;
+                                    ++samples;
+                                    anchored &= pages && pages->y() == 0;
+                                    flashed |= area->verticalScrollBar()->isVisible();
+                                });
+                                closing.start(10);
+                                clickBadgeChip(strip, popup.scale());
+                                owntimeout::pump(count <= 3 ? 1580 : 2120);
+                                closing.stop();
+                                std::fprintf(stderr, "closing count=%d base=%d growth=%d samples=%d top=%d bar=%d\n",
+                                             count, base, growth, samples, int(anchored), int(flashed));
+                                check("short history stays at the top throughout collapse",
+                                      samples > 5 && anchored);
+                                check("collection finishes closing", !inventory->isVisible());
+                                if (count <= 3)
+                                    check("no transient scrollbar for a single line", !flashed);
+                            }
                         }
                     }
                     check("inventory viewport present", area != nullptr);
@@ -4097,6 +4170,26 @@ int main(int argc, char **argv)
                     check("click badge to equip", submitted(pick(&popup, 70, 20, popup.scale()), true, false));
                     capture("-badge");
                     tab(2)->click();
+                    // Switching inventory pages schedules a deferred resize (30 ms).
+                    // Establish the click baseline separately from that transition.
+                    if (auto *canvas = popup.findChild<QWidget *>("SevenTVCollection"))
+                    {
+                        // Allow the production 90 ms row alignment and up to
+                        // 210 ms of easing. Fail if geometry keeps oscillating.
+                        auto last = canvas->parentWidget()->geometry();
+                        int stable = 0;
+                        for (int tick = 0; tick < 25; ++tick)
+                        {
+                            owntimeout::pump(40);
+                            const auto now = canvas->parentWidget()->geometry();
+                            stable = now == last ? stable + 1 : 0;
+                            last = now;
+                            if (tick >= 8 && stable >= 4)
+                                break;
+                        }
+                        check("paint page geometry settles before the first click",
+                              stable >= 4);
+                    }
                     check("click active paint to remove", submitted(pick(&popup, 24, 15, popup.scale()), false, true));
                     check("click paint to equip", submitted(pick(&popup, 24, 50, popup.scale()), false, false));
                     capture("-paint");

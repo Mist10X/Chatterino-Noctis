@@ -5,6 +5,7 @@
 #include "messages/ImageSet.hpp"
 
 #include "messages/Image.hpp"
+#include "messages/layouts/PendingLayoutImages.hpp"
 #include "singletons/Settings.hpp"
 
 #include <QJsonObject>
@@ -123,7 +124,10 @@ const ImagePtr &ImageSet::getImageOrLoaded(float scale) const
     {
         return result;
     }
-    else if (this->imageX3_ && !this->imageX3_->isEmpty() &&
+    // Only the requested scale can supersede a loaded fallback. Do not retain
+    // watchers for unused alternatives that may never be downloaded.
+    PendingLayoutImages::watch(*result);
+    if (this->imageX3_ && !this->imageX3_->isEmpty() &&
              this->imageX3_->loaded())
     {
         return this->imageX3_;
@@ -155,7 +159,10 @@ const ImagePtr &ImageSet::getImageOrLoadedNoLoad(float scale) const
     {
         return result;
     }
-    else if (this->imageX3_ && !this->imageX3_->isEmpty() &&
+    // Only the requested scale can supersede a loaded fallback. Do not retain
+    // watchers for unused alternatives that may never be downloaded.
+    PendingLayoutImages::watch(*result);
+    if (this->imageX3_ && !this->imageX3_->isEmpty() &&
              this->imageX3_->loaded())
     {
         return this->imageX3_;

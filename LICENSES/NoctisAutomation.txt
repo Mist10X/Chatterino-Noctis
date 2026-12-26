@@ -4,6 +4,11 @@ Copyright (c) 2026 Mist1X
 Эти условия относятся только к новым собственным закрытым частям движка
 Noctis Automation и его интеграции в официальную сборку Chatterino Noctis.
 
+К таким частям относится новая собственная реализация выбора правил в
+NoctisAutomation.dll. Открытые интерфейсы, проверка политики и исходный код
+в публичном репозитории сохраняют свои лицензии. Условия не меняют права
+на обработчик, ранее поставленный со старыми версиями.
+
 Можно бесплатно устанавливать и использовать модуль в составе Chatterino
 Noctis, делать резервные копии и распространять неизменённые официальные
 пакеты Noctis вместе с уведомлениями и лицензиями.
@@ -23,6 +28,10 @@ Copyright (c) 2026 Mist1X
 
 These terms cover only new proprietary portions of Noctis Automation
 and its integration into official Chatterino Noctis builds.
+
+These portions include the new proprietary rule selector in NoctisAutomation.dll.
+Public interfaces, policy verification and public repository code retain their
+own licenses. These terms do not change rights to the earlier matcher.
 
 You may install and use the module free of charge as part of Chatterino
 Noctis, make backup copies, and redistribute unchanged official Noctis

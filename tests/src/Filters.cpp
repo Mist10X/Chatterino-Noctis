@@ -8,6 +8,7 @@
 #include "controllers/filters/lang/Types.hpp"
 #include "controllers/highlights/HighlightController.hpp"
 #include "messages/MessageBuilder.hpp"
+#include "messages/search/SearchQuery.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "mocks/Channel.hpp"
 #include "mocks/ChatterinoBadges.hpp"
@@ -479,6 +480,54 @@ TEST_F(FiltersF, ClientDetectionContextChecks)
 
         delete privmsg;
     }
+}
+
+TEST(Filters, SearchPanelKeepsTextExclusionsAndRegexIntact)
+{
+    const chatsearch::Query query(
+        R"(hello -badge:vip badge:mod,sub !client:android regex:"a b,c" has:other)");
+    EXPECT_EQ(query.count(), 5);
+    EXPECT_EQ(query.values("badge"), (QStringList{"moderator", "subscriber"}));
+    EXPECT_TRUE(query.values("client").isEmpty());
+    EXPECT_EQ(query.withValues("badge", {"subscriber"}),
+              R"(hello -badge:vip badge:subscriber !client:android regex:"a b,c" has:other)");
+    EXPECT_EQ(query.withValues("badge", {}),
+              R"(hello -badge:vip !client:android regex:"a b,c" has:other)");
+    EXPECT_EQ(query.cleared(), "hello has:other");
+    EXPECT_EQ(chatsearch::Query("is:reply is:highlighted").withValues("is", {"deleted"}),
+              "is:deleted is:highlighted");
+    EXPECT_EQ(chatsearch::Query("-from:a").withValues("from", {"b", "c"}),
+              "-from:a from:b,c");
+    EXPECT_EQ(chatsearch::Query("in:a,b has:link is:sub").cleared(), "");
+}
+
+TEST(Filters, SearchPanelCombinesAlternativesAndHonorsNegation)
+{
+    Message message;
+    message.loginName = "someone";
+    message.channelName = "channel";
+    message.twitchBadges.emplace_back("subscriber", "2006");
+    message.flags.set(MessageFlag::WatchStreak);
+    message.clientDetection = Message::ClientDetectionStatus::IOS;
+    message.messageText = "two words";
+    message.searchText = "someone: two words";
+    const auto matches = [&](const QString &text) {
+        for (const auto &predicate : chatsearch::Query(text).predicates())
+            if (!predicate->appliesTo(message))
+                return false;
+        return true;
+    };
+    EXPECT_TRUE(matches(R"(from:@Someone,other in:channel is:reply,watch-streak badge:sub subtier:2 client:web,iphone regex:"two words" words)"));
+    EXPECT_TRUE(matches("!client:android -is:deleted"));
+    EXPECT_FALSE(matches("client:android,unknown"));
+    EXPECT_FALSE(matches("!client:ios"));
+    EXPECT_FALSE(matches("badge:mod -is:deleted"));
+    EXPECT_FALSE(matches("from:other client:ios"));
+    EXPECT_FALSE(matches("client:unrecognized"));
+    message.clientDetection = Message::ClientDetectionStatus::MobileNew;
+    EXPECT_TRUE(matches("client:mobile"));
+    message.clientDetection = Message::ClientDetectionStatus::Web;
+    EXPECT_TRUE(matches("client:WebChat"));
 }
 
 TEST_F(FiltersF, ExpressionDebug)

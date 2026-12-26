@@ -1,3 +1,5 @@
 # Normalize line endings to LF for files that Git detects as text
 *   text=auto
 .CI/*.sh text eol=lf
+# Raw endpoint remains accessible to legacy clients on main.
+/moderator/module.json export-ignore

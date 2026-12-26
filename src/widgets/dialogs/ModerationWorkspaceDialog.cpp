@@ -2,6 +2,7 @@
 
 #include "Application.hpp"
 #include "widgets/dialogs/AppealHistory.hpp"
+#include "widgets/dialogs/JournalReadBudget.hpp"
 #include "widgets/dialogs/BulkModerationPage.hpp"
 #include <QSplitter>
 #include <QStyledItemDelegate>
@@ -87,7 +88,7 @@ namespace {
 
 constexpr int JOURNAL_PAGE_INTERVAL_MS = 150;
 constexpr int CONTEXT_PAGE_INTERVAL_MS = 250;
-constexpr int MAX_CONTEXT_REQUESTS = 3;
+constexpr int MAX_CONTEXT_REQUESTS = JournalReadBudget::CAPACITY;
 constexpr int MAX_CACHED_CONTEXTS = 2048;
 constexpr int CONTEXT_SENDER_ROLE = Qt::UserRole + 1;
 constexpr int CONTEXT_TIME_ROLE = Qt::UserRole + 2;
@@ -1098,6 +1099,7 @@ private:
             }
             if (!mod.isEmpty()) text += "  ·  " + mod;
         }
+        historyView_->setBanTime(activeBanTime_);
         appealContext_->setText(text);
         updateRequestText(a);
     }
@@ -1296,6 +1298,8 @@ private:
         });
         contextTimer_ = new QTimer(this);
         contextTimer_->setSingleShot(true);
+        contextTimer_->setTimerType(Qt::PreciseTimer);
+        contextSpacing_.start();
         connect(contextTimer_, &QTimer::timeout, this, [this] {
             requestJournalContext(journalGeneration_);
         });
@@ -1309,8 +1313,12 @@ private:
         {
             matches = journal_->item(row, column)->text().contains(query, Qt::CaseInsensitive);
         }
+        if (!matches)
+            matches = journal_->item(row, 4)->data(MESSAGE_TEXT_ROLE)
+                          .toString().contains(query, Qt::CaseInsensitive);
         if (matches && row < actions_.size()) matches = matchesFilters(actions_.at(row));
-        journal_->setRowHidden(row, !matches);
+        if (journal_->isRowHidden(row) == matches)
+            journal_->setRowHidden(row, !matches);
         if (!matches && journal_->currentRow() == row) journal_->clearSelection();
     }
 
@@ -1399,6 +1407,7 @@ private:
 
     static constexpr int DETAIL_ROLE = Qt::UserRole + 73;
     static constexpr int CACHE_KEY_ROLE = Qt::UserRole + 74;
+    static constexpr int MESSAGE_TEXT_ROLE = Qt::UserRole + 75;
     static constexpr int AUTO_PAGES = 8;
     static constexpr int SELECTED_PAGES = 24;
 
@@ -1425,7 +1434,11 @@ private:
             for (auto it = shown.crbegin(); it != shown.crend(); ++it)
                 detail += u'\n' + *it;
         }
-        cell->setData(DETAIL_ROLE, detail);
+        if (cell->data(DETAIL_ROLE).toString() != detail)
+        {
+            cell->setData(DETAIL_ROLE, detail);
+            cell->setData(MESSAGE_TEXT_ROLE, shown.join(u'\n'));
+        }
         const auto text = shown.isEmpty() ? fallback : shown.front();
         if (text != cell->text())
             cell->setText(text);
@@ -1668,15 +1681,35 @@ private:
         scheduleJournalContext();
     }
 
+    int contextInterval() const
+    {
+        return preview_ ? 45 : CONTEXT_PAGE_INTERVAL_MS;
+    }
+
+    int priorityContextRow() const
+    {
+        const int row = journal_->currentRow();
+        if (row < 0 || journal_->isRowHidden(row))
+            return -1;
+        const auto *cell = journal_->item(row, 0);
+        if (!cell || !cell->isSelected() || !cell->data(CACHE_KEY_ROLE).isValid())
+            return -1;
+        const auto uid = cell->data(CONTEXT_SENDER_ROLE).toString();
+        const auto it = journalContexts_.constFind(uid);
+        return it != journalContexts_.cend() && it->pages < SELECTED_PAGES &&
+                       !contextInFlight_.contains(uid) &&
+                       it->needsContextAt(cell->data(CONTEXT_TIME_ROLE).toLongLong())
+                   ? row : -1;
+    }
+
     void scheduleJournalContext()
     {
-        if (!contextTimer_ || contextRequestsInFlight_ >= MAX_CONTEXT_REQUESTS ||
-            contextTimer_->isActive())
+        if (!contextTimer_ || contextRequestsInFlight_ >= MAX_CONTEXT_REQUESTS)
             return;
-        const auto delay = contextSpacing_.isValid()
-            ? std::max<qint64>(0, contextSpacingMs_ - contextSpacing_.elapsed())
-            : 0;
-        contextTimer_->start(static_cast<int>(delay));
+        const int delay = contextBudget_.delay(contextSpacing_.elapsed(), contextInterval(),
+                                               priorityContextRow() >= 0);
+        if (!contextTimer_->isActive() || contextTimer_->remainingTime() > delay)
+            contextTimer_->start(delay);
     }
 
     void queueJournalContext(const QString &, const JournalContext &context)
@@ -1701,6 +1734,7 @@ private:
     void updateJournalContextRows(const JournalContext &context)
     {
         const auto query = journalFilter_->text().trimmed();
+        bool selectedChanged = false;
         for (const auto &[row, time] : context.rows)
         {
             const auto *first = journal_->item(row, 0);
@@ -1715,9 +1749,11 @@ private:
                 verifiedContextCache().insert(first->data(CACHE_KEY_ROLE).toString(), cached);
             }
             fillJournalContext(row, lines, contextFallback(context, time), local);
+            selectedChanged |= first->isSelected();
             filterJournalRow(row, query);
         }
-        updateJournalDetail();
+        if (selectedChanged)
+            updateJournalDetail();
     }
 
     void acceptJournalContext(const GqlUsercardMessagePageRequest &request,
@@ -1766,7 +1802,15 @@ private:
     {
         if (!canReadJournal(generation))
             return;
-        const int available = MAX_CONTEXT_REQUESTS - contextRequestsInFlight_;
+        const auto now = contextSpacing_.elapsed();
+        const auto selected = priorityContextRow();
+        if (contextBudget_.delay(now, contextInterval(), selected >= 0) > 0)
+        {
+            scheduleJournalContext();
+            return;
+        }
+        const int available = std::min(MAX_CONTEXT_REQUESTS - contextRequestsInFlight_,
+                                       contextBudget_.available(now, contextInterval()));
         const int limit = contextBatchingSupported_ ? available : std::min(available, 1);
         QVector<GqlUsercardMessagePageRequest> requests;
         const auto tryRow = [&](int row, int budget) {
@@ -1787,9 +1831,8 @@ private:
         };
         if (journal_->isVisible() || preview_)
         {
-            const auto row = journal_->currentRow();
-            if (row >= 0 && !journal_->isRowHidden(row))
-                tryRow(row, SELECTED_PAGES);
+            if (selected >= 0)
+                tryRow(selected, SELECTED_PAGES);
             // Enumerate visible rows by pixel, skipping arbitrarily many
             // hidden filter results without scanning the full table.
             const int bottom = journal_->viewport()->height();
@@ -1808,10 +1851,7 @@ private:
 
         const int operationCount = int(requests.size());
         contextRequestsInFlight_ += operationCount;
-        // The first slots can share a round trip, while the next batch
-        // waits for the full per-operation request budget.
-        contextSpacingMs_ = (preview_ ? 45 : CONTEXT_PAGE_INTERVAL_MS) * operationCount;
-        contextSpacing_.start();
+        contextBudget_.consume(now, contextInterval(), operationCount);
         const QPointer<ModerationWorkspaceDialog> self(this);
         if (preview_)
         {
@@ -2547,8 +2587,12 @@ private:
         }
         const bool show = selected && pendingView();
         appealContext_->setVisible(show);
+        if (!show) historyView_->setBanTime({});
         if (preview_ && show)
+        {
+            historyView_->setBanTime(PREVIEW_ACTION_TIME);
             appealContext_->setText(uiText("Ban") + "  ·  " + localTime(PREVIEW_ACTION_TIME) + "  ·  ModExample");
+        }
         updateRequestText(appeal);
         refreshAppealContext();
         updateAppealButtons();
@@ -2822,7 +2866,7 @@ private:
     QSet<QString> contextInFlight_;
     QElapsedTimer contextSpacing_;
     int contextRequestsInFlight_ = 0;
-    int contextSpacingMs_ = 0;
+    JournalReadBudget contextBudget_;
     bool contextBatchingSupported_ = true;
     QHash<QString, MessagePtr> held_;
     QHash<QString, moderationWorkspace::Appeal> appeals_;

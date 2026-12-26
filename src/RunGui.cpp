@@ -246,6 +246,8 @@ void initSignalHandler()
 #ifndef QT_NO_SESSIONMANAGER
 void saveSessionState(Settings &settings)
 {
+    // A native session message can arrive while the first exit is unwinding.
+    if (isAppAboutToQuit()) return;
     auto *app = dynamic_cast<Application *>(tryGetApp());
     if (app == nullptr || app->getWindows() == nullptr)
     {
@@ -386,8 +388,9 @@ void runGui(QApplication &a, const Modes &modes, const Paths &paths,
     chatterino::NetworkManager::init();
 
     QObject::connect(qApp, &QApplication::aboutToQuit, [] {
+        if (isAppAboutToQuit()) return;
         auto *app = dynamic_cast<Application *>(tryGetApp());
-        assert(app != nullptr);
+        if (!app) return;
         app->aboutToQuit();
 
         getSettings()->requestSave();

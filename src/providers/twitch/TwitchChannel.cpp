@@ -16,6 +16,7 @@
 
 #include "Application.hpp"
 #include "common/Common.hpp"
+#include "common/ProfileDiskQueue.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"  // IWYU pragma: keep
 #include "common/QLogging.hpp"
@@ -4453,7 +4454,7 @@ QString channelBadgeCachePath(const QString &id)
     return getApp()->getPaths().cacheFilePath(id + u".twitch-channel-badges"_s);
 }
 
-void saveChannelBadgeCatalog(const QString &id, const HelixChannelBadges &catalog)
+void saveChannelBadgeCatalog(const QString &path, const HelixChannelBadges &catalog)
 {
     // Merge by exact set and version; older subscriptions may still appear
     // in restored history even if a newer response omits their artwork.
@@ -4463,7 +4464,10 @@ void saveChannelBadgeCatalog(const QString &id, const HelixChannelBadges &catalo
         {
             for (const auto &version : set.versions)
             {
-                if (set.setID.isEmpty() || version.id.isEmpty() || version.imageURL1x.string.isEmpty())
+                if (set.setID.isEmpty() || version.id.isEmpty() ||
+                    (version.imageURL1x.string.isEmpty() &&
+                     version.imageURL2x.string.isEmpty() &&
+                     version.imageURL4x.string.isEmpty()))
                 {
                     continue;
                 }
@@ -4475,12 +4479,17 @@ void saveChannelBadgeCatalog(const QString &id, const HelixChannelBadges &catalo
             }
         }
     };
-    QFile previous(channelBadgeCachePath(id));
+    QElapsedTimer clock;
+    clock.start();
+    QByteArray oldBytes;
+    QFile previous(path);
     if (previous.open(QIODevice::ReadOnly) && previous.size() <= 2 * 1024 * 1024)
     {
-        merge(HelixChannelBadges(QJsonDocument::fromJson(previous.readAll()).object()));
+        oldBytes = previous.readAll();
+        merge(HelixChannelBadges(QJsonDocument::fromJson(oldBytes).object()));
     }
     previous.close();
+    const auto read = clock.elapsed();
     merge(catalog);
     QJsonArray sets;
     for (const auto &[setId, entries] : merged)
@@ -4497,12 +4506,33 @@ void saveChannelBadgeCatalog(const QString &id, const HelixChannelBadges &catalo
     {
         return;
     }
-    QSaveFile file(channelBadgeCachePath(id));
     const auto bytes = QJsonDocument(QJsonObject{{"data", sets}}).toJson(QJsonDocument::Compact);
-    if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size())
+    if (bytes == oldBytes)
     {
-        file.commit();
+        // The general cache cleanup expires files by mtime after 14 days.
+        // Renew active catalogs sparingly, including historical versions.
+        const auto now = QDateTime::currentDateTimeUtc();
+        if (previous.fileTime(QFileDevice::FileModificationTime) > now.addDays(-7))
+            return;
+        if (previous.open(QIODevice::ReadWrite))
+        {
+            if (previous.setFileTime(now, QFileDevice::FileModificationTime))
+                return;
+            previous.close();
+        }
     }
+
+    const auto encoded = clock.elapsed();
+    QSaveFile file(path);
+    const bool written = file.open(QIODevice::WriteOnly) &&
+                         file.write(bytes) == bytes.size();
+    const auto beforeCommit = clock.elapsed();
+    if (!written || !file.commit())
+        qCWarning(chatterinoTwitch) << "Cannot persist Twitch badge catalog";
+    if (clock.elapsed() > 100)
+        qCWarning(chatterinoTwitch) << "Slow badge save (ms) read/merge/write/commit"
+                                    << read << encoded - read << beforeCommit - encoded
+                                    << clock.elapsed() - beforeCommit;
 }
 
 }  // namespace
@@ -4517,19 +4547,43 @@ void TwitchChannel::refreshBadges()
         return;
     }
 
+    const auto generation = ++this->channelBadgeRequestGeneration_;
     if (this->badgeSets_.accessConst()->empty())
     {
-        QFile file(channelBadgeCachePath(id));
-        if (file.open(QIODevice::ReadOnly) && file.size() <= 2 * 1024 * 1024)
-        {
-            const auto cached = QJsonDocument::fromJson(file.readAll());
-            if (cached.isObject() && cached.object().value("data").isArray())
-            {
-                this->addTwitchBadgeSets(HelixChannelBadges(cached.object()));
-            }
-        }
+        ProfileDiskQueue::badges().enqueue(
+            [weak = this->weakFromThis(), id, path = channelBadgeCachePath(id)] {
+                QFile file(path);
+                if (!file.open(QIODevice::ReadOnly) || file.size() > 2 * 1024 * 1024)
+                    return;
+                HelixChannelBadges cached(QJsonDocument::fromJson(file.readAll()).object());
+                if (cached.badgeSets.empty())
+                    return;
+                postToThread([weak, id, cached = std::move(cached)]() mutable {
+                    const auto channel = weak.lock();
+                    if (!channel || isAppAboutToQuit() || channel->roomId() != id)
+                        return;
+
+                    // Network and disk race. A late cache can still fill missing
+                    // historical versions, but never undo fresh Twitch artwork.
+                    {
+                        const auto live = channel->badgeSets_.accessConst();
+                        for (auto &set : cached.badgeSets)
+                        {
+                            const auto found = live->find(set.setID);
+                            if (found != live->end())
+                                std::erase_if(set.versions, [&](const auto &v) {
+                                    return found->second.contains(v.id);
+                                });
+                        }
+                    }
+                    if (std::ranges::any_of(cached.badgeSets, [](const auto &set) {
+                            return !set.versions.empty();
+                        }))
+                        channel->addTwitchBadgeSets(cached);
+                });
+            });
     }
-    this->requestChannelBadges(id, ++this->channelBadgeRequestGeneration_, 0);
+    this->requestChannelBadges(id, generation, 0);
 }
 
 void TwitchChannel::requestChannelBadges(const QString &id, uint64_t generation, int attempt)
@@ -4548,7 +4602,10 @@ void TwitchChannel::requestChannelBadges(const QString &id, uint64_t generation,
         if (auto shared = current())
         {
             shared->addTwitchBadgeSets(catalog);
-            saveChannelBadgeCatalog(id, catalog);
+            ProfileDiskQueue::badges().enqueue(
+                [path = channelBadgeCachePath(id), catalog] {
+                    saveChannelBadgeCatalog(path, catalog);
+                });
         }
     };
     const auto retry = [current, id, generation, attempt] {

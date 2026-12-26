@@ -1925,6 +1925,7 @@ void TwitchBadgePickerDialog::setStatus(const QString &text, bool error)
     this->statusIsError_ = error;
     if (!this->statusLabel_)
         return;
+    this->statusLabel_->setFont(this->globalTabButton_->font());
     this->statusLabel_->setText(text);
     this->statusLabel_->setVisible(!text.isEmpty());
     auto muted = this->theme->window.text;
@@ -2086,6 +2087,7 @@ void TwitchBadgePickerDialog::selectGlobal(const GqlBadge &badge)
                 return;
             self->actionInFlight_ = false;
             self->badges_.selectedGlobalBadge = previous;
+            self->updatePreview();
             self->setStatus(
                 MoltorinoAuth::normalizeAuthError("selecting badge", error),
                 true);
@@ -2126,6 +2128,7 @@ void TwitchBadgePickerDialog::deselectGlobal()
                 return;
             self->actionInFlight_ = false;
             self->badges_.selectedGlobalBadge = previous;
+            self->updatePreview();
             self->setStatus(
                 MoltorinoAuth::normalizeAuthError("deselecting badge", error),
                 true);
@@ -2139,6 +2142,8 @@ void TwitchBadgePickerDialog::selectChannel(const GqlBadge &badge)
     if (token.isEmpty())
         return;
 
+    const auto oldSelectedChannelBadge = this->badges_.selectedChannelBadge;
+    const auto oldUseCustomChannelBadge = this->badges_.useCustomChannelBadge;
     this->badges_.selectedChannelBadge = badge;
     this->badges_.useCustomChannelBadge = true;
     this->actionInFlight_ = true;
@@ -2161,10 +2166,13 @@ void TwitchBadgePickerDialog::selectChannel(const GqlBadge &badge)
             self->rebuildContent();
             self->animateBadgeApplied(badge, View::ChannelBadges);
         },
-        [self](const QString &error) {
+        [self, oldSelectedChannelBadge, oldUseCustomChannelBadge](const QString &error) {
             if (!self)
                 return;
             self->actionInFlight_ = false;
+            self->badges_.selectedChannelBadge = oldSelectedChannelBadge;
+            self->badges_.useCustomChannelBadge = oldUseCustomChannelBadge;
+            self->updatePreview();
             self->setStatus(
                 MoltorinoAuth::normalizeAuthError("selecting badge", error),
                 true);
@@ -2178,6 +2186,7 @@ void TwitchBadgePickerDialog::selectRole(const GqlBadge &badge)
     if (token.isEmpty())
         return;
 
+    const auto oldSelectedAuthorityBadge = this->badges_.selectedAuthorityBadge;
     this->badges_.selectedAuthorityBadge = badge;
     this->actionInFlight_ = true;
     this->rebuildContent();
@@ -2197,10 +2206,12 @@ void TwitchBadgePickerDialog::selectRole(const GqlBadge &badge)
                 uiText(QStringLiteral("Role badge set to: %1")).arg(badge.title));
             self->rebuildContent();
         },
-        [self](const QString &error) {
+        [self, oldSelectedAuthorityBadge](const QString &error) {
             if (!self)
                 return;
             self->actionInFlight_ = false;
+            self->badges_.selectedAuthorityBadge = oldSelectedAuthorityBadge;
+            self->updatePreview();
             self->setStatus(MoltorinoAuth::normalizeAuthError(
                                 "selecting role badge", error),
                             true);
@@ -2214,6 +2225,7 @@ void TwitchBadgePickerDialog::deselectChannel()
     if (token.isEmpty())
         return;
 
+    const auto oldUseCustomChannelBadge = this->badges_.useCustomChannelBadge;
     this->badges_.useCustomChannelBadge = false;
     this->actionInFlight_ = true;
     this->rebuildContent();
@@ -2233,10 +2245,12 @@ void TwitchBadgePickerDialog::deselectChannel()
                 uiText(QStringLiteral("Channel badge disabled.")));
             self->rebuildContent();
         },
-        [self](const QString &error) {
+        [self, oldUseCustomChannelBadge](const QString &error) {
             if (!self)
                 return;
             self->actionInFlight_ = false;
+            self->badges_.useCustomChannelBadge = oldUseCustomChannelBadge;
+            self->updatePreview();
             self->setStatus(
                 MoltorinoAuth::normalizeAuthError("deselecting badge", error),
                 true);
@@ -2250,6 +2264,7 @@ void TwitchBadgePickerDialog::setFlairHidden(bool hidden)
     if (token.isEmpty())
         return;
 
+    const auto oldIsBadgeModifierHidden = this->badges_.isBadgeModifierHidden;
     this->badges_.isBadgeModifierHidden = hidden;
     this->actionInFlight_ = true;
     this->rebuildContent();
@@ -2269,10 +2284,12 @@ void TwitchBadgePickerDialog::setFlairHidden(bool hidden)
                        : uiText(QStringLiteral("Badge flair shown.")));
             self->rebuildContent();
         },
-        [self](const QString &error) {
+        [self, oldIsBadgeModifierHidden](const QString &error) {
             if (!self)
                 return;
             self->actionInFlight_ = false;
+            self->badges_.isBadgeModifierHidden = oldIsBadgeModifierHidden;
+            self->updatePreview();
             self->setStatus(MoltorinoAuth::normalizeAuthError(
                                 "updating badge flair", error),
                             true);
@@ -2547,8 +2564,9 @@ void TwitchBadgePickerDialog::applySizeConstraints()
 QString TwitchBadgePickerDialog::authTokenOrMessage()
 {
     QString authError;
-    const auto auth = MoltorinoAuth::resolveCurrentUserToken(&authError);
-    if (auth.hasToken())
+    const auto selected = equip7tv::currentID();
+    const auto auth = MoltorinoAuth::resolveSelectedUserToken(&authError);
+    if (!selected.isEmpty() && auth.userId == selected && auth.hasToken())
         return auth.token;
 
     const auto message =

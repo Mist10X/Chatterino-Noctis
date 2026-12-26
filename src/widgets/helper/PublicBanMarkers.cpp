@@ -26,8 +26,6 @@ namespace {
 
 constexpr int MAX_ON_DEMAND = 8;
 constexpr int MAX_REVIEWED = 4096;
-constexpr qint64 FIRST_BACKOFF_MS = 4000;
-constexpr qint64 MAX_BACKOFF_MS = 120000;
 constexpr qint64 POSITIVE_TTL = 20 * 60 * 1000;
 constexpr qint64 NEGATIVE_TTL = 10 * 60 * 1000;
 constexpr qint64 RETRY_TTL = 60000;
@@ -106,8 +104,7 @@ bool PublicBanMarkers::updateSession()
         this->batchInFlight_.clear();
         this->superseded_.clear();
         this->nextExpiry_ = 0;
-        this->backgroundRetryAt_ = 0;
-        this->backgroundBackoff_ = 0;
+        this->visibleQueue_.resetRetries();
         if (authorized || !this->results_.isEmpty())
         {
             this->results_.clear();
@@ -227,7 +224,7 @@ void PublicBanMarkers::pumpOnDemand()
 void PublicBanMarkers::pumpVisible()
 {
     const auto now = this->clock_.elapsed();
-    if (!this->batchInFlight_.isEmpty() || now < this->backgroundRetryAt_ ||
+    if (!this->batchInFlight_.isEmpty() ||
         getApp()->getStreamerMode()->shouldHideModActions())
         return;
 
@@ -262,25 +259,22 @@ void PublicBanMarkers::pumpVisible()
         const auto batch = std::exchange(this->batchInFlight_, QStringList{});
         if (result)
         {
-            this->backgroundBackoff_ = 0;
-            this->backgroundRetryAt_ = 0;
             for (auto it = result->counts.cbegin(); it != result->counts.cend(); ++it)
             {
                 if (!this->superseded_.contains(it.key()))
                     this->saveCount(it.key(), it.value(),
                                     result->unresolvedChannelCounts.value(it.key()));
             }
-            if (!this->dispatch_.isActive())
-                this->dispatch_.start();
         }
-        else
-        {
-            this->backgroundBackoff_ = std::clamp(this->backgroundBackoff_ * 2,
-                                                   FIRST_BACKOFF_MS, MAX_BACKOFF_MS);
-            this->backgroundRetryAt_ = this->clock_.elapsed() + this->backgroundBackoff_;
-        }
+        const auto finished = this->clock_.elapsed();
         for (const auto &uid : batch)
-            this->superseded_.remove(uid);
+        {
+            if (!this->superseded_.remove(uid) &&
+                (!result || !result->counts.contains(uid)))
+                this->visibleQueue_.defer(uid, finished);
+        }
+        if (!this->dispatch_.isActive())
+            this->dispatch_.start();
     });
 }
 
@@ -331,6 +325,7 @@ void PublicBanMarkers::expireMarkers()
 void PublicBanMarkers::saveCount(const QString &uid, qint64 count,
                                 qint64 unresolvedChannelCount)
 {
+    this->visibleQueue_.resolved(uid);
     const auto visibleCount = unresolvedChannelCount > 0 ? count : 0;
     if (this->markerCount(uid) != visibleCount)
         this->queueRelayout();

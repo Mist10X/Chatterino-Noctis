@@ -5,6 +5,7 @@
 #include "controllers/moderationactions/ModerationAction.hpp"
 
 #include "messages/Image.hpp"
+#include "widgets/dialogs/JournalReadBudget.hpp"
 #include "mocks/BaseApplication.hpp"
 #include "mocks/EmoteController.hpp"
 #include "singletons/Resources.hpp"
@@ -108,4 +109,23 @@ TEST_F(ModerationActionTest, Parse)
 
         EXPECT_EQ(moderationAction.getType(), test.expectedType);
     }
+}
+
+TEST(JournalReadBudget, SelectionUsesFirstSlotAndKeepsRateAndBurstBounded)
+{
+    JournalReadBudget budget;
+    ASSERT_EQ(budget.available(0, 250), 3);
+    budget.consume(0, 250, 3);
+    EXPECT_EQ(budget.delay(0, 250, false), 750);
+    EXPECT_EQ(budget.delay(0, 250, true), 250);
+    EXPECT_EQ(budget.available(249, 250), 0);
+    for (int page = 1; page <= 24; ++page)
+    {
+        const auto now = 250 * page;
+        ASSERT_EQ(budget.available(now, 250), 1);
+        budget.consume(now, 250, 1);
+        EXPECT_EQ(budget.available(now, 250), 0);
+    }
+    EXPECT_EQ(budget.available(6750, 250), 3);
+    EXPECT_EQ(budget.available(100000, 250), 3);
 }

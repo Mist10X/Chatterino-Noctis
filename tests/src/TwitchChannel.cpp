@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/TwitchChannel.hpp"
+#include "common/ProfileDiskQueue.hpp"
+
+#include <QSemaphore>
 #include "providers/twitch/PredictionStake.hpp"
 
 #include "controllers/accounts/AccountController.hpp"
@@ -965,3 +968,30 @@ TEST(TwitchChannel, StalePinnedChatUnpinDoesNotClearNewerPin)
 }  // namespace
 
 }  // namespace chatterino
+
+TEST(ProfileDiskQueue, PreservesDeltasCoalescesSnapshotsAndFlushes)
+{
+    QSemaphore started, resume;
+    std::vector<int> written;
+    auto *caller = QThread::currentThread();
+    bool background = false;
+    chatterino::ProfileDiskQueue queue;
+    queue.enqueue([&] {
+        background = caller != QThread::currentThread();
+        started.release();
+        resume.acquire();
+        written.push_back(1);
+    });
+    const auto running = started.tryAcquire(1, 5000);
+    queue.replacePending([&] { written.push_back(2); });
+    queue.replacePending([&] { written.push_back(3); });
+    resume.release();
+    queue.flush();
+    ASSERT_TRUE(running);
+    EXPECT_TRUE(background);
+    EXPECT_EQ(written, (std::vector<int>{1, 3}));
+    queue.enqueue([&] { written.push_back(4); });
+    queue.enqueue([&] { written.push_back(5); });
+    queue.flush();
+    EXPECT_EQ(written, (std::vector<int>{1, 3, 4, 5}));
+}

@@ -1025,8 +1025,22 @@ void Notebook::resizeEvent(QResizeEvent *)
     this->performLayout();
 }
 
+void Notebook::setRestoringTabs(bool restoring)
+{
+    this->restoringTabs_ = restoring;
+    if (!restoring)
+    {
+        this->performLayout(false);
+    }
+}
+
 void Notebook::performLayout(bool animated)
 {
+    if (this->restoringTabs_)
+    {
+        return;
+    }
+
     // Normalize restored layouts, even when rearranging tabs is locked.
     for (int i = 1; !this->items_.empty() && this->canClosePage(this->items_.front().page) && i < this->items_.size(); ++i)
         if (!this->canClosePage(this->items_[i].page))

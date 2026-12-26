@@ -71,8 +71,6 @@ private:
     PublicBanBatchQueue visibleQueue_;
     QList<QString> onDemand_;
     QElapsedTimer clock_;
-    qint64 backgroundRetryAt_ = 0;
-    qint64 backgroundBackoff_ = 0;
     QTimer timer_;
     QTimer dispatch_;
     QTimer relayout_;

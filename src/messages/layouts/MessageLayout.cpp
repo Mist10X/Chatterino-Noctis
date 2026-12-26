@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "messages/layouts/MessageLayout.hpp"
+#include "messages/layouts/PendingLayoutImages.hpp"
 
 #include "messages/layouts/BanHistoryMarker.hpp"
 
@@ -432,7 +433,9 @@ void MessageLayout::setBanHistoryMarker(qint64 count, bool reviewed)
 bool MessageLayout::layout(const MessageLayoutContext &ctx,
                            bool shouldInvalidateBuffer)
 {
-    bool layoutRequired = false;
+    const auto images = PendingLayoutImages::take(this->pendingImages_);
+    bool layoutRequired = images == PendingLayoutImages::Change::Layout;
+    shouldInvalidateBuffer |= images == PendingLayoutImages::Change::Pixels;
 
     bool widthChanged = ctx.width != this->currentLayoutWidth_;
     layoutRequired |= widthChanged;
@@ -475,6 +478,8 @@ bool MessageLayout::layout(const MessageLayoutContext &ctx,
     }
 
     qreal oldHeight = this->container_.getHeight();
+    this->pendingImages_.reset();
+    const auto collecting = PendingLayoutImages::collect(this->pendingImages_);
     this->actuallyLayout(ctx);
     if (widthChanged || this->container_.getHeight() != oldHeight)
     {
@@ -700,6 +705,7 @@ void MessageLayout::paint(const MessagePaintContext &ctx,
         {
             pixmap->fill(Qt::transparent);
         }
+        const auto collecting = PendingLayoutImages::collect(this->pendingImages_);
         this->updateBuffer(pixmap, ctx);
     }
 

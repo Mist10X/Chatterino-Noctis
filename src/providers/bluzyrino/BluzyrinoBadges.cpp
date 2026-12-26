@@ -13,11 +13,9 @@
 #include "providers/twitch/TwitchChannel.hpp"
 #include "singletons/Paths.hpp"
 
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QSaveFile>
 #include <QTimer>
 #include <QUrl>
 
@@ -61,16 +59,20 @@ bool validUserId(const QString &id)
 
 }  // namespace
 
+struct BluzyrinoBadges::Parsed {
+    std::vector<Badge> catalog;
+    boost::unordered_flat_map<QString, std::vector<size_t>> users;
+};
+
 void BluzyrinoBadges::initialize()
 {
-    QFile cache(cachePath());
-    if (cache.open(QIODevice::ReadOnly))
-    {
-        this->applyPayload(cache.read(MAX_PAYLOAD_SIZE + 1));
-    }
-    QTimer::singleShot(3500, this, [this] {
-        this->requestBadges();
-    });
+    this->cache_.prepare<Parsed>(
+        this, cachePath(), MAX_PAYLOAD_SIZE, std::nullopt, parsePayload,
+        [this](Parsed &parsed) { return this->applyPayload(parsed); },
+        [this](bool, bool changed) {
+            if (changed) this->badgesUpdated.invoke();
+            QTimer::singleShot(3500, this, &BluzyrinoBadges::requestBadges);
+        });
 }
 
 std::vector<std::shared_ptr<const Emote>> BluzyrinoBadges::getBadges(
@@ -101,7 +103,7 @@ std::vector<std::shared_ptr<const Emote>> BluzyrinoBadges::getBadges(
     return {badge.emote};
 }
 
-bool BluzyrinoBadges::applyPayload(const QByteArray &payload)
+bool BluzyrinoBadges::parsePayload(const QByteArray &payload, Parsed &parsed)
 {
     if (payload.isEmpty() || payload.size() > MAX_PAYLOAD_SIZE)
     {
@@ -120,7 +122,7 @@ bool BluzyrinoBadges::applyPayload(const QByteArray &payload)
     {
         return false;
     }
-    std::vector<Badge> catalog;
+    auto &catalog = parsed.catalog;
     boost::unordered_flat_map<QString, size_t> indices;
     for (const auto &value : entries)
     {
@@ -141,7 +143,7 @@ bool BluzyrinoBadges::applyPayload(const QByteArray &payload)
         }
         catalog.push_back(std::move(badge));
     }
-    boost::unordered_flat_map<QString, std::vector<size_t>> users;
+    auto &users = parsed.users;
     size_t total = 0;
     std::vector<bool> assigned(catalog.size());
 
@@ -173,9 +175,13 @@ bool BluzyrinoBadges::applyPayload(const QByteArray &payload)
             }
         }
     }
-    std::unique_lock lock(this->mutex_);
+    return true;
+}
 
-    for (auto &badge : catalog)
+bool BluzyrinoBadges::applyPayload(Parsed &parsed)
+{
+    std::unique_lock lock(this->mutex_);
+    for (auto &badge : parsed.catalog)
     {
         const auto old =
             std::ranges::find(this->catalog_, badge.id, &Badge::id);
@@ -185,8 +191,8 @@ bool BluzyrinoBadges::applyPayload(const QByteArray &payload)
             badge.emote = old->emote;
         }
     }
-    this->catalog_ = std::move(catalog);
-    this->users_ = std::move(users);
+    this->catalog_.swap(parsed.catalog);
+    this->users_.swap(parsed.users);
     lock.unlock();
     notifyGlobalChatBadgesChanged();
     return true;
@@ -204,36 +210,27 @@ void BluzyrinoBadges::requestBadges()
         .timeout(8000)
         .caller(this)
         .onSuccess([this](const NetworkResult &result) {
-            const auto payload = result.getData();
-            if (!this->applyPayload(payload))
-            {
-                qCWarning(chatterinoApp)
-                    << "[Bluzyrino] Ignoring an invalid badge list.";
-                this->scheduleRefresh(false);
-                return;
-            }
-            QSaveFile file(cachePath());
-            if (file.open(QIODevice::WriteOnly) &&
-                file.write(payload) == payload.size())
-            {
-                file.commit();
-            }
-            this->badgesUpdated.invoke();
-            this->scheduleRefresh(true);
+            this->cache_.prepare<Parsed>(
+                this, cachePath(), MAX_PAYLOAD_SIZE, result.getData(), parsePayload,
+                [this](Parsed &parsed) { return this->applyPayload(parsed); },
+                [this](bool success, bool changed) {
+                    if (!success)
+                        qCWarning(chatterinoApp) << "[Bluzyrino] Ignoring an invalid badge list.";
+                    if (changed) this->badgesUpdated.invoke();
+                    this->scheduleRefresh(success);
+                });
         })
         .onError([this](const NetworkResult &result) {
             qCWarning(chatterinoApp)
                 << "[Bluzyrino] Badge request failed:" << result.formatError();
             this->scheduleRefresh(false);
         })
-        .finally([this] {
-            this->requestInFlight_ = false;
-        })
         .execute();
 }
 
 void BluzyrinoBadges::scheduleRefresh(bool success)
 {
+    this->requestInFlight_ = false;
     this->failures_ = success ? 0 : std::min(this->failures_ + 1, 3);
     auto delay = REFRESH_INTERVAL;
     if (this->failures_ == 1)

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/seventv/SeventvAPI.hpp"
+#include "providers/seventv/SeventvSnapshotStatus.hpp"
 
 #include "common/Literals.hpp"
 #include "common/network/NetworkRequest.hpp"
@@ -78,13 +79,15 @@ namespace chatterino {
 void SeventvAPI::getUserByTwitchID(
     const QString &twitchID,
     SuccessCallback<const QJsonObject &, const QByteArray &> &&onSuccess,
-    ErrorCallback &&onError, bool backgroundChatter, bool backgroundSnapshot)
+    ErrorCallback &&onError, bool backgroundChatter, bool backgroundSnapshot,
+    bool retryIncomplete)
 {
     auto sharedOnError = makeSharedErrorCallback(std::move(onError));
     auto request = tuneSeventvRequest(
         NetworkRequest(API_URL_USER.arg(twitchID), NetworkRequestType::Get));
     std::move(request)
         .attribute(noctis::BackgroundChatterAttribute, backgroundChatter)
+        .attribute(seventv::IncompleteSnapshotRetry, retryIncomplete)
         .timeout(backgroundSnapshot ? 12000 : CHANNEL_USER_TIMEOUT_MS)
         .concurrent()
         .onSuccess(makeJsonSuccessCallback(std::move(onSuccess), sharedOnError))

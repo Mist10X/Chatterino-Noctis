@@ -5,6 +5,7 @@
 #include "common/UiLanguage.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
+#    include "widgets/helper/ChatBanVisibility.hpp"
 #    include "widgets/helper/PublicBanMarkers.hpp"
 #endif
 #include "widgets/helper/ChannelView.hpp"
@@ -1339,9 +1340,7 @@ void ChannelView::initializeSignals()
 
     this->signalHolder_.managedConnect(
         getApp()->getWindows()->layoutRequested, [&](Channel *channel) {
-            if (this->isVisible() &&
-                (channel == nullptr ||
-                 this->underlyingChannel_.get() == channel))
+            if (channel == nullptr || this->underlyingChannel_.get() == channel)
             {
                 this->queueLayout();
             }
@@ -1350,11 +1349,17 @@ void ChannelView::initializeSignals()
     this->signalHolder_.managedConnect(
         getApp()->getWindows()->invalidateBuffersRequested,
         [this](Channel *channel) {
-            if (this->isVisible() &&
-                (channel == nullptr ||
-                 this->underlyingChannel_.get() == channel))
+            if (channel == nullptr || this->underlyingChannel_.get() == channel)
             {
-                this->invalidateBuffers();
+                if (this->isVisible())
+                {
+                    this->invalidateBuffers();
+                }
+                else
+                {
+                    this->bufferInvalidationQueued_ = true;
+                    this->layoutQueued_ = true;
+                }
             }
         });
 
@@ -1786,6 +1791,7 @@ void ChannelView::layoutVisibleMessages(
             const bool eligible = showBanMarkers && layoutFlags.has(MessageElementFlag::Username) &&
                 !author->userID.isEmpty() && !author->channelName.isEmpty() &&
                 author->platform == MessagePlatform::AnyOrTwitch &&
+                !chatBanVisibility().hidden(author->userID) &&
                 !author->flags.hasAny(MessageFlag::System, MessageFlag::Whisper,
                                       MessageFlag::AutoModOffendingMessage,
                                       MessageFlag::AutoModOffendingMessageHeader,
@@ -2384,10 +2390,14 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
         }
     };
     auto seen = std::make_shared<SeenAlerts>();
+    // Busy rooms must not evict mention IDs from the existing replay guard.
+    auto seenChat = std::make_shared<SeenAlerts>();
     auto snapshot = underlyingChannel->getMessageSnapshot();
+    auto remaining = snapshot.size();
 
     for (const auto &msg : snapshot)
     {
+        --remaining;
         if (!this->shouldIncludeMessage(msg))
         {
             continue;
@@ -2411,6 +2421,8 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
         if (msg->flags.hasAll(MessageFlag::Highlighted, MessageFlag::ShowInMentions))
             seen->first(msg->id);
+        else if (remaining < 512 && underlyingChannel->getType() == Channel::Type::Twitch)
+            seenChat->first(msg->id);
         this->channel_->addMessage(msg, MessageContext::Repost);
 
         if (this->showScrollbarHighlights())
@@ -2429,11 +2441,12 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
     // on new message
     this->channelConnections_.managedConnect(
         this->channel_->messageAppended,
-        [this, seen](MessagePtr &message,
+        [this, seen, seenChat](MessagePtr &message,
                      std::optional<MessageFlags> overridingFlags) {
             auto flags = overridingFlags.value_or(message->flags);
+            const bool mention = flags.hasAll(MessageFlag::Highlighted, MessageFlag::ShowInMentions);
             if (this->channel_->getType() == Channel::Type::Twitch &&
-                flags.hasAll(MessageFlag::Highlighted, MessageFlag::ShowInMentions))
+                (mention || (!message->id.isEmpty() && !flags.has(MessageFlag::System))))
             {
                 const auto &last = this->lastReadMessage_;
                 const auto read = last ? last->getMessagePtr() : MessagePtr{};
@@ -2445,7 +2458,7 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
                     read->serverReceivedTime.isValid() && message->serverReceivedTime.isValid() &&
                     (message->id == read->id ||
                      message->serverReceivedTime < read->serverReceivedTime);
-                if (!seen->first(message->id) || beforeRead)
+                if (!(mention ? seen : seenChat)->first(message->id) || beforeRead)
                 {
                     flags.set(MessageFlag::DoNotTriggerNotification);
                     overridingFlags = flags;
@@ -2476,11 +2489,13 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
 
     this->updateID();
 
-    this->queueLayout();
+    // Installing a merged history is a snapshot replacement, not a stream
+    // of new messages. Do not start a smooth scroll over the restored anchor.
+    this->queueLayout(this->context_ == Context::UserCard);
     if (this->context_ == Context::UserCard)
     {
-        // When the card is opened or its history channel is rebuilt, start at
-        // the latest messages. An explicit history anchor is restored separately.
+        // Reset the end after clearing the previous bounds. UserInfoPopup
+        // restores an explicit reading position separately if scrolled up.
         this->scrollBar_->scrollToBottom(false);
     }
     else if (!this->isVisible() && !this->scrollBar_->isVisible())
@@ -2690,10 +2705,19 @@ void ChannelView::messageAppended(MessagePtr &message,
                  .color = message->highlightColor,
                  .message = message});
         }
-        else
+        else if (!messageFlags->hasAny(MessageFlag::System, MessageFlag::ConnectedMessage,
+                                       MessageFlag::DisconnectedMessage, MessageFlag::ModerationAction) &&
+                 !message->flags.hasAny(MessageFlag::System, MessageFlag::ConnectedMessage,
+                                        MessageFlag::DisconnectedMessage, MessageFlag::ModerationAction) &&
+                 (!message->userID.isEmpty() || !message->loginName.isEmpty()) &&
+                 (message->platform != MessagePlatform::AnyOrTwitch ||
+                  (message->userID.isEmpty()
+                       ? message->loginName.compare(getApp()->getAccounts()->twitch.getCurrent()->getUserName(),
+                                                    Qt::CaseInsensitive) != 0
+                       : !TwitchChannel::isOwnAccountId(message->userID))))
         {
             this->tabHighlightRequested.invoke(
-                {.state = HighlightState::NewMessage});
+                {.state = HighlightState::NewMessage, .message = message});
         }
     }
 
@@ -2797,6 +2821,20 @@ void ChannelView::messageReplaced(size_t hint, const MessagePtr &prev,
                                             this->nukePreviewMessageIds_));
 
     this->messages_[index] = std::move(newItem);
+    if (this->context_ == Context::UserCard)
+    {
+        // A decoration response can fill a whole page at once.
+        if (!this->property("_noctisUsercardRowsQueued").toBool())
+        {
+            this->setProperty("_noctisUsercardRowsQueued", true);
+            QTimer::singleShot(0, this, [this] {
+                this->setProperty("_noctisUsercardRowsQueued", false);
+                this->queueLayout();
+                this->update();
+            });
+        }
+        return;
+    }
     this->queueLayout();
 }
 

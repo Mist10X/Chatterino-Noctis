@@ -1515,7 +1515,7 @@ public:
         QObject::connect(this->refresh, &QPushButton::clicked, this->q, [this] {
             if (this->list->model() == this->rolesModel)
             {
-                this->requestRoles();
+                this->requestRoles(true);
                 this->updateSummary();
             }
             else
@@ -2159,10 +2159,12 @@ public:
         this->pumpCommunityRequests(requestGeneration, force);
     }
 
-    void requestRoles()
+    void requestRoles(bool manual = false)
     {
+        // Only reuse a recent snapshot when switching views. Explicit refresh
+        // must always revalidate, but never start two concurrent requests.
         if (this->rolesState == SourceState::Pending ||
-            (this->rolesRefresh.isValid() &&
+            (!manual && this->rolesRefresh.isValid() &&
              !this->rolesRefresh.hasExpired(MODDEX_REFRESH_MS)))
         {
             return;
@@ -2189,6 +2191,7 @@ public:
             .timeout(8000)
             .followRedirects(false)
             .header("Accept", "application/json")
+            .header("Cache-Control", manual ? "no-cache" : "max-age=60")
             .onSuccess([this, name, displayName, finish](const NetworkResult &result) {
                 if (result.status() != 200 ||
                     result.getData().size() > MODDEX_MAX_BYTES)
@@ -2259,7 +2262,7 @@ public:
         {
             this->sources->setText(
                 this->rolesState == SourceState::Failed
-                    ? uiText(QStringLiteral("moddex unavailable · try again in a minute"))
+                    ? uiText(QStringLiteral("moddex unavailable · try again"))
                     : this->rolesState == SourceState::Pending
                         ? uiText(QStringLiteral("Loading channel roles…"))
                         : uiText(QStringLiteral("moddex · assigned roles")));

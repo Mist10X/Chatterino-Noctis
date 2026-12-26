@@ -8,6 +8,7 @@
 #include <QTemporaryDir>
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/eventsub/Connection.hpp"
+#include "providers/twitch/eventsub/HeldQueue.hpp"
 #include "twitch-eventsub-ws/messages/metadata.hpp"
 #include "twitch-eventsub-ws/payloads/automod-message-hold-v2.hpp"
 #include "providers/twitch/ModeratorExtension.hpp"
@@ -45,6 +46,10 @@
 #include "messages/Message.hpp"
 #include "messages/MessageBuilder.hpp"
 #include "messages/MessageThread.hpp"
+#include "messages/ReplyThreadHistory.hpp"
+#if __has_include("providers/twitch/AutoReplyMessage.hpp")
+#    include "providers/twitch/AutoReplyMessage.hpp"
+#endif
 #include "messages/EmoteModifierEffects.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
 #include "messages/Image.hpp"
@@ -93,6 +98,7 @@
 #include <QMenu>
 #include <QScopeGuard>
 #include <QTimer>
+#include <QScopedValueRollback>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -1227,6 +1233,13 @@ TEST(IrcMessageHandler, DropsProgressSuppressedOnlyInServiceText)
     EXPECT_EQ(count(":tmi.twitch.tv NOTICE #pajlada :Gifter's gift gave drops progress to 100 users!"), 0);
     EXPECT_EQ(count(R"(@msg-id=subgift;system-msg=Gifter\sgifted\sa\ssub! :tmi.twitch.tv USERNOTICE #pajlada)"), 1);
     EXPECT_EQ(count("@id=test;user-id=123;display-name=Test :test!test@test.tmi.twitch.tv PRIVMSG #pajlada :Twitch's gift gave drops progress to 12 users!"), 1);
+    EXPECT_EQ(count(R"(@msg-id=fixture;system-msg=Opened\sa\schest\sand\sgot\s1\semote(s)! :tmi.twitch.tv USERNOTICE #pajlada)"), 0);
+    EXPECT_EQ(count(R"(@historical=1;msg-id=fixture;system-msg=Opened\sa\schest\sand\sgot\s12\semote(s)! :tmi.twitch.tv USERNOTICE #pajlada)"), 0);
+    EXPECT_EQ(count(":tmi.twitch.tv NOTICE #pajlada :Opened a chest and got 1 emote(s)!"), 0);
+    EXPECT_EQ(count(":tmi.twitch.tv NOTICE #pajlada :Opened a chest and got 1 emote!"), 0);
+    EXPECT_EQ(count(":tmi.twitch.tv NOTICE #pajlada :Opened a chest and got 3 emotes!"), 0);
+    EXPECT_EQ(count(":tmi.twitch.tv NOTICE #pajlada :Opened a chest and got 3 emotes! More info"), 1);
+    EXPECT_EQ(count("@id=chest;user-id=123;display-name=Test :test!test@test.tmi.twitch.tv PRIVMSG #pajlada :Opened a chest and got 1 emote(s)!"), 1);
 }
 
 TEST(IrcMessageHandler, SevenTVBadgeReplacementInHistory)
@@ -1375,6 +1388,64 @@ TEST(IrcMessageHandler, RaidNoticeFromHistoryDoesNotGiveAnyoneABadge)
     EXPECT_EQ(parse("730002", ";is-raider=1"), 0);
     EXPECT_EQ(parse("730001", ";is-raider=0"), 0);
 }
+
+
+TEST(IrcMessageHandler, ReplyThreadRestoresMissingParentsOnce)
+{
+    auto make = [](const QString &id, int seconds, MessagePtr parent = {}) {
+        auto msg = std::make_shared<Message>();
+        msg->id = id;
+        msg->messageText = "same";
+        msg->serverReceivedTime = QDateTime::fromSecsSinceEpoch(seconds);
+        msg->replyParent = parent;
+        return msg;
+    };
+    auto root = make("root", 1);
+    auto thread = std::make_shared<MessageThread>(root);
+    auto first = make("first", 2, root);
+    auto middle = make("middle", 3, first);
+    auto last = make("last", 4, middle);
+    first->replyThread = last->replyThread = thread;
+    thread->addToThread(MessagePtr(first));
+    thread->addToThread(MessagePtr(last));
+    auto other = make("unrelated", 5);
+    auto copy = make("first", 2, root);
+    copy->replyThread = std::make_shared<MessageThread>(make("root", 1));
+    ReplyThreadHistory history(*thread);
+    const auto rows = history.initial(*thread, {root, copy, other, last});
+    EXPECT_EQ(rows, (std::vector<MessagePtr>{root, copy, middle, last}));
+    EXPECT_TRUE(history.incoming(first).empty());
+    EXPECT_TRUE(history.incoming(middle).empty());
+    EXPECT_TRUE(history.incoming(other).empty());
+    auto next = make("next", 6, last);
+    next->replyThread = copy->replyThread;
+    EXPECT_EQ(history.incoming(next), (std::vector<MessagePtr>{next}));
+    EXPECT_TRUE(history.incoming(make("next", 6, last)).empty());
+    auto missing = make("missing", 7, next);
+    auto child = make("child", 8, missing);
+    child->replyThread = thread;
+    EXPECT_EQ(history.incoming(child), (std::vector<MessagePtr>{missing, child}));
+    EXPECT_TRUE(history.incoming(missing).empty());
+    auto local = make("", 9, root);
+    EXPECT_EQ(history.incoming(local).size(), 1U);
+    EXPECT_TRUE(history.incoming(local).empty());
+    EXPECT_EQ(history.incoming(make("", 10, root)).size(), 1U);
+}
+
+#if __has_include("providers/twitch/AutoReplyMessage.hpp")
+TEST(IrcMessageHandler, AutoReplyExplicitAuthorGetsOneMention)
+{
+    using autoreply::hasAuthorMention;
+    EXPECT_TRUE(hasAuthorMention("the_joskiy", u"@the_joskiy Night Concierge"));
+    EXPECT_TRUE(hasAuthorMention("MyNick", u" @mynick, hello"));
+    EXPECT_TRUE(hasAuthorMention("MyNick", u"@MyNick"));
+    EXPECT_FALSE(hasAuthorMention("MyNick", u"@MyNick_2"));
+    EXPECT_FALSE(hasAuthorMention("MyNick", u"@MyNick2"));
+    EXPECT_FALSE(hasAuthorMention("MyNick", u"hello @MyNick"));
+    EXPECT_FALSE(hasAuthorMention("MyNick", u"Night Concierge"));
+    EXPECT_FALSE(hasAuthorMention("MyNick", u""));
+}
+#endif
 
 TEST(IrcMessageHandler, ReplyButtonTargetsMessageInsideAnExistingThread)
 {
@@ -1611,7 +1682,7 @@ TEST(IrcMessageHandler, ModerationWorkspaceRequiresActiveModsGrantAndChannelRole
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.openAccess = true;
-    policy.source = "return function() return 1 end";
+    policy.source = "noctis-native-v1";
     auto configure = [&](const QString &account, const QStringList &rooms) {
         ModeratorAutoRepliesTestAccess::configure(*module, policy, account, rooms, "testroom");
     };
@@ -1679,7 +1750,7 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.openAccess = true;
-    policy.source = "return function() return nil end";
+    policy.source = "noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "730601",
                                               {"repeattest"}, "repeattest");
 
@@ -1789,7 +1860,7 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.openAccess = true;
-    policy.source = "return function() return nil end";
+    policy.source = "noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module, policy, uid, {"raidtest", "subtest"}, "raidtest");
     // Event rules are independent of the switch for replies to chat messages.
     ModeratorAutoRepliesTestAccess::reloadRules(*module);
@@ -1902,7 +1973,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed = {"1000"};
     policy.minimumCooldown = 0;
-    policy.source = "return function(text,rules) for i=1,#rules do if text==rules[i].triggers[1] then return i end end end";
+    policy.source = "noctis-native-v1";
     auto confirmedRoom = std::make_shared<TwitchChannel>("example");
     TwitchChannelTestAccess::setRoomId(*confirmedRoom, "11148817");
     app.twitch.mockChannels["example"] = confirmedRoom;
@@ -2036,8 +2107,15 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     auto channel = std::make_shared<TwitchChannel>("example");
     TwitchChannelTestAccess::setMod(*channel, true);
     int sends = 0;
+    int refused = 0;
     pajlada::Signals::ScopedConnection connection(channel->sendReplySignal.connect(
         [&](const QString &text, const QString &id, bool &sent) {
+            if (id == "local-rejection")
+            {
+                ++refused;
+                sent = false;
+                return;
+            }
             ++sends;
             EXPECT_EQ(text, sends == 3 ? "delayed answer" : "fixture answer");
             EXPECT_EQ(id, sends == 3 ? "delayed-event" :
@@ -2064,6 +2142,10 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     incoming("moderator", true, "moderator/1");
     EXPECT_EQ(sends, 0);
     incoming("missing-word", true, "", "fixture questions");
+    EXPECT_EQ(sends, 0);
+    incoming("local-rejection", true);
+    incoming("local-rejection", true);
+    EXPECT_EQ(refused, 1);
     EXPECT_EQ(sends, 0);
     incoming("live-event", true);
     EXPECT_EQ(sends, 1);
@@ -2230,7 +2312,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     EXPECT_TRUE(module->hasGrant());
 }
 
-TEST(IrcMessageHandler, ModeratorAutoReplyCanMentionTheAuthorWithoutReplying)
+static void checkSingleAuthorMention(const QString &answer, bool mentionMode)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
     initializeHelix(&app.helix);
@@ -2244,9 +2326,9 @@ TEST(IrcMessageHandler, ModeratorAutoReplyCanMentionTheAuthorWithoutReplying)
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed = {"1000"};
-    policy.source = "return function(text,rules) if #rules>0 and text==rules[1].triggers[1] then return 1 end end";
+    policy.source = "noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "1000", {"example"}, "example",
-        static_cast<unsigned>(moderator::SenderRole::Vip), "Fixture answer", false, 5, true);
+        static_cast<unsigned>(moderator::SenderRole::Vip), answer, false, 5, mentionMode);
     auto channel = std::make_shared<TwitchChannel>("example");
     TwitchChannelTestAccess::setRoomId(*channel, "3000");
     TwitchChannelTestAccess::setMod(*channel, true);
@@ -2272,6 +2354,21 @@ TEST(IrcMessageHandler, ModeratorAutoReplyCanMentionTheAuthorWithoutReplying)
     EXPECT_EQ(replies, 0);
 }
 
+TEST(IrcMessageHandler, ModeratorAutoReplyCanMentionTheAuthorWithoutReplying)
+{
+    checkSingleAuthorMention("Fixture answer", true);
+}
+
+TEST(IrcMessageHandler, ExplicitAuthorMentionInThreadMode)
+{
+    checkSingleAuthorMention("@{user} Fixture answer", false);
+}
+
+TEST(IrcMessageHandler, ExplicitAuthorMentionInMentionMode)
+{
+    checkSingleAuthorMention("@{user} Fixture answer", true);
+}
+
 TEST(IrcMessageHandler, ModeratorAutoRepliesSelectedRoleAndCategoryReply)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
@@ -2287,7 +2384,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesSelectedRoleAndCategoryReply)
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed = {"1000"};
-    policy.source = "return function(text,rules) if #rules>0 and text==rules[1].triggers[1] then return 1 end end";
+    policy.source = "noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "1000", {"example"}, "example",
         static_cast<unsigned>(moderator::SenderRole::Vip), "Playing {game}");
     auto channel = std::make_shared<TwitchChannel>("example");
@@ -2629,7 +2726,7 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
     moderator::Policy policy;
     policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
-    policy.allowed={"730201"};policy.source="return function(t,r) return nil end";
+    policy.allowed={"730201"};policy.source="noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module,policy,"730201",{"heldfixture"},"heldfixture");
     auto channel=std::make_shared<TwitchChannel>("heldfixture");
     TwitchChannelTestAccess::setRoomId(*channel,"730202");
@@ -2656,7 +2753,7 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
         EXPECT_EQ(name,"heldfixture"); ++rosterCalls; success(mods,vips);
     });
     EXPECT_CALL(app.helix,getUserById(QString("730203"),testing::_,testing::_))
-        .Times(3)
+        .Times(4)
         .WillRepeatedly([](auto,auto done,auto){done(HelixUser(QJsonObject{{"id","730203"},{"login","helduser"},{"type",""}}));});
     EXPECT_CALL(app.helix,getUserById(QString("730204"),testing::_,testing::_))
         .WillOnce([](auto,auto done,auto){done(HelixUser(QJsonObject{{"id","730204"},{"login","heldvip"},{"type",""}}));});
@@ -2666,6 +2763,8 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     EXPECT_CALL(app.helix,deleteChatMessages(testing::_,testing::_,testing::_,testing::_,testing::_)).Times(0);
     auto observe=[&](QString messageId,QString sender,QString loginName,QString text,qint64 age=0){
         const auto now=QDateTime::currentMSecsSinceEpoch();
+        if (messageId != id)
+            heldqueue::hold("730202","730201","automod_" + messageId,{{},sender,text,{},{}});
         observeAutoModerationHeldMessage(*channel,"730202",sender,loginName,messageId,text,now-age,now);
         drainModerationIo();
     };
@@ -2690,6 +2789,12 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     eventsub::Connection connection;
     eventsub::lib::messages::Metadata metadata{};
     metadata.messageTimestamp=std::chrono::system_clock::now();
+    eventsub::Connection previous;
+    previous.markRequestSubscribed({"automod.message.hold", "2", "730200", {}});
+    previous.onAutomodMessageHold(metadata, payload);
+    EXPECT_EQ(heldqueue::pendingCount("730202", "730200"), 0);
+    EXPECT_EQ(rosterCalls, 0);
+    connection.markRequestSubscribed({"automod.message.hold", "2", "730201", {}});
     connection.onAutomodMessageHold(metadata,payload);
     // Duplicate arrival before the durable reservation callback must
     // neither dispatch early nor perform a second role lookup.
@@ -2728,11 +2833,21 @@ TEST(IrcMessageHandler, HeldAutoModBanRequiresVerifiedRoleAndDeduplicatesApprova
     observe("534955fe-feea-4a0a-83c6-172acbd96965","730203","helduser","timeout fixture");
     EXPECT_EQ(timeouts,1);
     EXPECT_EQ(rosterCalls,4);
+    const QString cancelled = "534955fe-feea-4a0a-83c6-172acbd96966";
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    heldqueue::hold("730202","730201","automod_" + cancelled,{{},"730203","p",{},{}});
+    observeAutoModerationHeldMessage(*channel,"730202","730203","helduser",cancelled,"p",now,now);
+    heldqueue::resolve("730202","730201","automod_" + cancelled);
+    drainModerationIo();
+    EXPECT_EQ(rosterCalls,5);
+    EXPECT_EQ(bans,1);
+    heldqueue::feeds().remove({"730202", "730201"});
     setAutoModerationRoleFetcherForTesting({});
     QFile file(path);
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
     const auto entries=readModerationData(file)["journal"].toArray();
-    ASSERT_EQ(entries.size(),4);
+    ASSERT_EQ(entries.size(),5);
+    EXPECT_EQ(entries[4].toObject()["status"].toString(),"Action canceled");
     EXPECT_EQ(entries[0].toObject()["status"].toString(),"Action confirmed");
     EXPECT_EQ(entries[1].toObject()["status"].toString(),"Protected or excluded target");
     EXPECT_EQ(entries[2].toObject()["status"].toString(),"Action confirmed");
@@ -2770,7 +2885,7 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
     auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
     moderator::Policy policy;
     policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
-    policy.allowed={"730301"};policy.source="return function(t,r) return nil end";
+    policy.allowed={"730301"};policy.source="noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module,policy,"730301",{"modulefixture"},"modulefixture");
     auto channel=std::make_shared<TwitchChannel>("modulefixture");
     TwitchChannelTestAccess::setRoomId(*channel,"730302");
@@ -2803,6 +2918,7 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
         .WillOnce([&](auto,auto,auto,auto done,auto){++deletions;done();});
     auto held=[&](QString text) {
         const auto now=QDateTime::currentMSecsSinceEpoch();
+        heldqueue::hold("730302","730301","automod_" + heldId,{{},"730303",text,{},{}});
         observeAutoModerationHeldMessage(*channel,"730302","730303","moduleuser",heldId,text,now,now);
         drainModerationIo();
     };
@@ -2817,6 +2933,9 @@ TEST(IrcMessageHandler, ModuleV3HotUpdateKeepsMatchersAndOnlyBuiltInActions)
     };
     held("p"); // definition unavailable; no fallback or network lookup
     EXPECT_EQ(bans,0);
+    // Signed modules are process-wide. Other fixtures start from the built-in
+    // bundle and must never need to downgrade an installed package.
+    QScopedValueRollback<moderatorextension::Store> restoreModule(moderatorextension::store());
     ASSERT_EQ(moderatorextension::store().offer(first),moderatorextension::Store::Result::Activated);
     held("P"); // signed matching definition is case-sensitive
     EXPECT_EQ(bans,0);
@@ -2931,7 +3050,7 @@ TEST(IrcMessageHandler, AutoModerationGroupsSaveAndOrganizeMoreThanOneHundredRul
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed = {"730501"};
-    policy.source = "return function(t,r) return nil end";
+    policy.source = "noctis-native-v1";
 
     auto first = std::make_shared<TwitchChannel>("fixture_groups_a");
     auto second = std::make_shared<TwitchChannel>("fixture_groups_b");
@@ -3208,7 +3327,7 @@ TEST(IrcMessageHandler, AntiSpamLiveChatWarningsActionsAndEditor)
     policy.version = "1.0.0";
     policy.expires = QDateTime::currentDateTimeUtc().addDays(1);
     policy.allowed = {"730801"};
-    policy.source = "return function(t,r) return nil end";
+    policy.source = "noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module, policy, "730801",
         {live->getName(), guest->getName(), banned->getName(), deleted->getName(), test->getName()}, live->getName());
 
@@ -3443,7 +3562,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
     auto module = std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
     moderator::Policy policy;
     policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
-    policy.allowed={"730001"};policy.source="return function(t,r) return nil end";
+    policy.allowed={"730001"};policy.source="noctis-native-v1";
     auto ch=std::make_shared<TwitchChannel>("automodtest");
     TwitchChannelTestAccess::setRoomId(*ch,"730002");
     TwitchChannelTestAccess::setMod(*ch,true);
@@ -3465,6 +3584,7 @@ TEST(IrcMessageHandler, AutoModerationPilotUsesLiveEventsAndFiniteActions)
         file.write(QJsonDocument(QJsonObject{{"schema",1},{"channels",QJsonObject{{"automodtest",encode(config)}}},{"journal",QJsonArray{}}}).toJson());
     }
     int actions=0;
+    QScopedValueRollback<moderatorextension::Store> restoreModule(moderatorextension::store());
     const auto extensionFixture=qEnvironmentVariable("NOCTIS_MODERATOR_EXTENSION_PACKAGES");
     const bool hasV2=!extensionFixture.isEmpty() &&
         QFile::exists(QDir(extensionFixture).filePath("NoctisModerator-2.1.0.json"));
@@ -3830,7 +3950,7 @@ TEST(IrcMessageHandler, AutoModerationWordsCanPermanentlyBanOnlyInAuthorizedChan
     auto module=std::unique_ptr<ModeratorAutoReplies>(&ModeratorAutoReplies::instance());
     moderator::Policy policy;
     policy.revision=1;policy.version="1.0.0";policy.expires=QDateTime::currentDateTimeUtc().addDays(1);
-    policy.allowed={"730101"};policy.source="return function(t,r) return nil end";
+    policy.allowed={"730101"};policy.source="noctis-native-v1";
     ModeratorAutoRepliesTestAccess::configure(*module,policy,"730101",{"banfixture"},"banfixture");
     auto ch=std::make_shared<TwitchChannel>("banfixture");
     TwitchChannelTestAccess::setRoomId(*ch,"730102");
