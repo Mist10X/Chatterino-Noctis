@@ -5,6 +5,7 @@
 #include "providers/twitch/TwitchAccount.hpp"
 
 #include "providers/twitch/AutoReplyFollowage.hpp"
+#include "providers/twitch/UsercardRoleAccess.hpp"
 #include "providers/twitch/eventsub/HeldQueue.hpp"
 
 #include "Application.hpp"
@@ -123,6 +124,8 @@ bool TwitchAccount::setOAuthClient(const QString &newClientID)
     }
 
     autoreply::forgetFollowageScopes(this);
+    if (cardroles::broadcasterAccess.lock().get() == this)
+        cardroles::setBroadcasterAccess({});
     this->oauthClient_ = newClientID;
     this->helixChatWriteScope_ = false;
 
@@ -137,6 +140,8 @@ bool TwitchAccount::setOAuthToken(const QString &newOAuthToken)
     }
 
     autoreply::forgetFollowageScopes(this);
+    if (cardroles::broadcasterAccess.lock().get() == this)
+        cardroles::setBroadcasterAccess({});
     this->oauthToken_ = newOAuthToken;
     this->helixChatWriteScope_ = false;
 

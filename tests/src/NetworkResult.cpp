@@ -4,6 +4,7 @@
 
 #include "common/network/DirectFirstPolicy.hpp"
 #include "common/network/NetworkResult.hpp"
+#include "common/network/PublicLastMessageApi.hpp"
 
 #include "Test.hpp"
 #include "providers/seventv/SeventvSnapshotStatus.hpp"
@@ -11,6 +12,40 @@
 #include "widgets/helper/PublicBanBatchQueue.hpp"
 
 using namespace chatterino;
+
+TEST(PublicLastMessageApi, ChecksIdentityFreshnessAndShape)
+{
+    using namespace noctis;
+    constexpr qint64 now = 1800000000000;
+    QJsonObject last{{"channel", "morphe_ya"}, {"at_ms", now - 1000}};
+    const auto parse = [&last](const QString &uid = "42") {
+        return parseLastMessage({{"user", "42"}, {"last", last}}, uid, now);
+    };
+    auto result = parse();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->channel, "morphe_ya");
+    EXPECT_EQ(result->atMs, now - 1000);
+    EXPECT_FALSE(parse("43"));
+    EXPECT_FALSE(validLastMessageUser("0"));
+    EXPECT_FALSE(validLastMessageUser("042"));
+    EXPECT_FALSE(validLastMessageUser("42\n"));
+    EXPECT_FALSE(parseLastMessage({{"user","42"}}, "42", now));
+    const auto empty = parseLastMessage({{"user","42"}, {"last", QJsonValue::Null}}, "42", now);
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->channel.isEmpty());
+    last.insert("channel", "../other");
+    EXPECT_FALSE(parse());
+    last.insert("channel", "kopsteep");
+    last.insert("at_ms", now + 60001);
+    EXPECT_FALSE(parse());
+    last.insert("at_ms", now - 86400000);
+    EXPECT_FALSE(parse());
+    last.insert("at_ms", "1800000000000");
+    EXPECT_FALSE(parse());
+    last.insert("at_ms", now);
+    last.insert("text", "unexpected");
+    EXPECT_FALSE(parse());
+}
 
 TEST(SeventvSnapshot, DistinguishesEmptyMissingAndMisdirectedData)
 {

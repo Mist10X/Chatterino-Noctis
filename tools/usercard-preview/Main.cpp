@@ -97,6 +97,7 @@
 #    include "HistoryChecks.hpp"
 #    include "RolesChecks.hpp"
 #    include "widgets/dialogs/UserInfoPopup.hpp"
+#    include "widgets/dialogs/UsercardRoleButtons.hpp"
 #    include "widgets/dialogs/UsercardInventory.hpp"
 #    include "widgets/helper/UsercardResizeGrip.hpp"
 #    include "widgets/helper/UsercardChrome.hpp"
@@ -1914,6 +1915,101 @@ int main(int argc, char **argv)
             const auto path = parser.value(QStringLiteral("screenshot"));
             if (!path.isEmpty())
                 card.grab().save(reasons.empty() ? path : path + QStringLiteral(".reasons.png"));
+            if (reasons.empty())
+            {
+                auto *buttons = dynamic_cast<cardroles::Buttons *>(
+                    card.findChild<QWidget *>("UsercardRoleActions"));
+                check("No role controls on an unprivileged card", buttons && buttons->isHidden());
+                if (buttons)
+                {
+                    const auto *ban = card.findChild<QWidget *>("UsercardLocalBan");
+                    const auto original = ban ? ban->geometry() : QRect{};
+                    for (auto role : {cardroles::Role::None, cardroles::Role::Moderator, cardroles::Role::Vip})
+                    {
+                        buttons->present(role);
+                        owntimeout::pump(70);
+                        check("Right side of local ban row, no punishment displacement", ban &&
+                            ban->parentWidget() == buttons->parentWidget() &&
+                            buttons->parentWidget()->objectName() == "UsercardLocalModerationActions" &&
+                            ban->geometry() == original &&
+                            buttons->geometry().left() > ban->geometry().right() &&
+                            std::abs(buttons->geometry().center().y() - ban->geometry().center().y()) <= 1 &&
+                            buttons->parentWidget()->width() - buttons->geometry().right() <= 16);
+                        auto controls = buttons->findChildren<QToolButton *>();
+                        const auto enabled = std::count_if(controls.begin(), controls.end(),
+                            [](auto *btn) { return btn->isEnabled(); });
+                        check("Only compatible actions enabled", controls.size() == 2 &&
+                              enabled == (role == cardroles::Role::None ? 2 : 1));
+                        for (auto *btn : controls)
+                        {
+                            const auto raster = btn->grab().toImage();
+                            const auto inset = raster.width() / 5;
+                            const auto bg = raster.pixelColor(inset, inset);
+                            int ink = 0;
+                            for (int y = inset; y < raster.height() - inset; ++y)
+                                for (int x = inset; x < raster.width() - inset; ++x)
+                                    if (std::abs(raster.pixelColor(x, y).value() - bg.value()) > 18)
+                                        ++ink;
+                            check("Noctis role glyph with an accessible action",
+                                  btn->isVisibleTo(&card) && btn->text().isEmpty() &&
+                                  btn->toolButtonStyle() == Qt::ToolButtonIconOnly &&
+                                  ink > raster.width() / 2 &&
+                                  !btn->accessibleName().isEmpty() &&
+                                  !btn->toolTip().isEmpty() && btn->iconSize().width() + 5 <= btn->width() &&
+                                  btn->width() == btn->height() &&
+                                  buttons->geometry().right() <= buttons->parentWidget()->width());
+                        }
+                        if (!path.isEmpty())
+                            card.grab().save(path + ".role-" + QString::number(int(role)) + ".png");
+                    }
+                    buttons->refresh(true);
+                    check("Row hidden on rights loss", buttons->isHidden());
+                }
+#    ifdef NOCTIS_PUBLIC_RELAY
+                auto *last = dynamic_cast<Label *>(card.findChild<QWidget *>("UsercardLastMessage"));
+                check("No last-message placeholder without evidence",
+                      last && last->parentWidget()->isHidden());
+                if (last)
+                {
+                    const auto stamp = QDateTime::currentDateTime().addSecs(-300);
+                    auto line = std::make_shared<Message>();
+                    line->id = "test-live-1";
+                    line->userID = data.userId;
+                    line->loginName = data.login;
+                    line->channelName = data.messages->getName();
+                    line->serverReceivedTime = stamp;
+                    data.messages->addMessage(line, MessageContext::Repost);
+                    owntimeout::pump(70);
+                    check("Open card receives a local Twitch message without server access",
+                          last->isVisibleTo(&card) && last->getText().contains(line->channelName) &&
+                          last->getText().contains(stamp.toString("dd.MM.yyyy HH:mm")) &&
+                          last->getFontStyle() == FontStyle::UiTabs);
+                    if (!path.isEmpty())
+                        card.grab().save(path + ".last-message.png");
+                    auto older = line->clone();
+                    older->id = "test-late-history";
+                    older->serverReceivedTime = stamp.addSecs(-600);
+                    data.messages->addMessagesAtStart({older});
+                    check("Delayed history cannot displace the newer local message",
+                          last->getText().contains(stamp.toString("dd.MM.yyyy HH:mm")));
+                    auto erased = line->clone();
+                    erased->flags.set(MessageFlag::Disabled);
+                    data.messages->replaceMessage(line, erased);
+                    check("Deletion falls back to the preceding public message",
+                          last->getText().contains(older->serverReceivedTime.toString("dd.MM.yyyy HH:mm")));
+                    data.userId = "4747";
+                    card.setOfflinePreviewData(data);
+                    check("Reusing the card cannot expose the previous identity",
+                          last->parentWidget()->isHidden() && last->getText().isEmpty());
+                    data.userId = line->userID;
+                    card.setOfflinePreviewData(data);
+                    check("Existing history is read when a card changes target", !last->getText().isEmpty());
+                    data.messages->clearMessages();
+                    check("Clearing the channel removes the fact and its space",
+                          last->getText().isEmpty() && last->parentWidget()->isHidden());
+                }
+#    endif
+            }
         };
         run({});
         run({"spam", "spoiler", "spam", "spam", "spoiler"});

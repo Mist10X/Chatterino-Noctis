@@ -4,6 +4,7 @@
 
 #include "providers/twitch/api/AppealActions.hpp"
 #include "providers/twitch/api/UsercardModeration.hpp"
+#include "providers/twitch/api/UsercardChannelRoles.hpp"
 #include "providers/twitch/api/TwitchGql.hpp"
 #include "providers/twitch/api/TimedChatRestriction.hpp"
 #include "controllers/accounts/AccountController.hpp"
@@ -2925,6 +2926,43 @@ void TwitchGql::getAppealComments(const QString &channelId, const QString &targe
 {
     requestAppealPage(channelId, targetId, cursor, oauthToken, caller,
                       AppealHistory::Comments, std::move(success), std::move(failure), tv);
+}
+
+// Lead moderators use the same signed-in Twitch session as /mod and /vip.
+// Read actual membership, independent of the badges on an old chat message.
+void cardroles::readLeadRoles(const Target &key, const QString &token,
+                              const QObject *caller, Result done,
+                              const QString &after, int depth)
+{
+    if (!caller || key.access != Access::Lead || token.isEmpty() || depth >= 10)
+        return done(std::nullopt);
+    constexpr auto QUERY = R"gql(
+        query NoctisCardRoles($room:ID!, $channel:String!, $user:ID!, $after:Cursor) {
+          currentUser { id }
+          target:user(id:$user) { id login isModerator(channelID:$channel) }
+          owner:user(id:$room) {
+            id
+            vips(first:100, after:$after) {
+              pageInfo { hasNextPage }
+              edges { cursor node { id } }
+            }
+          }
+        }
+    )gql";
+    QJsonObject vars{{"room",key.room},{"channel",key.room},{"user",key.user}};
+    if (!after.isEmpty()) vars.insert("after",after);
+    makeGqlRequest(QUERY, vars, token)
+        .caller(caller)
+        .timeout(5000)
+        .onSuccess([=](const NetworkResult &result) {
+            auto page = parseLeadPage(firstPayloadObject(result.parseJsonValue()), key);
+            if (!page) return done(std::nullopt);
+            if (page->next.isEmpty()) return done(page->role);
+            if (page->next == after) return done(std::nullopt);
+            readLeadRoles(key, token, caller, done, page->next, depth+1);
+        })
+        .onError([done](const NetworkResult &) { done(std::nullopt); })
+        .execute();
 }
 
 TwitchGql::CardModeration TwitchGql::parseCardModeration(

@@ -9,6 +9,7 @@
 #include "common/Common.hpp"
 #include "common/network/NetworkProxy.hpp"
 #include "common/network/NetworkRequest.hpp"
+#include "providers/twitch/NoctisBadgeCatalog.hpp"
 #include "common/network/PublicContentPath.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/network/RetryAfterDelay.hpp"
@@ -916,6 +917,22 @@ void Image::actuallyLoad(bool refreshCache)
         return true;
     };
 
+    if (this->url_.string.startsWith(u"noctisbadge:"))
+    {
+        personal_badges::load(this->url_.string, [onSuccess, onFailure](QByteArray data) {
+            if (data.isEmpty())
+            {
+                onFailure(true);
+                return;
+            }
+            QThreadPool::globalInstance()->start([onSuccess, data = std::move(data)]() mutable {
+                if (!isAppAboutToQuit())
+                    onSuccess(NetworkResult{NetworkResult::NetworkError::NoError,
+                                            200, std::move(data)});
+            });
+        });
+        return;
+    }
     if (this->url_.string.startsWith(u":/"))
     {
         QThreadPool::globalInstance()->start([onSuccess = std::move(onSuccess),

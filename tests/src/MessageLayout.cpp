@@ -3,6 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 #include "messages/layouts/MessageLayout.hpp"
+#include "providers/twitch/NoctisBadgeCatalog.hpp"
+#include <QBuffer>
+#include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QTimer>
 
 #include "Application.hpp"
 #include "common/UiLanguage.hpp"
@@ -288,6 +298,279 @@ TEST(AnimationRegions, OverlapAndResizeDoNotLoseOrRetainPixels)
     EXPECT_EQ(pending.advance(), QRegion(image.intersected(smaller)));
     pending.beginPaint(QRect(50, 0, 40, 50), smaller);
     EXPECT_EQ(pending.advance(), QRegion(QRect(20, 0, 30, 50)));
+}
+
+TEST(NoctisBadge, LiveCatalogUpdatesAndReusesVerifiedArtwork)
+{
+    MockApplication app;
+    namespace badges = personal_badges;
+    app.settings.mist1xShowBadge = true;
+    app.settings.showBadgesChatterino = true;
+    // The test checks the 1x image first. Another fixture may have selected 2x.
+    app.settings.emoteScale = 1.F;
+    app.settings.animateEmotes = false;
+    auto *timer = app.emotes.getGIFTimer();
+    timer->initialize();
+    QTemporaryDir cache;
+    ASSERT_TRUE(cache.isValid());
+    QTcpServer server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost, 0));
+    const auto url = QUrl(QStringLiteral("http://127.0.0.1:%1/v1/badges/noctis").arg(server.serverPort()));
+    const auto digest = [](const QByteArray &v) {
+        return QCryptographicHash::hash(v, QCryptographicHash::Sha256).toHex();
+    };
+    const auto waitFor = [](auto predicate) {
+        QElapsedTimer timeout;
+        timeout.start();
+        while (!predicate() && timeout.elapsed() < 8000)
+        {
+            QEventLoop loop;
+            QTimer::singleShot(5, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        return predicate();
+    };
+    const auto user = QStringLiteral("502307468");
+    const auto manifest = [&](const QByteArray &art) {
+        return QByteArray("{\"v\":1,\"badges\":{\"") + digest(user.toLatin1()) +
+               "\":\"" + digest(art) + "\"}}";
+    };
+    const auto webp = [](QColor color) -> QByteArray {
+        QImage canvas(72, 72, QImage::Format_RGB32);
+        canvas.fill(color);
+        QBuffer b;
+        b.open(QIODevice::WriteOnly);
+        EXPECT_TRUE(canvas.save(&b, "WEBP", 100));
+        return b.data();
+    };
+    const QByteArray stillArt = webp(Qt::green);
+    const auto chunk = [](QByteArray name, QByteArray body) {
+        const auto n = static_cast<quint32>(body.size());
+        for (int i = 0; i < 4; ++i)
+            name.append(char(n >> (8 * i)));
+        name += body;
+        if (n % 2)
+            name.append(char(0));
+        return name;
+    };
+    auto movie = chunk("RIFF", "WEBP" + chunk("VP8X", QByteArray::fromHex("02000000470000470000"))
+                       + chunk("ANIM", QByteArray(6, '\0'))
+                       + chunk("ANMF", QByteArray::fromHex("00000000000047000047000014000002") + webp(Qt::blue).mid(12))
+                       + chunk("ANMF", QByteArray::fromHex("00000000000047000047000014000002") + webp(Qt::red).mid(12)));
+    const auto preview = qEnvironmentVariable("NOCTIS_SKY_PREVIEW");
+    if (!preview.isEmpty())
+    {
+        QFile sky(preview + ".webp");
+        ASSERT_TRUE(sky.open(QFile::ReadOnly));
+        movie = sky.readAll();
+    }
+    const QByteArray empty = "{\"v\":1,\"badges\":{}}";
+    QByteArray index = empty;
+    QByteArray art = movie;
+    int images = 0;
+    int hit = 0;
+    int errors = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto *s = server.nextPendingConnection();
+        QObject::connect(s, &QTcpSocket::readyRead, s, [&, s] {
+            auto req = s->peek(8192);
+            if (!req.contains("\r\n\r\n"))
+                return;
+            s->readAll();
+            EXPECT_FALSE(req.contains(user.toLatin1()));
+            EXPECT_FALSE(req.toLower().contains("x-noctis-key"));
+            bool picture = req.startsWith("GET /v1/badges/noctis/");
+            bool alternate = req.startsWith("GET /bad-route");
+            QByteArray data = picture ? art : index;
+            QByteArray status = "200 OK";
+            if (alternate)
+            {
+                ++errors;
+                status = "502 Bad Gateway";
+                data.clear();
+            }
+            else if (picture)
+            {
+                ++images;
+                EXPECT_TRUE(req.contains(digest(art) + ".webp"));
+            }
+            else if (req.toLower().contains("if-none-match: \"" + digest(index) + "\""))
+            {
+                status = "304 Not Modified";
+                ++hit;
+                data.clear();
+            }
+            s->write("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
+                     QByteArray::number(data.size()) + "\r\n\r\n" + data);
+            s->disconnectFromHost();
+        });
+    });
+    const auto guard = qScopeGuard([] { badges::testing::end(); });
+    badges::testing::begin({url.resolved(QUrl("/bad-route")), url}, cache.path());
+    auto settled = [] { return !badges::testing::busy(); };
+    ASSERT_TRUE(waitFor(settled));
+    ASSERT_EQ(errors, 1);
+    EXPECT_FALSE(badges::find(user));
+    MessageBuilder builder;
+    builder->userID = user;
+    builder->loginName = "Mist1X_X";
+    builder.emplace<TextElement>("Mist1X_X: ", MessageElementFlag::Username)
+        ->setLink({Link::UserInfo, builder->loginName});
+    builder.emplace<TextElement>("Noctis", MessageElementFlag::Text);
+    const auto message = builder.release();
+    MessageLayout layout(message);
+    MessageColors colors;
+    colors.regularBg = QColor("#111116");
+    colors.alternateBg = colors.regularBg;
+    colors.regularText = QColor("#e8e7ee");
+    const auto draw = [&](MessageLayout &layout, const MessagePtr &msg) {
+        layout.layout({.messageColors = colors,
+                       .flags = {MessageElementFlag::BadgeChatterino, MessageElementFlag::Username, MessageElementFlag::Text},
+                       .width = 320, .scale = 1.F, .imageScale = 1.F,
+                       .message = *msg}, true);
+        QImage canvas(320, layout.getHeight(), QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(colors.regularBg);
+        QPainter painter(&canvas);
+        layout.paint({.painter = painter, .selection = Selection{},
+                      .colorProvider = ColorProvider::instance(),
+                      .messageColors = colors, .preferences = MessagePreferences{},
+                      .canvasWidth = 320});
+        painter.end();
+        return canvas;
+    };
+    const auto paint = [&] { return draw(layout, message); };
+    const auto original = paint();
+    index = manifest(art);
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    EXPECT_EQ(images, 0);
+    const auto first = badges::find(user);
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(badges::find("502307469"));
+    app.windowManager.incGeneration();
+    paint();
+    auto image = first->images.getImage1();
+    ASSERT_TRUE(waitFor([&] { return image->loaded(); }));
+    ASSERT_TRUE(image->animated());
+    EXPECT_EQ(image->size(), QSizeF(18,18));
+    EXPECT_EQ(images, 1);
+    PendingLayoutImages::advance();
+    const auto still = paint();
+    EXPECT_NE(still, original);
+    EXPECT_EQ(still, paint());
+    // Existing ordinary badge must be replaced, not stacked next to the new one.
+    MessageBuilder old;
+    old->userID = user;
+    old->loginName = "Mist1X_X";
+    auto standard = std::make_shared<const Emote>(Emote{
+        .name = {QStringLiteral("Chatterino Noctis")}, .images = first->images});
+    old.emplace<BadgeElement>(standard, MessageElementFlag::BadgeChatterino);
+    old.emplace<TextElement>("Mist1X_X: ", MessageElementFlag::Username)
+        ->setLink({Link::UserInfo, old->loginName});
+    old.emplace<TextElement>("Noctis", MessageElementFlag::Text);
+    const auto previous = old.release();
+    MessageLayout oldLayout(previous);
+    EXPECT_EQ(still, draw(oldLayout, previous));
+    app.settings.animateEmotes = true;
+    // Frame boundaries belong to the preceding frame. At tick 3 the
+    // two-frame fixture already loops back to the first frame.
+    for (int i = 0; i < (preview.isEmpty() ? 2 : 12); ++i)
+        timer->advance();
+    const auto moving = paint();
+    EXPECT_NE(moving, still);
+    EXPECT_EQ(moving.copy(40, 0, 280, moving.height()), still.copy(40, 0, 280, still.height()));
+    if (!preview.isEmpty())
+    {
+        EXPECT_TRUE(still.save(preview + "-still.png"));
+        EXPECT_TRUE(moving.save(preview + "-moving.png"));
+    }
+    app.settings.animateEmotes = false;
+    for (const auto &large : {first->images.getImage2(), first->images.getImage3()})
+    {
+        large->load();
+        ASSERT_TRUE(waitFor([&] { return large->loaded(); }));
+        EXPECT_EQ(large->size(), QSizeF(18, 18));
+        EXPECT_TRUE(large->animated());
+    }
+    EXPECT_EQ(images, 1);
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    EXPECT_EQ(hit, 1);
+    EXPECT_EQ(errors, 1);
+    index = "{\"v\":1,\"badges\":{\"wrong\":\"bad\"}}";
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    EXPECT_EQ(first, badges::find(user));
+    EXPECT_EQ(first->tooltip.string, QStringLiteral("Chatterino Noctis"));
+    const auto other = QStringLiteral("502307469");
+    const auto named = [&](const QByteArray &title) {
+        const auto a = digest(user.toLatin1());
+        const auto b = digest(other.toLatin1());
+        const auto shared = digest(art);
+        return QByteArray("{\"v\":1,\"badges\":{\"") + a + "\":\"" + shared +
+            "\",\"" + b + "\":\"" + shared + "\"},\"titles\":{\"" + a + "\":\"" +
+            title + "\",\"" + b + "\":\"Second\"}}";
+    };
+    const auto ownerTitle = QStringLiteral("Noctis · Owner");
+    index = named(ownerTitle.toUtf8());
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    auto owner = badges::find(user);
+    auto shared = badges::find(other);
+    ASSERT_TRUE(owner && shared);
+    const auto hoveredTitle = [](MessageLayout &line) -> QString {
+        for (int y = 0; y < line.getHeight(); ++y)
+            for (int x = 0; x < 40; ++x)
+                if (auto *element = line.getElementAt(QPointF(x, y));
+                    element && element->getCreator().getFlags().has(MessageElementFlag::BadgeChatterino))
+                    return element->getCreator().getTooltip();
+        return {};
+    };
+    app.windowManager.incGeneration();
+    paint();
+    draw(oldLayout, previous);
+    EXPECT_EQ(hoveredTitle(layout), ownerTitle);
+    EXPECT_EQ(hoveredTitle(oldLayout), ownerTitle);
+    EXPECT_EQ(shared->tooltip.string, QStringLiteral("Second"));
+    EXPECT_EQ(owner->images.getImage1(), image);
+    EXPECT_EQ(shared->images.getImage1(), image);
+    EXPECT_EQ(owner->name.string, first->name.string);
+    index = named("<img src='http://invalid'>");
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    ASSERT_TRUE(badges::find(user));
+    EXPECT_EQ(badges::find(user)->tooltip.string, first->tooltip.string);
+    app.windowManager.incGeneration();
+    paint();
+    EXPECT_EQ(hoveredTitle(layout), first->tooltip.string);
+    EXPECT_EQ(badges::find(other), shared);
+    EXPECT_EQ(images, 1);
+    art = stillArt;
+    index = manifest(art);
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    auto second = badges::find(user);
+    ASSERT_TRUE(second);
+    EXPECT_NE(second, first);
+    auto flat = second->images.getImage1();
+    flat->load();
+    ASSERT_TRUE(waitFor([&] { return flat->loaded(); }));
+    EXPECT_FALSE(flat->animated());
+    app.windowManager.incGeneration();
+    EXPECT_NE(paint(), original);
+    app.settings.mist1xShowBadge = false;
+    EXPECT_FALSE(badges::find(user));
+    EXPECT_FALSE(badges::testing::refresh());
+    app.windowManager.incGeneration();
+    EXPECT_EQ(paint(), original);
+    app.settings.mist1xShowBadge = true;
+    index = empty;
+    ASSERT_TRUE(badges::testing::refresh());
+    ASSERT_TRUE(waitFor(settled));
+    EXPECT_FALSE(badges::find(user));
+    app.windowManager.incGeneration();
+    EXPECT_EQ(paint(), original);
+    EXPECT_EQ(images, 2);
 }
 
 TEST(PaintedNames, AnimatedTextureReusesOnlyMatchingComposites)

@@ -272,6 +272,7 @@ WindowManager::WindowManager(const Args &appArgs_, const Paths &paths,
         settings.highlightedBadges.delayedItemsChanged);
     this->forceLayoutChannelViewsListener.add(
         settings.removeSpacesBetweenEmotes);
+    this->forceLayoutChannelViewsListener.add(settings.mist1xShowBadge);
     this->forceLayoutChannelViewsListener.add(settings.emoteScale);
     this->forceLayoutChannelViewsListener.add(settings.twitchGifScale);
     this->forceLayoutChannelViewsListener.add(settings.enableEmoteModifiers);

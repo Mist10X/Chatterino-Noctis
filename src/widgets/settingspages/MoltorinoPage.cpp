@@ -687,6 +687,10 @@ MoltorinoPage::MoltorinoPage()
             "only to the Owner. Disabling this also disables the Noctis IRC "
             "marker. No token or messages are sent."))
         ->addTo(*view);
+    SettingWidget::checkbox(
+        uiText("Show the badge at other users of Chatterino Noctis"),
+        s.mist1xShowBadge)
+        ->addTo(*view);
     auto *directoryStatus = new QLabel(mist1xmark::registrationStatus(), this);
     directoryStatus->setWordWrap(true);
     directoryStatus->setObjectName("description");

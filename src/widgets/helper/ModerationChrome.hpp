@@ -10,7 +10,7 @@
 
 namespace chatterino::moderationchrome {
 
-enum class Kind { Timeout, Ban, Unban, CrossBan, CrossUnban, Pin, Delete, Custom, AutoModAllow, AutoModDeny };
+enum class Kind { Timeout, Ban, Unban, CrossBan, CrossUnban, Pin, Delete, Custom, AutoModAllow, AutoModDeny, Moderator, Vip };
 
 inline QColor tone(Kind kind, bool light)
 {
@@ -21,6 +21,9 @@ inline QColor tone(Kind kind, bool light)
         case Kind::Delete:
         case Kind::AutoModDeny:
             return light ? QColor("#a83f51") : QColor("#e6a0a9");
+        case Kind::Vip:
+            return light ? QColor("#94477f") : QColor("#dda3ce");
+        case Kind::Moderator:
         case Kind::Unban:
         case Kind::CrossUnban:
         case Kind::AutoModAllow:
@@ -61,6 +64,25 @@ inline void paintGlyph(QPainter &p, Kind kind, const QRectF &rect, QColor color)
     p.setBrush(Qt::NoBrush);
     switch (kind)
     {
+        case Kind::Moderator: {
+            // Angled sword, with the same round joins as the ban and unban glyphs.
+            p.drawPolygon(QPolygonF{{4.7, 9.0}, {11.7, 2.0}, {14.2, 1.8},
+                                    {14.0, 4.3}, {7.0, 11.3}});
+            p.drawLine(QPointF(3.2, 7.8), QPointF(8.2, 12.8));
+            p.drawLine(QPointF(5.5, 10.5), QPointF(2.4, 13.6));
+            p.drawLine(QPointF(1.7, 12.9), QPointF(3.1, 14.3));
+            break;
+        }
+        case Kind::Vip: {
+            p.setPen(QPen(color, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPolygon(QPolygonF{{1.25, 6}, {4.2, 2.5}, {11.8, 2.5},
+                                    {14.75, 6}, {8, 14}});
+            p.setPen(QPen(color, 1.05, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(1.5, 6), QPointF(14.5, 6));
+            p.drawPolyline(QPolygonF{{8, 13.7}, {5.4, 6}, {8, 2.7},
+                                     {10.6, 6}, {8, 13.7}});
+            break;
+        }
         case Kind::Ban:
             p.drawEllipse(QPointF(8, 8), 5.6, 5.6);
             p.drawLine(QPointF(4, 4), QPointF(12, 12));
@@ -114,16 +136,17 @@ inline void paintGlyph(QPainter &p, Kind kind, const QRectF &rect, QColor color)
 // Render at the actual device scale, not through a low-resolution pixmap.
 inline void paintPill(QPainter &p, QRectF rect, Kind kind, const QString &label,
                       const QFont &font, float scale, bool light, bool hovered = false,
-                      bool pressed = false)
+                      bool pressed = false, bool selected = false)
 {
     p.save();
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::TextAntialiasing);
     const auto color = tone(kind, light);
     auto fill = color;
-    fill.setAlpha(pressed ? 41 : hovered ? 32 : 16);
+    fill.setAlpha(selected ? (pressed ? 82 : hovered ? 68 : 51)
+                           : (pressed ? 41 : hovered ? 32 : 16));
     auto edge = color;
-    edge.setAlpha(hovered ? 145 : 77);
+    edge.setAlpha(selected ? (hovered ? 245 : 198) : (hovered ? 145 : 77));
     const auto box = rect.adjusted(.5, .5, -.5, -.5);
     p.setPen(QPen(edge, 1));
     p.setBrush(fill);

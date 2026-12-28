@@ -2,6 +2,7 @@
 #include "common/UiLanguage.hpp"
 #include "messages/Message.hpp"
 #include "providers/twitch/TwitchBadge.hpp"
+#include "widgets/helper/PublicLastMessage.hpp"
 #include "../../tools/usercard-preview/PublicLogsChecks.hpp"
 
 using namespace chatterino;
@@ -28,6 +29,52 @@ std::optional<QJsonObject> countedPage()
     waitUntil([&] { return result.has_value(); }, 5000);
     return result;
 }
+}
+
+TEST(PublicLastMessage, IgnoresNonPublicDeletedSharedAndOtherUsers)
+{
+    auto msg = std::make_shared<Message>();
+    msg->id = "msg";
+    msg->userID = "10";
+    msg->loginName = "viewer";
+    msg->channelName = "home";
+    msg->serverReceivedTime = QDateTime::currentDateTimeUtc().addSecs(-30);
+    const auto visible = [&] { return publiclast::local("10", "home", msg).atMs > 0; };
+    ASSERT_TRUE(visible());
+    EXPECT_EQ(publiclast::local("11", "home", msg).atMs, 0);
+    EXPECT_EQ(publiclast::local("10", "elsewhere", msg).atMs, 0);
+    for (auto flag : {MessageFlag::Disabled, MessageFlag::InvalidReplyTarget, MessageFlag::SharedMessage,
+                      MessageFlag::Whisper, MessageFlag::AutoMod, MessageFlag::AutoModOffendingMessage,
+                      MessageFlag::RestrictedMessage, MessageFlag::System, MessageFlag::Subscription,
+                      MessageFlag::WatchStreak, MessageFlag::Raid, MessageFlag::ModerationAction})
+    {
+        msg->flags.set(flag);
+        EXPECT_FALSE(visible());
+        msg->flags.unset(flag);
+    }
+    msg->flags.set(MessageFlag::RecentMessage);
+    EXPECT_TRUE(visible());
+    msg->id.clear();
+    EXPECT_FALSE(visible());
+}
+
+TEST(PublicLastMessage, FreshestWinsWithoutAddingAPlaceholder)
+{
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    publiclast::Stamp shown;
+    EXPECT_TRUE(shown.text().isEmpty());
+    shown.merge({"local", now - 20000});
+    shown.merge(publiclast::remote("old", now - 30000, now));
+    shown.merge(publiclast::remote("tie", now - 20000, now));
+    EXPECT_EQ(shown.channel, "local");
+    shown.merge(publiclast::remote("server", now - 5000, now));
+    EXPECT_EQ(shown.channel, "server");
+    shown.merge({"newroom", now - 500});
+    EXPECT_EQ(shown.channel, "newroom");
+    EXPECT_TRUE(publiclast::remote("invalid/#", now, now).text().isEmpty());
+    EXPECT_TRUE(publiclast::remote("room", now - 86400000, now).text().isEmpty());
+    EXPECT_TRUE(publiclast::remote("room", now + 60001, now).text().isEmpty());
+    EXPECT_TRUE(publiclast::remote({}, 0, now).text().isEmpty());
 }
 
 TEST(PublicLogCount, RecentTagsBelongToOneExactMessage)
@@ -200,6 +247,59 @@ TEST(PublicLogCount, UnionAcrossMirrorsIsCappedAndReusesHistoryPrefetch)
     ASSERT_TRUE(cached);
     EXPECT_EQ(cached->value("known_count").toInt(), publiclogs::COUNT_LIMIT);
     EXPECT_EQ(server.requests(), requests);
+}
+
+TEST(PublicLogCount, LateMirrorCanExtendCountWithoutReplayingHistory)
+{
+    FakeMirrors server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+    publiclogs::setMirrorsForTesting(server.bases(), 0);
+    add(server, 0, 90, 100);
+    add(server, 1, 0, 100);
+    server.delayMs[1] = 1250;
+    publiclogs::MessageCount count;
+    count.setTwitchCount(5);
+    QObject holder;
+    int historyCalls = 0;
+    int countCalls = 0;
+    publiclogs::prefetch("1001", "viewer", "chan");
+    publiclogs::requestPage("1001", "viewer", "chan", {}, &holder,
+        [&](const QJsonObject &page) {
+            ++countCalls;
+            count.observePage(page, "1001", "chan", publiclogs::MessageCount::Source::Public);
+        }, true);
+    publiclogs::requestPage("1001", "viewer", "chan", {}, &holder,
+        [&](const QJsonObject &) { ++historyCalls; });
+    ASSERT_TRUE(waitUntil([&] { return count.total() == 100; }, 4000));
+    EXPECT_EQ(historyCalls, 1);
+    EXPECT_EQ(countCalls, 2);
+    const auto cached = countedPage();
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(cached->value("known_count").toInt(), 100);
+    EXPECT_EQ(server.requests(), 3);
+}
+
+TEST(PublicLogCount, LateOptOutRevokesOnlyMirrorIds)
+{
+    FakeMirrors server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+    publiclogs::setMirrorsForTesting(server.bases(), 0);
+    add(server, 0, 0, 60);
+    server.status[1] = 403;
+    server.statusBody[1] = "User has opted out of being logged: requested user";
+    server.delayMs[1] = 1250;
+    QObject holder;
+    publiclogs::MessageCount count;
+    count.setTwitchCount(3);
+    bool refused = false;
+    publiclogs::prefetch("1001", "viewer", "chan");
+    publiclogs::requestPage("1001", "viewer", "chan", {}, &holder,
+        [&](const QJsonObject &page) {
+            count.observePage(page, "1001", "chan", publiclogs::MessageCount::Source::Public);
+            refused = page.value("status").toString() == "refused";
+        }, true);
+    ASSERT_TRUE(waitUntil([&] { return refused; }, 4000));
+    EXPECT_EQ(count.total(), 3);
 }
 
 TEST(PublicLogCount, CountsUniqueVerifiedMessagesBelowCap)

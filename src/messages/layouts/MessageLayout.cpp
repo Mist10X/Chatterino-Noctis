@@ -13,6 +13,7 @@
 #include "messages/layouts/MessageLayoutContainer.hpp"
 #include "messages/layouts/MessageLayoutContext.hpp"
 #include "messages/layouts/MessageLayoutElement.hpp"
+#include "providers/twitch/NoctisBadgeCatalog.hpp"
 #include "messages/Message.hpp"
 #include "messages/MessageElement.hpp"
 #include "messages/Selection.hpp"
@@ -551,6 +552,7 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
     MessageElement *autoModAllow = nullptr;
     MessageElement *autoModDeny = nullptr;
 
+    personal_badges::Slot noctisBadge;
     for (const auto &element : this->message_->elements)
     {
         if (hideModerated && this->message_->flags.has(MessageFlag::Disabled))
@@ -626,7 +628,12 @@ void MessageLayout::actuallyLayout(const MessageLayoutContext &ctx)
             icon.reset();
         }
 
-        element->addToContainer(this->container_, ctx);
+        if (!element->getFlags().hasAny({MessageElementFlag::Username,
+                                          MessageElementFlag::BadgeChatterino}) ||
+            !noctisBadge.handle(*element, this->container_, ctx))
+        {
+            element->addToContainer(this->container_, ctx);
+        }
         if (showBanMarker && !markerAuthor && element->getFlags().has(MessageElementFlag::Username))
         {
             const auto link = element->getLink();

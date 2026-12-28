@@ -6,6 +6,7 @@
 #include "widgets/dialogs/UserInfoPopup.hpp"
 #include "widgets/dialogs/UsercardAutoMod.hpp"
 #include "widgets/dialogs/UsercardInventory.hpp"
+#include "widgets/dialogs/UsercardRoleButtons.hpp"
 
 #ifdef Q_OS_WIN
 #    include <Windows.h>
@@ -18,8 +19,10 @@
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicLastMessageApi.hpp"
 #    include "common/network/PublicServerAccess.hpp"
 #    include "widgets/helper/ChatBanVisibility.hpp"
+#    include "widgets/helper/PublicLastMessage.hpp"
 #    include "widgets/helper/PublicBanHistoryWidget.hpp"
 #    include "widgets/helper/PublicBanMarkers.hpp"
 #endif
@@ -174,6 +177,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <utility>
 
@@ -493,10 +497,277 @@ protected:
     }
 };
 
+#ifdef NOCTIS_PUBLIC_RELAY
+// One subscription per open room, scoped to the visible card. Keep weak
+// references so an open card cannot hold a closed channel or its log alive.
+class PublicLastMessageFeed final : public QObject
+{
+    struct Room {
+        std::weak_ptr<Channel> channel;
+        std::weak_ptr<const Message> latest;
+        publiclast::Stamp stamp;
+        pajlada::Signals::SignalHolder connections;
+    };
+
+public:
+    using Target = std::pair<QString, ChannelPtr>;
+    PublicLastMessageFeed(QWidget *card, UsercardFactLabel *label,
+                          bool preview, std::function<Target()> resolve)
+        : QObject(label)
+        , label_(label)
+        , preview_(preview)
+        , resolve_(std::move(resolve))
+    {
+        setObjectName("UsercardLastMessageFeed");
+        card->installEventFilter(this);
+        timer_.setInterval(2000);
+        connect(&timer_, &QTimer::timeout, this, [this] { sync(true); });
+    }
+
+    void sync(bool tick = false)
+    {
+        if (!open_ || isAppAboutToQuit())
+            return;
+        const auto [uid, current] = resolve_();
+        const auto account = preview_ ? QString{}
+            : getApp()->getAccounts()->twitch.getCurrent()->getUserId();
+        if (!noctis::validLastMessageUser(uid))
+        {
+            clear();
+            return;
+        }
+        if (uid != uid_ || account != account_ || current_.lock() != current)
+        {
+            clear();
+            uid_ = uid;
+            account_ = account;
+            current_ = current;
+            timer_.start();
+        }
+        else if (!tick)
+            return;
+
+        // forEachChannel holds a registry lock. Read the history only after
+        // releasing it, and only on first attach or deletion of the winner.
+        std::vector<ChannelPtr> channels;
+        if (!preview_)
+            if (auto *twitch = getApp()->getTwitch())
+                twitch->forEachChannel([&channels](const ChannelPtr &channel) {
+                    if (channel && channel->getType() == Channel::Type::Twitch)
+                        channels.push_back(channel);
+                });
+        if (current && (preview_ || current->getType() == Channel::Type::Twitch) &&
+            std::find(channels.begin(), channels.end(), current) == channels.end())
+            channels.push_back(current);
+        std::erase_if(rooms_, [](const auto &item) { return item.second.channel.expired(); });
+        for (const auto &channel : channels)
+        {
+            auto [it, inserted] = rooms_.try_emplace(channel.get());
+            auto &room = it->second;
+            if (inserted)
+                attach(room, channel);
+            // Some IRC removals only set a flag, without a replacement signal.
+            if (inserted || invalidated(room))
+                rescan(room);
+        }
+        if (!preview_ && !getApp()->isTest())
+            checkServer();
+        render();
+    }
+
+protected:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() == QEvent::Show)
+        {
+            open_ = true;
+            sync();
+        }
+        else if (event->type() == QEvent::Hide)
+        {
+            open_ = false;
+            clear();
+        }
+        return false;
+    }
+
+private:
+    void clear()
+    {
+        ++generation_;
+        timer_.stop();
+        requested_.invalidate();
+        lease_.reset();
+        rooms_.clear();
+        removed_.clear();
+        uid_.clear();
+        account_.clear();
+        current_.reset();
+        server_ = {};
+        render();
+    }
+
+    void checkServer()
+    {
+        const auto credential = noctis::publicServerCredential();
+        if (!credential || credential->twitchId != account_.toLatin1() ||
+            !getSettings()->mist1xShareId)
+        {
+            if (lease_)
+            {
+                ++generation_;
+                lease_.reset();
+                server_ = {};
+            }
+            return;
+        }
+        if (lease_ != credential->generation)
+        {
+            ++generation_;
+            lease_ = credential->generation;
+            // A reconnected card should not inherit the previous lease's wait.
+            requested_.invalidate();
+            server_ = {};
+        }
+        if (requested_.isValid() && requested_.elapsed() < 60000)
+            return;
+        requested_.start();
+        noctis::requestPublicLastMessage(uid_, this,
+            [self = QPointer<PublicLastMessageFeed>(this), generation = ++generation_](
+                std::optional<noctis::PublicLastMessageResult> result) {
+                if (!self || generation != self->generation_ || isAppAboutToQuit())
+                    return;
+                const auto credential = noctis::publicServerCredential();
+                if (!credential || credential->generation != self->lease_ ||
+                    credential->twitchId != self->account_.toLatin1() ||
+                    !getSettings()->mist1xShareId ||
+                    self->resolve_().first != self->uid_ ||
+                    getApp()->getAccounts()->twitch.getCurrent()->getUserId() != self->account_)
+                    return;
+                self->server_ = result ? publiclast::remote(result->channel, result->atMs,
+                                                           QDateTime::currentMSecsSinceEpoch())
+                                       : publiclast::Stamp{};
+                self->render();
+            });
+    }
+
+    void attach(Room &room, const ChannelPtr &channel)
+    {
+        room.channel = channel;
+        room.connections.managedConnect(channel->messageAppended,
+            [this, &room](const MessagePtr &msg, auto) {
+                if (!msg || msg->userID != uid_)
+                    return;
+                if (observe(room, msg))
+                    render();
+            });
+        auto added = [this, &room](const auto &messages) {
+            bool changed = false;
+            for (const auto &msg : messages)
+                changed |= observe(room, msg);
+            if (changed)
+                render();
+        };
+        room.connections.managedConnect(channel->messagesAddedAtStart, added);
+        room.connections.managedConnect(channel->filledInMessages, added);
+        room.connections.managedConnect(channel->messageReplaced,
+            [this, &room](size_t, const MessagePtr &old, const MessagePtr &next) {
+                if (room.latest.lock() == old)
+                {
+                    rescan(room);
+                    render();
+                }
+                else if (observe(room, next))
+                    render();
+            });
+        room.connections.managedConnect(channel->messagesCleared, [this, &room] {
+            room.latest.reset();
+            room.stamp = {};
+            render();
+        });
+    }
+
+    bool observe(Room &room, const MessagePtr &msg)
+    {
+        if (!msg || msg->userID != uid_)
+            return false;
+        const auto channel = room.channel.lock();
+        if (!channel)
+            return false;
+        const auto &name = channel->getName();
+        if (publiclast::deleted(*msg))
+        {
+            // A delayed server result must not bring a local deletion back.
+            const auto time = msg->serverReceivedTime.toMSecsSinceEpoch();
+            if (time > removed_.value(name))
+                removed_.insert(name, time);
+            return true;
+        }
+        const auto next = publiclast::local(uid_, name, msg);
+        if (next.atMs <= room.stamp.atMs)
+            return false;
+        room.stamp = next;
+        room.latest = msg;
+        return true;
+    }
+
+    bool invalidated(Room &room)
+    {
+        if (!room.stamp.atMs)
+            return false;
+        const auto msg = room.latest.lock();
+        if (!msg)
+            return true;
+        if (!publiclast::deleted(*msg))
+            return false;
+        observe(room, msg);
+        return true;
+    }
+
+    void rescan(Room &room)
+    {
+        room.latest.reset();
+        room.stamp = {};
+        if (const auto channel = room.channel.lock())
+            for (const auto &msg : channel->getUserHistory(uid_, Channel::HistorySelection::Author))
+                observe(room, msg);
+    }
+
+    void render()
+    {
+        publiclast::Stamp newest;
+        for (const auto &entry : rooms_)
+            newest.merge(entry.second.stamp);
+        if (server_.atMs > removed_.value(server_.channel) &&
+            server_.atMs > QDateTime::currentMSecsSinceEpoch() - 86400000)
+            newest.merge(server_);
+        if (newest == displayed_)
+            return;
+        displayed_ = newest;
+        label_->setText(newest.text());
+        label_->setVisible(newest.atMs != 0);
+    }
+
+    UsercardFactLabel *label_;
+    bool preview_;
+    std::function<Target()> resolve_;
+    bool open_ = false;
+    QString uid_, account_;
+    std::weak_ptr<Channel> current_;
+    std::map<Channel *, Room> rooms_;
+    QHash<QString, qint64> removed_;
+    publiclast::Stamp displayed_, server_;
+    QTimer timer_;
+    QElapsedTimer requested_;
+    quint64 generation_ = 0;
+    std::optional<quint64> lease_;
+};
+#endif
+
 class UsercardFactRow final : public QWidget
 {
 public:
-    enum class Icon { Created, Followers, Messages };
+    enum class Icon { Created, Followers, Messages, Clock };
 
     UsercardFactRow(Label *label, Icon icon, QWidget *parent)
         : QWidget(parent)
@@ -538,6 +809,12 @@ protected:
             painter.drawLine(QPointF(1.5, 6), QPointF(13.5, 6));
             painter.drawLine(QPointF(4.5, 1), QPointF(4.5, 4.5));
             painter.drawLine(QPointF(10.5, 1), QPointF(10.5, 4.5));
+        }
+        else if (this->icon_ == Icon::Clock)
+        {
+            painter.drawEllipse(QRectF(1, 1, 12, 12));
+            painter.drawLine(QPointF(7, 3.5), QPointF(7, 7));
+            painter.drawLine(QPointF(7, 7), QPointF(10, 8.5));
         }
         else if (this->icon_ == Icon::Followers)
         {
@@ -3676,6 +3953,26 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->ui_.followerCountLabel, UsercardFactRow::Icon::Followers, facts));
     factsLayout->addWidget(new UsercardFactRow(
         this->ui_.logMessageCountLabel, UsercardFactRow::Icon::Messages, facts));
+#ifdef NOCTIS_PUBLIC_RELAY
+    auto *lastMessage = new UsercardFactLabel(QString{});
+    lastMessage->setObjectName("UsercardLastMessage");
+    lastMessage->setFontStyle(FontStyle::UiTabs);
+    // Keep the entire timestamp on narrow cards. Normal fact-row sizing
+    // measures the complete text and wraps only when the screen requires it.
+    lastMessage->hide();
+    factsLayout->addWidget(new UsercardFactRow(
+        lastMessage, UsercardFactRow::Icon::Clock, facts));
+    lastMessage->changed = [this] { this->scheduleExpandedBadgeFit(); };
+    auto *lastFeed = new PublicLastMessageFeed(this, lastMessage, this->offlinePreview_,
+        [this]() -> PublicLastMessageFeed::Target {
+            if (this->isKick_ || this->isYouTube_ || !this->underlyingChannel_ ||
+                (!this->offlinePreview_ && !this->underlyingChannel_->isTwitchChannel()))
+                return {};
+            return {this->userId_, this->underlyingChannel_};
+        });
+    this->signalHolder_.managedConnect(this->userStateChanged_,
+        [lastFeed] { lastFeed->sync(); });
+#endif
     for (auto [label, name] : {
              std::pair{this->ui_.createdDateLabel, "UsercardCreatedDate"},
              std::pair{this->ui_.followageLabel, "UsercardFollowage"},
@@ -3884,29 +4181,12 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
                          .assign(&this->ui_.rolesLabel);
         roles->setToolTip(uiText("Manage editor and lead mod roles"));
         roles->hide();
-        auto mod = user.emplace<PixmapButton>(this);
-        mod->setPixmap(getResources().buttons.mod);
-        mod->setScaleIndependentSize(30, 30);
-        auto unmod = user.emplace<PixmapButton>(this);
-        unmod->setPixmap(getResources().buttons.unmod);
-        unmod->setScaleIndependentSize(30, 30);
-        auto vip = user.emplace<PixmapButton>(this);
-        vip->setPixmap(getResources().buttons.vip);
-        vip->setScaleIndependentSize(30, 30);
-        auto unvip = user.emplace<PixmapButton>(this);
-        unvip->setPixmap(getResources().buttons.unvip);
-        unvip->setScaleIndependentSize(30, 30);
-
         this->actionMenuButtons_ = {
             {{}, this->ui_.usercardLabel},
             {{}, this->ui_.userlogsLabel},
             {{}, this->ui_.notesAdd},
             {{}, this->ui_.sevenTVUserLabel},
             {{}, this->ui_.rolesLabel},
-            {tr("Make moderator"), mod.getElement()},
-            {tr("Remove moderator"), unmod.getElement()},
-            {tr("Make VIP"), vip.getElement()},
-            {tr("Remove VIP"), unvip.getElement()},
         };
 
         user->addStretch(1);
@@ -3968,62 +4248,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         this->registerMnemonicButton(this->ui_.rolesLabel, Qt::Key_R,
                                      openRoleMenu);
 
-        QObject::connect(mod.getElement(), &Button::leftClicked, [this] {
-            QString value = "/mod " + this->userName_;
-            value = getApp()->getCommands()->execCommand(
-                value, this->underlyingChannel_, false);
-            this->underlyingChannel_->sendMessage(value);
-        });
-        QObject::connect(unmod.getElement(), &Button::leftClicked, [this] {
-            QString value = "/unmod " + this->userName_;
-            value = getApp()->getCommands()->execCommand(
-                value, this->underlyingChannel_, false);
-            this->underlyingChannel_->sendMessage(value);
-        });
-        QObject::connect(vip.getElement(), &Button::leftClicked, [this] {
-            QString value = "/vip " + this->userName_;
-            value = getApp()->getCommands()->execCommand(
-                value, this->underlyingChannel_, false);
-            this->underlyingChannel_->sendMessage(value);
-        });
-        QObject::connect(unvip.getElement(), &Button::leftClicked, [this] {
-            QString value = "/unvip " + this->userName_;
-            value = getApp()->getCommands()->execCommand(
-                value, this->underlyingChannel_, false);
-            this->underlyingChannel_->sendMessage(value);
-        });
-
-        // userstate
-        // We can safely ignore this signal connection since this is a private signal, and
-        // we only connect once
-        std::ignore = this->userStateChanged_.connect([this, mod, unmod, vip,
-                                                       unvip, roles]() mutable {
-            TwitchChannel *twitchChannel =
-                dynamic_cast<TwitchChannel *>(this->underlyingChannel_.get());
-
-            bool visibilityModButtons = false;
-
-            if (twitchChannel)
-            {
-                bool isMyself =
-                    QString::compare(getApp()
-                                         ->getAccounts()
-                                         ->twitch.getCurrent()
-                                         ->getUserName(),
-                                     this->userName_, Qt::CaseInsensitive) == 0;
-
-                const bool canManageRoles =
-                    twitchChannel->isBroadcaster() ||
-                    (getSettings()->showLeadModRoleButtons &&
-                     twitchChannel->isLeadMod());
-
-                visibilityModButtons =
-                    canManageRoles && !isMyself && !this->isBroadcaster_;
-            }
-            mod->setVisible(visibilityModButtons);
-            unmod->setVisible(visibilityModButtons);
-            vip->setVisible(visibilityModButtons);
-            unvip->setVisible(visibilityModButtons);
+        std::ignore = this->userStateChanged_.connect([this, roles]() mutable {
             roles->setVisible(this->canShowRoleManagementMenu());
         });
     }
@@ -4045,7 +4270,7 @@ UserInfoPopup::UserInfoPopup(bool closeAutomatically, Split *split,
         strip->setMouseTracking(true);
         auto *stripLayout = new QHBoxLayout(strip);
         stripLayout->setContentsMargins(10, 5, 10, 5);
-        auto *timeout = new TimeoutWidget(this->ui_.localModerationHost);
+        auto *timeout = new TimeoutWidget(this->ui_.localModerationHost, this);
         auto *punishments = new QToolButton(this->ui_.localModerationHost);
         punishments->setText(uiText("Punishment history (Twitch)"));
         punishments->setObjectName("UsercardPunishmentHistory");
@@ -4366,6 +4591,9 @@ void UserInfoPopup::themeChangedEvent()
         // operating system's (possibly light) default palette.
         for (auto *label : {this->ui_.createdDateLabel, this->ui_.followerCountLabel,
                             this->ui_.logMessageCountLabel,
+#ifdef NOCTIS_PUBLIC_RELAY
+                            dynamic_cast<Label *>(this->findChild<QWidget *>("UsercardLastMessage")),
+#endif
                             this->ui_.followageLabel, this->ui_.subageLabel,
                             this->ui_.subGiftLabel})
         {
@@ -5800,6 +6028,11 @@ void UserInfoPopup::setOfflinePreviewData(const UserInfoPreviewData &data)
         data.messages ? data.messages->getName() : QString();
     this->setMessagesHeading(channelName);
     this->setWindowTitle(tr("%1 — offline usercard preview").arg(data.login));
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (auto *feed = dynamic_cast<PublicLastMessageFeed *>(
+            this->ui_.profileFacts->findChild<QObject *>("UsercardLastMessageFeed")))
+        feed->sync();
+#endif
     this->scheduleHistoryViewportFill();
     this->updatePublicHistoryButton();
 }
@@ -7402,6 +7635,8 @@ void UserInfoPopup::updateLatestMessages()
     if (countMessages)
         this->refreshLogMessageCount();
     this->refreshTwitchLogMessageCount();
+    if (countMessages)
+        this->maybeRequestPublicLogCount();
     this->ui_.latestMessages->setChannel(this->usercardMessagesChannel_);
     this->ui_.latestMessages->setSourceChannel(this->underlyingChannel_);
     if (!this->publicHistoryMessages_.empty())
@@ -7579,7 +7814,6 @@ void UserInfoPopup::refreshTwitchLogMessageCount()
     this->twitchLogCountKey_ = key;
     const auto generation = ++this->twitchLogCountGeneration_;
     this->twitchLogCountPending_ = false;
-    this->twitchLogCountComplete_ = false;
     this->logMessageCount_.clearTwitch();
     this->refreshLogMessageCount();
     if (!authorized)
@@ -7616,7 +7850,6 @@ void UserInfoPopup::refreshTwitchLogMessageCount()
                 self->logMessageCount_.markAvailable(Source::Twitch);
                 for (const auto &id : data->ids)
                     self->logMessageCount_.observeMessage(id, Source::Twitch);
-                self->twitchLogCountComplete_ = data->complete;
                 self->refreshLogMessageCount();
             }
             self->maybeRequestPublicLogCount();
@@ -7625,8 +7858,10 @@ void UserInfoPopup::refreshTwitchLogMessageCount()
 
 void UserInfoPopup::maybeRequestPublicLogCount()
 {
+    // The end of Twitch's moderator history says nothing about older logs.
+    // A verified total at the display cap is the only count that needs no supplement.
     if (this->offlinePreview_ || this->publicLogCountRequested_ ||
-        this->twitchLogCountPending_ || this->twitchLogCountComplete_ ||
+        this->twitchLogCountPending_ ||
         this->logMessageCount_.total() >= publiclogs::COUNT_LIMIT ||
         !getSettings()->usercardPublicLogs || this->userId_.isEmpty() ||
         this->userName_.isEmpty() ||
@@ -8463,7 +8698,6 @@ void UserInfoPopup::resetUsercardMessageLoader()
     this->twitchLogCountKey_.clear();
     ++this->twitchLogCountGeneration_;
     this->twitchLogCountPending_ = false;
-    this->twitchLogCountComplete_ = false;
     this->publicLogCountRequested_ = false;
     this->logMessageCount_.clearTwitch();
     this->usercardMessagesCursor_.clear();
@@ -8948,10 +9182,6 @@ void UserInfoPopup::updateUserData()
         this->updateLatestMessages();
         this->refreshPublicHistoryColors();
         this->updateQuickActions();
-
-        // The Twitch count gets first chance on moderated channels; only
-        // sample the external mirrors if the direct count is unavailable.
-        this->maybeRequestPublicLogCount();
 
         this->resetNameHistory();
         this->updatePublicHistoryButton();
@@ -11021,7 +11251,7 @@ private:
 };
 }  // namespace
 
-UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost)
+UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost, UserInfoPopup *card)
     : BaseWidget(nullptr)
     , localHost_(localHost)
 {
@@ -11195,7 +11425,36 @@ UserInfoPopup::TimeoutWidget::TimeoutWidget(QWidget *localHost)
               &this->banButton_, &this->crossBanButton_,
               "Ban this user in other channels you moderate", true);
     actionLayout->addStretch(1);
+    this->banButton_->setObjectName("UsercardLocalBan");
+    auto *roleNotice = new QLabel(this->localActionsGroup_);
+    auto *roleButtons = new cardroles::Buttons(this->localActionsGroup_, roleNotice,
+        [this, card] {
+            this->applyModerationVisibility();
+            card->scheduleExpandedBadgeFit();
+        }, [card]() -> cardroles::Target {
+        const auto *channel = dynamic_cast<TwitchChannel *>(card->underlyingChannel_.get());
+        if (!channel || card->offlinePreview_ || card->isKick_ || card->isYouTube_ ||
+            card->userName_.isEmpty() || !card->split_ || !card->split_->getModerationMode() ||
+            isAppAboutToQuit() || getApp()->isTest())
+            return {};
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        if (!account || account->isAnon()) return {};
+        const auto access = cardroles::permission(card->split_->getModerationMode(),
+            channel->roomId(), account->getUserId(), card->userId_,
+            channel->isBroadcaster() && account == cardroles::broadcasterAccess.lock(),
+            channel->isMod(), channel->isLeadMod(), getSettings()->showLeadModRoleButtons);
+        if (access == cardroles::Access::None) return {};
+        return {channel->roomId(), account->getUserId(), card->userId_, card->userName_, access};
+    });
+    this->roleButtons_ = roleButtons;
+    actionLayout->addWidget(roleButtons, 0, Qt::AlignVCenter);
     localLayout->addLayout(actionLayout);
+    localLayout->addWidget(roleNotice);
+    this->signalHolder_.managedConnect(card->userStateChanged_,
+        [roleButtons] { roleButtons->refresh(); });
+    getSettings()->moltorinoAuthAccounts.connect(
+        [roleButtons](const QString &, auto) { roleButtons->refresh(true); },
+        this->signalHolder_, false);
 }
 
 void UserInfoPopup::TimeoutWidget::setPunishmentCounts(const QString &text)
@@ -11304,7 +11563,10 @@ void UserInfoPopup::TimeoutWidget::setCrossVisible(bool visible)
 
 void UserInfoPopup::TimeoutWidget::applyModerationVisibility()
 {
-    this->localHost_->setVisible(this->moderationVisible_);
+    // A lead moderator may manage a mod's role even with punishment
+    // controls hidden for other moderators. Keep those permissions separate.
+    this->localHost_->setVisible(this->moderationVisible_ ||
+                                 (this->roleButtons_ && !this->roleButtons_->isHidden()));
     if (this->unbanButton_ != nullptr)
     {
         this->unbanButton_->setVisible(this->moderationVisible_);

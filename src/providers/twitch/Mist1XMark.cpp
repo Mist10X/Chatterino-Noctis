@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/Mist1XMark.hpp"
+#include "providers/twitch/NoctisBadgeCatalog.hpp"
+#include "common/network/PublicServerEndpoints.hpp"
 
 #include "Application.hpp"
 #include "common/Mist1XVersion.hpp"
@@ -411,6 +413,8 @@ void startOnline()
         return;
     }
     started = true;
+    const auto path = QStringLiteral("/v1/badges/noctis");
+    personal_badges::start({noctis::publicServerUrl(0, path), noctis::publicServerUrl(1, path)});
     sayHello();
     auto *hello = new QTimer(QCoreApplication::instance());
     QObject::connect(hello, &QTimer::timeout, [] {

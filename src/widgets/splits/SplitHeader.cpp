@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "common/UiLanguage.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "widgets/dialogs/FollowSnapshot.hpp"
+#endif
 #include "widgets/splits/SplitHeader.hpp"
 #include "widgets/dialogs/StreamStatsDialog.hpp"
 #include "widgets/helper/MenuStyle.hpp"
@@ -1486,6 +1489,19 @@ std::unique_ptr<QMenu> SplitHeader::createMainMenu()
                 this->split_, &Split::openModViewInBrowser);
         }
 
+#ifdef NOCTIS_PUBLIC_RELAY
+        if (twitchChannel && !twitchChannel->roomId().isEmpty() && twitchChannel->hasModRights() &&
+            (noctis::publicServerCredential().has_value() ||
+             snapshot::Session::shared().activeFor(twitchChannel->roomId(),
+                getApp()->getAccounts()->twitch.getCurrent()->getUserId())))
+        {
+            menu->addAction(snapshot::title(), this->split_,
+                [parent = this->split_, room = std::dynamic_pointer_cast<TwitchChannel>(selected)] {
+                    if (room && parent->getSelectedChannel().get() == room.get())
+                        snapshot::Dialog::openFor(parent,room);
+                });
+        }
+#endif
         if (twitchChannel && twitchChannel->hasModRights())
         {
             if (canOpenModerationWorkspace(*twitchChannel))

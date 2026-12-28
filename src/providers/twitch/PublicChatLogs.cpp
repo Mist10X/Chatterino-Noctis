@@ -160,6 +160,7 @@ struct Page {
     PageCallback callback;
     int fetchLimit = PAGE_SIZE + 2;
     bool sampleCount = false;
+    std::vector<std::pair<QPointer<QObject>, PageCallback>> countListeners;
     qint64 deadline = 0;
 
     size_t pending = 0;
@@ -180,6 +181,8 @@ struct Page {
 };
 
 using PagePtr = std::shared_ptr<Page>;
+
+void updateLateCount(const PagePtr &page);
 
 bool beforeCursor(const Page &page, qint64 at, const QString &id)
 {
@@ -560,6 +563,8 @@ void ask(const PagePtr &page, size_t index)
                     {
                         // Do not reopen an already delivered history page.
                         cacheRows(page);
+                        if (page->sampleCount && page->finished)
+                            updateLateCount(page);
                         page->rows.clear();
                     }
                 }
@@ -597,6 +602,8 @@ void ask(const PagePtr &page, size_t index)
                 *failed = true;
             })
             .finally([page, index, throttled, failed] {
+                if (page->finished && page->sampleCount && page->refused)
+                    updateLateCount(page);
                 if (*failed)
                 {
                     if (!*throttled)
@@ -852,6 +859,8 @@ namespace {
 /// The newest page of one person in one channel, asked for when the card
 /// opened.
 struct Prefetched {
+    std::weak_ptr<Page> sample;
+    QSet<QString> pendingIds;
     qint64 at = 0;
     bool done = false;
     bool tagsReady = false;
@@ -896,11 +905,63 @@ void clearRefusedData(QJsonObject &page)
     page.remove("count_probe_cursor");
 }
 
+// A fast mirror may have only recent messages. Keep the 800 ms UI deadline
+// and merge delayed evidence separately, without replaying the history page.
+bool mergeCountIds(QJsonObject &result, const QSet<QString> &extra)
+{
+    const auto original = result.value("count_ids").toArray();
+    if (original.size() >= COUNT_LIMIT || extra.isEmpty())
+        return false;
+    QSet<QString> seen;
+    for (const auto &value : original)
+        seen.insert(value.toString());
+    auto ids = original;
+    for (const auto &id : extra)
+    {
+        if (!seen.contains(id))
+            ids.append(id);
+        if (ids.size() >= COUNT_LIMIT)
+            break;
+    }
+    if (ids.size() == original.size())
+        return false;
+    result.insert("count_ids", ids);
+    result.insert("known_count", int(ids.size()));
+    return true;
+}
+
+void updateLateCount(const PagePtr &page)
+{
+    auto entry = livePrefetch(prefetchKey(page->userId, page->channel));
+    if (!entry || entry->sample.lock() != page)
+        return;
+    if (!page->refused)
+    {
+        for (auto it = page->rows.cbegin(); it != page->rows.cend() &&
+             entry->pendingIds.size() < COUNT_LIMIT; ++it)
+            entry->pendingIds.insert(it.key());
+    }
+    if (!entry->done)
+        return;  // an older boundary probe is still running
+    if (page->refused || isRefused(page->userId, page->channel))
+        clearRefusedData(entry->result);
+    else if (!mergeCountIds(entry->result, std::exchange(entry->pendingIds, {})))
+        return;
+
+    auto summary = entry->result;
+    summary.remove("rows");
+    const auto listeners = page->countListeners;
+    for (const auto &[caller, callback] : listeners)
+        if (caller)
+            callback(summary);
+}
+
 void completePrefetch(const QString &key,
                       const std::shared_ptr<Prefetched> &entry,
                       QJsonObject page)
 {
     page.remove("count_probe_cursor");
+    mergeCountIds(page, std::exchange(entry->pendingIds, {}));
     if (isRefused(page.value("identity").toObject().value("user_id").toString(),
                   page.value("channel").toString().toLower()))
         clearRefusedData(page);
@@ -1056,6 +1117,11 @@ void requestPage(const QString &userId, const QString &login,
         if (auto entry = livePrefetch(prefetchKey(userId, channel)))
         {
             QPointer<QObject> guard(const_cast<QObject *>(caller));
+            if (sampleCount)
+            {
+                if (auto sample = entry->sample.lock())
+                    sample->countListeners.emplace_back(guard, callback);
+            }
             if (!entry->done)
             {
                 entry->waiting.emplace_back(guard, std::move(callback));
@@ -1087,6 +1153,11 @@ void requestPage(const QString &userId, const QString &login,
     page->hasCaller = caller != nullptr;
     page->callback = std::move(callback);
     page->sampleCount = sampleCount && before.isEmpty();
+    if (page->sampleCount && !caller && !fresh)
+    {
+        if (const auto entry = livePrefetch(prefetchKey(userId, channel)))
+            entry->sample = page;
+    }
     startPage(page, before);
 }
 

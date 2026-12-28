@@ -1,4 +1,5 @@
 #include "common/network/PublicServerAccess.hpp"
+#include "common/network/PublicLastMessageApi.hpp"
 #include "common/network/PublicModsAccess.hpp"
 #include "common/network/PublicBanCountsProtocol.hpp"
 #include "common/network/PublicBanSummaryProtocol.hpp"
@@ -437,6 +438,68 @@ public:
             },
             [userIds](const QJsonObject &response, qint64 nowMs) {
                 return ban_counts::readCounts(response, userIds, nowMs);
+            });
+    }
+
+    void requestLastMessage(const QString &userId, QObject *caller,
+                            LastMessageCallback done, int retryRoute = -1)
+    {
+        const auto credential = publicServerCredential();
+        if (!credential || !validLastMessageUser(userId) || isAppAboutToQuit() ||
+            getApp()->isTest())
+            return done(std::nullopt);
+        const auto current = [actor = credential->twitchId, id = credential->id,
+                              generation = credential->generation] {
+            if (isAppAboutToQuit())
+                return false;
+            const auto account = getApp()->getAccounts()->twitch.getCurrent();
+            const auto active = publicServerCredential();
+            return getSettings()->mist1xShareId && account && !account->isAnon() &&
+                   account->getUserId().toLatin1() == actor && active &&
+                   active->twitchId == actor && active->id == id &&
+                   active->generation == generation;
+        };
+        if (!current())
+            return done(std::nullopt);
+
+        const int route = retryRoute < 0 ? this->lastRoute_ : retryRoute;
+        QNetworkRequest req(publicServerUrl(route, QStringLiteral("/client/last-message")));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        req.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        req.setRawHeader("X-Noctis-Client", credential->id);
+        req.setRawHeader("X-Noctis-Key", credential->key);
+        req.setRawHeader("X-Noctis-Twitch", credential->twitchId);
+        const QJsonObject body{{"op", "last"}, {"user", userId}};
+        auto *reply = this->manager_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+        reply->setReadBufferSize(513);
+        QObject::connect(caller, &QObject::destroyed, reply, &QNetworkReply::abort);
+        QTimer::singleShot(3000, reply, [reply] {
+            if (!reply->isFinished())
+                reply->abort();
+        });
+        QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply] {
+            if (reply->bytesAvailable() > 512)
+                reply->abort();
+        });
+        QObject::connect(reply, &QNetworkReply::finished, this,
+            [this, reply, alive = QPointer<QObject>(caller), userId, route, retryRoute,
+             current, done = std::move(done)]() mutable {
+                reply->deleteLater();
+                if (!alive)
+                    return;
+                if (!current())
+                    return done(std::nullopt);
+                const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                if (retryRoute < 0 && (code == 0 || code >= 500))
+                    return this->requestLastMessage(userId, alive, std::move(done), 1 - route);
+                if (code != 200 || reply->error() != QNetworkReply::NoError ||
+                    reply->rawHeader("X-Noctis-Relay") != "1" || reply->bytesAvailable() > 512)
+                    return done(std::nullopt);
+                done(parseLastMessage(QJsonDocument::fromJson(reply->readAll()).object(),
+                                      userId, QDateTime::currentMSecsSinceEpoch()));
             });
     }
 
@@ -977,6 +1040,16 @@ void watchPublicServerNotice(QObject *lifetime, std::function<void()> changed)
         publicNoticeChanged.connect(std::move(changed)));
     QObject::connect(lifetime, &QObject::destroyed,
                      [subscription] { subscription->disconnect(); });
+}
+
+void requestPublicLastMessage(const QString &userId, QObject *lifetime,
+                              LastMessageCallback done)
+{
+    if (!lifetime || !done)
+        return;
+    if (!controller)
+        return done(std::nullopt);
+    controller->requestLastMessage(userId, lifetime, std::move(done));
 }
 
 void requestPublicBanSummary(const QString &userId, QObject *caller,

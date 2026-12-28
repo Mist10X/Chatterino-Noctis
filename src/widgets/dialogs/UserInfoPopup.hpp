@@ -352,7 +352,6 @@ private:
     QString twitchLogCountKey_;
     size_t twitchLogCountGeneration_ = 0;
     bool twitchLogCountPending_ = false;
-    bool twitchLogCountComplete_ = false;
     bool publicLogCountRequested_ = false;
     std::vector<MessagePtr> publicHistoryMessages_;
     // History rows can omit display name or color. Retain their source by ID
@@ -563,7 +562,7 @@ private:
     class TimeoutWidget : public BaseWidget
     {
     public:
-        explicit TimeoutWidget(QWidget *localHost);
+        TimeoutWidget(QWidget *localHost, UserInfoPopup *card);
 
         pajlada::Signals::Signal<UsercardModerationRequest> buttonClicked;
         pajlada::Signals::Signal<bool> crossActionClicked;
@@ -592,6 +591,7 @@ private:
         QWidget *crossBanButton_ = nullptr;
         QWidget *localHost_ = nullptr;
         QWidget *localActionsGroup_ = nullptr;
+        QWidget *roleButtons_ = nullptr;
         QWidget *crossActionsGroup_ = nullptr;
         QLabel *punishmentCounts_ = nullptr;
         QLabel *punishmentStatus_ = nullptr;

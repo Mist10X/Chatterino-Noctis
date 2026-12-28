@@ -40,7 +40,8 @@ QJsonObject cachedChatBadges(const QString &uid, const QString &channel,
 
 /// One page (newest first). `before` is the previous page's next_cursor
 /// ({time_utc,id}) or empty for the newest page. The callback is dropped when
-/// `caller` is gone.
+/// `caller` is gone. Count subscribers to the newest prefetch can also
+/// receive ID-only updates from late mirrors. History is delivered once.
 void requestPage(const QString &userId, const QString &login,
                  const QString &channel, const QJsonObject &before,
                  const QObject *caller, PageCallback callback,

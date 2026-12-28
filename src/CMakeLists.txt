@@ -637,6 +637,8 @@ set(SOURCE_FILES
         providers/twitch/ClipPreview.hpp
         providers/twitch/Mist1XMark.cpp
         providers/twitch/Mist1XMark.hpp
+        providers/twitch/NoctisBadgeCatalog.cpp
+        providers/twitch/NoctisBadgeCatalog.hpp
         providers/links/ImagePreview.cpp
         providers/links/ImagePreview.hpp
         providers/twitch/IrcMessageHandler.cpp
@@ -669,6 +671,7 @@ set(SOURCE_FILES
         providers/twitch/AutoReplyFollowage.hpp
         providers/twitch/TwitchAccountManager.cpp
         providers/twitch/TwitchAccountManager.hpp
+        providers/twitch/UsercardRoleAccess.hpp
         providers/twitch/TwitchBadge.cpp
         providers/twitch/TwitchBadge.hpp
         providers/twitch/TwitchBadges.cpp
@@ -737,6 +740,7 @@ set(SOURCE_FILES
         providers/twitch/api/HelixEnums.hpp
         providers/twitch/api/TwitchGql.cpp
         providers/twitch/api/TwitchGql.hpp
+        providers/twitch/api/UsercardChannelRoles.hpp
         providers/twitch/api/TwitchGifs.cpp
         providers/twitch/api/TwitchGifs.hpp
 
@@ -1010,6 +1014,7 @@ set(SOURCE_FILES
         widgets/dialogs/UsercardEquip.hpp
         widgets/dialogs/UserInfoPopup.cpp
         widgets/dialogs/UserInfoPopup.hpp
+        widgets/dialogs/UsercardRoleButtons.hpp
         widgets/dialogs/WelcomeDialog.cpp
         widgets/dialogs/WelcomeDialog.hpp
         widgets/dialogs/switcher/NewPopupItem.cpp
@@ -1673,6 +1678,8 @@ if (WIN32)
     endif()
     if (NOCTIS_PUBLIC_RELAY)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp
+            common/network/PublicLastMessageApi.hpp
+            widgets/helper/PublicLastMessage.hpp
             widgets/dialogs/FeedbackDialog.cpp
             widgets/helper/PublicBanHistoryWidget.cpp
             widgets/helper/PublicBanMarkers.cpp
@@ -1680,7 +1687,7 @@ if (WIN32)
         target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
         set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
             providers/recentmessages/Api.cpp widgets/settingspages/MoltorinoPage.cpp
-            widgets/dialogs/WhatsNewDialog.cpp widgets/dialogs/UserInfoPopup.cpp widgets/Window.cpp
+            widgets/dialogs/WhatsNewDialog.cpp widgets/dialogs/UserInfoPopup.cpp widgets/Window.cpp widgets/splits/SplitHeader.cpp
             widgets/helper/ChannelView.cpp
             providers/twitch/ChannelStats.cpp
             providers/bttv/BttvLiveUpdates.cpp providers/seventv/SeventvEventAPI.cpp APPEND PROPERTY

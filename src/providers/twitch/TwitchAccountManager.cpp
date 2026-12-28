@@ -5,6 +5,7 @@
 #include "providers/twitch/TwitchAccountManager.hpp"
 
 #include "providers/twitch/AutoReplyFollowage.hpp"
+#include "providers/twitch/UsercardRoleAccess.hpp"
 
 #include "Application.hpp"
 #include "common/Args.hpp"
@@ -88,6 +89,7 @@ void checkMissingScopes(const std::shared_ptr<TwitchAccount> &account)
             if (app->getAccounts()->twitch.getCurrent() == account)
             {
                 autoreply::rememberFollowageScopes(account, scopes);
+                cardroles::setBroadcasterAccess(cardroles::canManageBoth(scopes) ? account : nullptr);
             }
 
             const auto login = json["login"_L1].toString();
@@ -219,6 +221,7 @@ TwitchAccountManager::TwitchAccountManager()
     , anonymousUser_(new TwitchAccount(ANONYMOUS_USERNAME, "", "", ""))
 {
     this->currentUserChanged.connect([this] {
+        cardroles::setBroadcasterAccess({});
         auto currentUser = this->getCurrent();
         currentUser->loadBlocks();
         currentUser->loadSeventvUserID();

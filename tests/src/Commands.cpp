@@ -23,6 +23,9 @@
 #include "providers/twitch/PubSubManager.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/UsercardRoleAccess.hpp"
+#include "providers/twitch/api/UsercardChannelRoles.hpp"
+#include <QJsonDocument>
 #include "common/ProfileDiskQueue.hpp"
 #include <QCoreApplication>
 #include "providers/twitch/TwitchMention.hpp"
@@ -123,6 +126,59 @@ public:
 }  // namespace
 
 namespace chatterino {
+
+TEST(UsercardRoles, OnlyCurrentBroadcasterAndConfirmedLeadInModerationMode)
+{
+    using namespace cardroles;
+    EXPECT_TRUE(canManageBoth({"channel:manage:moderators", "channel:manage:vips"}));
+    EXPECT_FALSE(canManageBoth({"channel:manage:moderators", "channel:read:vips"}));
+    EXPECT_EQ(permission(true,"10","10","20",true,false,false,false), Access::Broadcaster);
+    EXPECT_EQ(permission(true,"10","30","20",false,true,true,true), Access::Lead);
+    EXPECT_EQ(permission(false,"10","10","20",true,false,false,false), Access::None);
+    EXPECT_EQ(permission(false,"10","30","20",false,true,true,true), Access::None);
+    EXPECT_EQ(permission(true,"10","30","20",false,true,false,true), Access::None);
+    EXPECT_EQ(permission(true,"10","30","20",false,true,true,false), Access::None);
+    EXPECT_EQ(permission(true,"10","30","30",false,true,true,true), Access::None);
+    EXPECT_EQ(permission(true,"10","30","10",false,true,true,true), Access::None);
+    EXPECT_EQ(permission(true,"10","10","20",false,true,true,true), Access::None);
+    EXPECT_EQ(permission(true,"10","30","20",true,false,false,true), Access::None);
+    EXPECT_EQ(permission(true,"10","30","",false,true,true,true), Access::None);
+    EXPECT_TRUE(allowed(Role::None,Role::Moderator));
+    EXPECT_TRUE(allowed(Role::None,Role::Vip));
+    EXPECT_TRUE(allowed(Role::Moderator,Role::Moderator));
+    EXPECT_TRUE(allowed(Role::Vip,Role::Vip));
+    EXPECT_FALSE(allowed(Role::Moderator,Role::Vip));
+    EXPECT_FALSE(allowed(Role::Vip,Role::Moderator));
+}
+
+TEST(UsercardRoles, IdentityAndCompletenessOfTwitchResponses)
+{
+    using namespace cardroles;
+    const QJsonObject helix{{"data",QJsonArray{QJsonObject{{"user_id","20"}}}}};
+    EXPECT_EQ(membership(helix,"20"),true);
+    EXPECT_FALSE(membership(helix,"30"));
+    EXPECT_FALSE(membership({},"20"));
+    EXPECT_EQ(membership({{"data",QJsonArray{}}},"20"),false);
+    Target key{"10","30","20","viewer",Access::Lead};
+    auto data = QJsonDocument::fromJson(R"({"data":{"currentUser":{"id":"30"},
+        "target":{"id":"20","login":"VIEWER","isModerator":false},
+        "owner":{"id":"10","vips":{"pageInfo":{"hasNextPage":true},
+        "edges":[{"cursor":"next","node":{"id":"40"}}]}}}})").object();
+    auto page = parseLeadPage(data,key);
+    ASSERT_TRUE(page);
+    EXPECT_EQ(page->next,"next");
+    auto raw = QJsonDocument(data).toJson(QJsonDocument::Compact);
+    auto vip = parseLeadPage(QJsonDocument::fromJson(QByteArray(raw).replace("40","20")).object(),key);
+    ASSERT_TRUE(vip);
+    EXPECT_EQ(vip->role,Role::Vip);
+    auto mod = parseLeadPage(QJsonDocument::fromJson(QByteArray(raw).replace("false","true")).object(),key);
+    ASSERT_TRUE(mod);
+    EXPECT_EQ(mod->role,Role::Moderator);
+    for (auto invalid : {"30","20","10","VIEWER","hasNextPage","isModerator"})
+        EXPECT_FALSE(parseLeadPage(QJsonDocument::fromJson(QByteArray(raw).replace(invalid,"missing")).object(),key));
+    data.insert("errors",QJsonArray{});
+    EXPECT_FALSE(parseLeadPage(data,key));
+}
 
 TEST(Commands, FollowageOnlyUsesAuthorizedLookupForTheAuthor)
 {
