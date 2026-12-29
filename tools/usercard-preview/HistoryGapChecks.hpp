@@ -3,6 +3,8 @@
 
 #include "OwnTimeoutChecks.hpp"
 #include "PublicLogsChecks.hpp"
+#include "common/network/ServiceHealth.hpp"
+#include "providers/recentmessages/Api.hpp"
 
 #include <QElapsedTimer>
 #include <QUrlQuery>
@@ -58,13 +60,18 @@ inline bool checkHistoryGaps(
     };
     bool passed = true;
     auto check = [&](const QString &key, const QStringList &ids, int expectedRequests,
-                     bool scoped = false, int timeoutMs = 7000) {
+                     bool scoped = false, int timeoutMs = 7000,
+                     std::optional<qint64> rejoin = {}) {
         requests.clear();
         auto room = std::make_shared<TwitchChannel>(name);
         ChannelView view(nullptr);
         view.setChannel(room);
         room->addSystemMessage("joined fixture");
-        TwitchChannelTestAccess::loadStartupHistory(*room);
+        const auto end = rejoin
+            ? TwitchChannelTestAccess::rejoinAfterHeartbeat(*room, *rejoin)
+            : 0;
+        if (!rejoin)
+            TwitchChannelTestAccess::loadStartupHistory(*room);
         const bool finished = publiclogchecks::waitUntil(
             [&] { return !room->isLoadingRecentMessages(); }, timeoutMs);
         QStringList shown;
@@ -84,6 +91,9 @@ inline bool checkHistoryGaps(
         {
             paths.push_back(url.path().section('/', 1, 1));
             const QUrlQuery q(url);
+            if (rejoin)
+                bounds &= q.queryItemValue("after").toLongLong() == *rejoin &&
+                          q.queryItemValue("before").toLongLong() == end;
             if (scoped && url.path().startsWith("/backup/"))
                 bounds &= q.queryItemValue("after").toLongLong() >= left - 1 &&
                           q.queryItemValue("before").toLongLong() <= right + 1;
@@ -122,6 +132,37 @@ inline bool checkHistoryGaps(
     primary = json({row("recent", right)});
     secondary = json({});
     check("recentHealthyNoRecovery", {"recent"}, 1);
+
+    // The local clock isn't a valid upper bound on the unbounded startup page.
+    primary = json({row("ahead", now + 15000), row("past", now - 1000)});
+    check("clockSkewAndOrder", {"past", "ahead"}, 1);
+
+    const auto previousLimit = getSettings()->twitchMessageHistoryLimit.getValue();
+    getSettings()->twitchMessageHistoryLimit = 800;
+    primary = json({row("b", now - 9000), row("d", now - 7000),
+                    row("e", now - 6000), row("f", now - 5000)});
+    secondary = json({row("d", now - 7000), row("c", now - 8000),
+                      row("a", now - 10000), row("a", now - 10000),
+                      row("too-old", now - 3 * minute), row("future", now + minute),
+                      row("wrong", now - 11000, "another_channel")});
+    check("boundedShortPageHeadAndHoles", {"a", "b", "c", "d", "e", "f"}, 2);
+    const auto query = QUrlQuery(requests.value(1));
+    const auto width = query.queryItemValue("before").toLongLong() -
+                       query.queryItemValue("after").toLongLong();
+    const bool boundedCheck = query.queryItemValue("limit") == "96" &&
+                              width > 0 && width <= 2 * minute;
+    checks.insert("smallOverlapOnly", boundedCheck);
+    passed &= boundedCheck;
+
+    check("shortReconnectHoles", {"a", "b", "c", "d", "e", "f"}, 2,
+          false, 7000, now - 11000);
+
+    secondaryStatus = 503;
+    check("optionalCheckNoRetryOrRaw", {"b", "d", "e", "f"}, 2);
+    secondaryStatus = 200;
+    getSettings()->twitchMessageHistoryLimit = 4;
+    check("fullHealthyPageNoProbe", {"b", "d", "e", "f"}, 1);
+    getSettings()->twitchMessageHistoryLimit = previousLimit;
 
     primary = json({});
     secondary = json({later});
@@ -169,6 +210,30 @@ inline bool checkHistoryGaps(
     secondaryStatus = 200;
     primaryStatus = 403;
     check("primaryRefusal", {}, 1);
+
+    // Only transport failures may arm the one-shot post-approval retry.
+    // Isolate this pair from other providers and from production credentials.
+    const auto mirror = qgetenv("CHATTERINO2_RECENT_MESSAGES_FALLBACK_URL");
+    qunsetenv("CHATTERINO2_RECENT_MESSAGES_FALLBACK_URL");
+    qunsetenv("CHATTERINO2_RECENT_MESSAGES_RAW_URL");
+    for (const int status : {403, 502})
+    {
+        requests.clear();
+        primaryStatus = status;
+        auto current = std::make_shared<TwitchChannel>(name);
+        auto done = std::make_shared<bool>(false);
+        auto retries = std::make_shared<int>(0);
+        recentmessages::load(name, current,
+            [done](const auto &, bool, bool finished) { *done = finished; },
+            [done] { *done = true; }, 77, {}, {}, false, [retries] { ++*retries; });
+        const bool ok = publiclogchecks::waitUntil([done] { return *done; }, 5000) &&
+                        requests.size() == 1 && *retries == (status == 502 ? 1 : 0);
+        checks.insert(QStringLiteral("retryOnAccess_%1").arg(status), ok);
+        passed &= ok;
+    }
+    qputenv("CHATTERINO2_RECENT_MESSAGES_FALLBACK_URL", mirror);
+    qputenv("CHATTERINO2_RECENT_MESSAGES_RAW_URL", rawURL.toUtf8());
+    servicehealth::success(servicehealth::History);  // Cancel the fixture's delayed probe.
     // Without Retry-After the client retries this provider after 1, 2 and
     // 4 seconds, then stops. Allow Qt coarse timers their early-fire margin.
     primaryStatus = 429;

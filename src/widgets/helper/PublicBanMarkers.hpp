@@ -25,6 +25,8 @@ public:
 
     // Refresh the scope once before evaluating a viewport of authors.
     bool updateSession();
+    void observeChange(const QString &uid);
+    void receiveChanges(const QByteArray &tokens);
     std::optional<qint64> cachedCount(const QString &uid) const;
     qint64 markerCount(const QString &uid) const;
     std::optional<qint64> requestCount(const QString &uid);
@@ -41,6 +43,12 @@ private:
         qint64 count;
         qint64 unresolvedChannelCount;
         qint64 expires;
+        QByteArray token;
+    };
+
+    struct Refresh {
+        qint64 due;
+        bool retry;
     };
 
     struct Viewport {
@@ -62,6 +70,7 @@ private:
     quint64 scope_ = 0;
     QStringList reviewed_;
     QCache<QString, Result> results_{4096};
+    QCache<QString, Refresh> refresh_{1024};
     QCache<QString, qint64> manualRetry_{128};
     QString manualInFlight_;
     QStringList batchInFlight_;

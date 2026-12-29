@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/eventsub/Connection.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "widgets/helper/PublicBanMarkers.hpp"
+#endif
 
 #include "Application.hpp"
 #include "common/QLogging.hpp"
@@ -325,6 +328,24 @@ void Connection::onChannelModerate(
     std::visit(
         [&](auto &&action) {
             using Action = std::remove_cvref_t<decltype(action)>;
+#ifdef NOCTIS_PUBLIC_RELAY
+            // A hidden moderation line must still invalidate the marker. Never
+            // use the event itself as evidence for showing a ban count.
+            if constexpr (std::is_base_of_v<channel_moderate::Ban, Action> ||
+                          std::is_base_of_v<channel_moderate::Unban, Action>)
+            {
+                if (!payload.event.isFromSharedChat() && !this->twitchUserID.isEmpty())
+                    runInGuiThread([channelPtr, actor = this->twitchUserID,
+                                    room = payload.event.broadcasterUserID.qt(),
+                                    uid = action.userID.qt()] {
+                        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+                        const auto *source = dynamic_cast<TwitchChannel *>(channelPtr.get());
+                        if (!getApp()->isTest() && source && source->roomId() == room &&
+                            account && account->getUserId() == actor)
+                            publicBanMarkers().observeChange(uid);
+                    });
+            }
+#endif
             if constexpr (std::is_same_v<Action, channel_moderate::Delete>)
             {
                 if (!payload.event.isFromSharedChat() && !this->twitchUserID.isEmpty())

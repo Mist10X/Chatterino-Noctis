@@ -118,6 +118,7 @@ using namespace chatterino;
 using namespace literals;
 
 #ifdef NOCTIS_WITH_AUTOMATION
+#include "providers/twitch/AutomationOrigin.hpp"
 #include "providers/twitch/FunReplyVariables.hpp"
 #include "providers/twitch/AutomationDialog.hpp"
 #include "providers/twitch/AutoModerationRules.hpp"
@@ -161,6 +162,14 @@ public:
 #endif
 
 namespace {
+
+#ifdef NOCTIS_WITH_AUTOMATION
+QString checkedAutomaticText(const QString &wire)
+{
+    EXPECT_TRUE(automationorigin::hasMark(wire));
+    return automationorigin::clean(wire);
+}
+#endif
 
 /// Controls whether snapshots will be updated (true) or verified (false)
 ///
@@ -1598,6 +1607,33 @@ TEST(IrcMessageHandler, SeparateSimilarMessagesRemainVisibleForAllRoles)
     }
 }
 
+TEST(IrcMessageHandler, ImportedSelectionAndOwnJoinIgnoreLoginCaseAndOuterSpaces)
+{
+    MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
+    initializeHelix(&app.helix);
+    auto &accounts = app.getAccounts()->twitch;
+    accounts.accounts.append(
+        std::make_shared<TwitchAccount>("Fixture_User", "", "", "95000001"));
+    accounts.load();
+    accounts.currentUsername = " fixture_user ";
+    ASSERT_EQ(accounts.getCurrent()->getUserId(), "95000001");
+    app.settings.twitchReadConnectionMode = QStringLiteral("authenticated");
+    auto channel = std::make_shared<TwitchChannel>("testroom");
+    app.twitch.mockChannels.emplace("testroom", channel);
+    int joined = 0;
+    pajlada::Signals::ScopedConnection connection(
+        channel->joined.connect([&] { ++joined; }));
+    for (const auto *line : {":fixture_user!user@test JOIN #testroom",
+                             ":other!user@test JOIN #testroom"})
+    {
+        std::unique_ptr<Communi::IrcMessage> irc(
+            Communi::IrcMessage::fromData(line, nullptr));
+        ASSERT_TRUE(irc);
+        IrcMessageHandler::instance().handleJoinMessage(irc.get());
+        EXPECT_EQ(joined, 1);
+    }
+}
+
 TEST(IrcMessageHandler, RecentMessagesDoNotUpdateCurrentUserState)
 {
     MockApplication app(QString::fromUtf8(SETTINGS_DEFAULT));
@@ -1770,18 +1806,19 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
     pajlada::Signals::ScopedConnection connection(channel->sendMessageSignal.connect(
         [&](const QString &text, bool &sent) {
             EXPECT_EQ(repeatcommand::privilegedSpacing(channel.get()), repeatcommand::CommandSpacingMs);
-            EXPECT_EQ(text, "fixture answer");
+            EXPECT_EQ(checkedAutomaticText(text), "fixture answer");
             sent = true;
             if (++sends == 20)
                 firstBatch.quit();
             if (loseRole)
                 TwitchChannelTestAccess::setMod(*channel, false);
         }));
-    const auto incoming = [&](const QByteArray &id, int count) {
+    const auto incoming = [&](const QByteArray &id, int count, bool automatic = false) {
+        const auto text = QStringLiteral("!tg %1").arg(count);
         const auto data = "@id=" + id + ";tmi-sent-ts=1790452460376;room-id=730602;"
             "user-id=730601;display-name=fixturemod;badges=moderator/1;"
             "badge-info=;flags=;user-type=mod;mod=1;emotes= :fixturemod!fixturemod@fixturemod.tmi.twitch.tv "
-            "PRIVMSG #repeattest :!tg " + QByteArray::number(count);
+            "PRIVMSG #repeattest :" + (automatic ? automationorigin::mark(text) : text).toUtf8();
         std::unique_ptr<Communi::IrcMessage> message(Communi::IrcMessage::fromData(data, nullptr));
         auto *priv = dynamic_cast<Communi::IrcPrivateMessage *>(message.get());
         ASSERT_NE(priv, nullptr);
@@ -1789,6 +1826,7 @@ TEST(IrcMessageHandler, ModeratorRepeatCommandDispatchesTwentyAndStopsOnRoleLoss
         IrcMessageHandler::parsePrivMessageInto(priv, sink, channel.get(), true);
     };
     incoming("repeat-oversize", 21);
+    incoming("repeat-automatic", 2, true);
     incoming("repeat-max", 20);
     incoming("repeat-while-active", 1);
     EXPECT_EQ(sends, 0); // The triggering message consumes the first send slot.
@@ -1876,7 +1914,7 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
     QStringList sent;
     pajlada::Signals::ScopedConnection raidConnection(raidRoom->sendMessageSignal.connect(
         [&](const QString &text, bool &ok) {
-            sent.append(text);
+            sent.append(checkedAutomaticText(text));
             ok = true;
             TwitchChannelTestAccess::setMod(*raidRoom, false);
         }));
@@ -1884,9 +1922,9 @@ TEST(IrcMessageHandler, ModeratorEventRepliesDispatchAcrossRoomsAndStopOnRoleLos
     std::chrono::steady_clock::time_point giftReceivedAt;
     pajlada::Signals::ScopedConnection subConnection(subRoom->sendMessageSignal.connect(
         [&](const QString &text, bool &ok) {
-            sent.append(text);
+            sent.append(checkedAutomaticText(text));
             ok = true;
-            if (text == "Thanks giftmod for 7 gifts")
+            if (sent.back() == "Thanks giftmod for 7 gifts")
             {
                 EXPECT_GE(std::chrono::steady_clock::now() - giftReceivedAt,
                           std::chrono::seconds(1));
@@ -2110,6 +2148,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     int refused = 0;
     pajlada::Signals::ScopedConnection connection(channel->sendReplySignal.connect(
         [&](const QString &text, const QString &id, bool &sent) {
+            const auto body = checkedAutomaticText(text);
             if (id == "local-rejection")
             {
                 ++refused;
@@ -2117,7 +2156,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
                 return;
             }
             ++sends;
-            EXPECT_EQ(text, sends == 3 ? "delayed answer" : "fixture answer");
+            EXPECT_EQ(body, sends == 3 ? "delayed answer" : "fixture answer");
             EXPECT_EQ(id, sends == 3 ? "delayed-event" :
                           sends == 1 ? "live-event" : "second-event");
             sent = true;
@@ -2142,6 +2181,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     incoming("moderator", true, "moderator/1");
     EXPECT_EQ(sends, 0);
     incoming("missing-word", true, "", "fixture questions");
+    incoming("other-auto", true, "", automationorigin::mark("question for the fixture").toUtf8());
     EXPECT_EQ(sends, 0);
     incoming("local-rejection", true);
     incoming("local-rejection", true);
@@ -2182,7 +2222,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     QStringList plain;
     pajlada::Signals::ScopedConnection messages(channel->sendMessageSignal.connect(
         [&](const QString &text, bool &sent) {
-            plain.append(text);
+            plain.append(checkedAutomaticText(text));
             sent = true;
         }));
     channel->updateOnlineChatters({"VIEWER", "fixturemod", "not a login"});
@@ -2227,6 +2267,8 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     {
         const auto before = plain.size();
         incoming("ordinary-" + badge, true, badge, "!ordinary");
+        incoming("auto-" + badge, true, badge, automationorigin::mark("!test").toUtf8());
+        EXPECT_EQ(plain.size(), before);
         incoming("fun-" + badge, true, badge, "!test");
         ASSERT_EQ(plain.size(), before + 1);
         EXPECT_EQ(plain.back(), "fun VieWer");
@@ -2234,6 +2276,21 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
         QThread::msleep(1100);  // Public account-wide rate limit
     }
     incoming("own-history", false, "moderator/1", "!spin", "", true);
+    incoming("own-phrase-auto", true, "moderator/1", automationorigin::mark("fixture question").toUtf8(), "", true);
+    ASSERT_EQ(plain.size(), 5);
+    incoming("own-phrase", true, "moderator/1", "fixture question", "", true);
+    incoming("own-allowed-role", true, "", "fixture question", "", true);
+    incoming("own-embedded-bang", true, "moderator/1", "fixture question !ordinary", "", true);
+    ASSERT_EQ(plain.size(), 5);
+    const auto autoCommand = automationorigin::mark("!ordinary").toUtf8();
+    incoming("other-command-auto", true, "", autoCommand);
+    incoming("own-command-auto", true, "moderator/1", autoCommand, "", true);
+    EXPECT_EQ(sends, 3);
+    ASSERT_EQ(plain.size(), 5);
+    incoming("own-normal", true, "moderator/1", "!ordinary", "", true);
+    ASSERT_EQ(plain.size(), 6);
+    EXPECT_EQ(plain.takeLast(), "regular");
+    QThread::msleep(1100);
     incoming("own-normal", true, "moderator/1", "!ordinary", "", true);
     incoming("own-loop", true, "moderator/1", "!loop", "", true);
     incoming("own-count", true, "moderator/1", "!spin 5", "", true);
@@ -2260,6 +2317,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesOnlyLiveVerifiedChannelAndAccount)
     incoming("role-lost", true);
     incoming("fun-role-lost", true, "moderator/1", "!test");
     incoming("own-role-lost", true, "", "!spin", "", true);
+    incoming("own-normal-role-lost", true, "", "!ordinary", "", true);
     EXPECT_FALSE(channel->isMod());
     EXPECT_EQ(plain.size(), 6);
     QTimer::singleShot(1200, &delayed, &QEventLoop::quit);
@@ -2338,7 +2396,7 @@ static void checkSingleAuthorMention(const QString &answer, bool mentionMode)
     pajlada::Signals::ScopedConnection messageConnection(channel->sendMessageSignal.connect(
         [&](const QString &text, bool &sent) {
             ++messages;
-            EXPECT_EQ(text, "@Fixture_Viewer Fixture answer");
+            EXPECT_EQ(checkedAutomaticText(text), "@Fixture_Viewer Fixture answer");
             sent = true;
         }));
     pajlada::Signals::ScopedConnection replyConnection(channel->sendReplySignal.connect(
@@ -2394,7 +2452,7 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesSelectedRoleAndCategoryReply)
     pajlada::Signals::ScopedConnection connection(channel->sendReplySignal.connect(
         [&](const QString &text, const QString &id, bool &sent) {
             ++sends;
-            EXPECT_EQ(text, "Playing Fixture Game");
+            EXPECT_EQ(checkedAutomaticText(text), "Playing Fixture Game");
             EXPECT_EQ(id, "vip-live");
             sent = true;
         }));
@@ -2413,8 +2471,12 @@ TEST(IrcMessageHandler, ModeratorAutoRepliesSelectedRoleAndCategoryReply)
     tags["id"] = "moderator-live"; tags["badges"] = "moderator/1";
     incoming(); EXPECT_EQ(sends, 0);
     tags["id"] = "own-live"; tags["user-id"] = "1000"; tags["badges"] = "vip/1";
-    incoming(); EXPECT_EQ(sends, 0);
-    tags["id"] = "vip-live"; tags["user-id"] = "2000";
+    module->maybeReply(*channel, Communi::TagsRef(tags), automationorigin::mark("fixture question"));
+    EXPECT_EQ(sends, 0);
+    tags["id"] = "vip-automatic"; tags["user-id"] = "2000";
+    module->maybeReply(*channel, Communi::TagsRef(tags), automationorigin::mark("fixture question"));
+    EXPECT_EQ(sends, 0);
+    tags["id"] = "vip-live";
     incoming(); EXPECT_EQ(sends, 1);
     incoming(); EXPECT_EQ(sends, 1);
     TwitchChannelTestAccess::setMod(*channel, false);
@@ -3368,7 +3430,7 @@ TEST(IrcMessageHandler, AntiSpamLiveChatWarningsActionsAndEditor)
         std::ignore = ch->sendReplySignal.connect([&, name = ch->getName()](
             const QString &text, const QString &parent, bool &sent) {
             EXPECT_TRUE(parent.isEmpty());
-            warnings.append(name + u'/' + text);
+            warnings.append(name + u'/' + checkedAutomaticText(text));
             sent = true;
         });
 

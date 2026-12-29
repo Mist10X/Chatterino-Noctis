@@ -680,16 +680,17 @@ MoltorinoPage::MoltorinoPage()
     routeSetting(*view, QStringLiteral("Emotes and badges"),
                  QStringLiteral("More badges"));
     SettingWidget::checkbox(
+        uiText("Show the badge at other users of Chatterino Noctis"),
+        s.mist1xShowBadge)
+        ->addTo(*view);
+#ifndef NOCTIS_PUBLIC_RELAY
+    SettingWidget::checkbox(
         uiText("Join the Noctis users list"), s.mist1xShareId)
         ->setTooltip(uiText(
             "At start and once a day the app sends your Twitch ID, login and "
             "version of Chatterino Noctis to the build's users list, visible "
             "only to the Owner. Disabling this also disables the Noctis IRC "
             "marker. No token or messages are sent."))
-        ->addTo(*view);
-    SettingWidget::checkbox(
-        uiText("Show the badge at other users of Chatterino Noctis"),
-        s.mist1xShowBadge)
         ->addTo(*view);
     auto *directoryStatus = new QLabel(mist1xmark::registrationStatus(), this);
     directoryStatus->setWordWrap(true);
@@ -701,38 +702,6 @@ MoltorinoPage::MoltorinoPage()
             directoryStatus->setText(mist1xmark::registrationStatus());
     });
     directoryStatusTimer->start(1000);
-#ifdef NOCTIS_PUBLIC_RELAY
-    routeSetting(*view, QStringLiteral("Emotes and badges"), QStringLiteral("Noctis Server"));
-    auto *relayIntro = new QLabel(uiText("Use 7TV without a VPN after your Noctis Server access request is approved."), this);
-    relayIntro->setWordWrap(true);
-    relayIntro->setObjectName("description");
-    view->addWidget(relayIntro);
-    auto *relayStatusRow = new QWidget(this);
-    auto *relayStatusLayout = new QVBoxLayout(relayStatusRow);
-    relayStatusLayout->setContentsMargins(0, 0, 0, 0);
-    auto *relayStatus = new QLabel(noctis::publicServerStatus(), relayStatusRow);
-    relayStatus->setWordWrap(true);
-    relayStatus->setObjectName("description");
-    relayStatusLayout->addWidget(relayStatus);
-    view->addWidget(relayStatusRow);
-    relayStatus->setVisible(!relayStatus->text().isEmpty());
-    SettingWidget::checkbox(uiText("Automatically request Noctis Server access"),
-                            s.noctisAutoServerApplication)
-        ->setTooltip(uiText("Submit an application for the signed-in Twitch account when participation in the Noctis users list is enabled. Access starts after approval."))
-        ->addTo(*view);
-    view->addButton(uiText("Request access to Noctis Server"), [] {
-        noctis::requestPublicServerAccess();
-    });
-    auto *relayStatusTimer = new QTimer(relayStatus);
-    QObject::connect(relayStatusTimer, &QTimer::timeout, relayStatus, [relayStatus, relayStatusRow] {
-        if (!relayStatusRow->isVisible())
-            return;
-        const auto status = noctis::publicServerStatus();
-        relayStatus->setText(status);
-        relayStatus->setVisible(!status.isEmpty());
-    });
-    relayStatusTimer->start(1000);
-#endif
     routeSetting(*view, QStringLiteral("Emotes and badges"), QStringLiteral("Noctis Server"));
     const auto installationId = noctis::modsaccess::installationId();
     if (installationId.isEmpty())
@@ -748,6 +717,7 @@ MoltorinoPage::MoltorinoPage()
             crossPlatformCopy(installationId);
         })->setObjectName("CopyModsInstallationId");
     }
+#endif
     routeSetting(*view, QStringLiteral("Chat"),
                  QStringLiteral("If I am banned or timed out"));
     SettingWidget::checkbox(uiText("Show my timeout in the chat input"),

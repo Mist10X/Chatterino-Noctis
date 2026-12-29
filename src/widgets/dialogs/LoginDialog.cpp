@@ -25,33 +25,38 @@
 #include <QDebug>
 #include <QDesktopServices>
 #include <QMessageBox>
+#include <QRegularExpression>
 #include <QUrl>
 
 namespace chatterino {
 
 namespace {
 
-bool logInWithCredentials(QWidget *parent, const QString &userID,
-                          const QString &username, const QString &clientID,
-                          const QString &oauthToken)
+bool logInWithCredentials(QWidget *parent, QString userID,
+                          QString username, QString clientID,
+                          QString oauthToken)
 {
+    userID = userID.trimmed();
+    username = username.trimmed();
+    clientID = clientID.trimmed();
+    oauthToken = oauthToken.trimmed();
     QStringList errors;
 
     if (userID.isEmpty())
     {
-        errors.append("Missing user ID");
+        errors.append(uiText("Missing user ID"));
     }
     if (username.isEmpty())
     {
-        errors.append("Missing username");
+        errors.append(uiText("Missing username"));
     }
     if (clientID.isEmpty())
     {
-        errors.append("Missing Client ID");
+        errors.append(uiText("Missing Client ID"));
     }
     if (oauthToken.isEmpty())
     {
-        errors.append("Missing OAuth Token");
+        errors.append(uiText("Missing OAuth Token"));
     }
 
     if (errors.length() > 0)
@@ -64,6 +69,19 @@ bool logInWithCredentials(QWidget *parent, const QString &userID,
         return false;
     }
 
+    static const QRegularExpression uidPattern(QStringLiteral("\\A[1-9][0-9]{0,19}\\z"));
+    static const QRegularExpression loginPattern(QStringLiteral("\\A[A-Za-z0-9_]+\\z"));
+    auto &accounts = getApp()->getAccounts()->twitch;
+    const auto existing = accounts.findUserByUsername(username);
+    if (!uidPattern.match(userID).hasMatch() ||
+        !loginPattern.match(username).hasMatch() ||
+        (existing && existing->getUserId() != userID))
+    {
+        QMessageBox::warning(parent, uiText("Invalid account credentials"),
+            uiText("Could not select the Twitch account. Check the login details and try again."));
+        return false;
+    }
+
     std::string basePath = "/accounts/uid" + userID.toStdString();
     pajlada::Settings::Setting<QString>::set(basePath + "/username", username);
     pajlada::Settings::Setting<QString>::set(basePath + "/userID", userID);
@@ -71,8 +89,20 @@ bool logInWithCredentials(QWidget *parent, const QString &userID,
     pajlada::Settings::Setting<QString>::set(basePath + "/oauthToken",
                                              oauthToken);
 
-    getApp()->getAccounts()->twitch.reloadUsers();
-    getApp()->getAccounts()->twitch.currentUsername = username;
+    accounts.reloadUsers();
+    // An imported selection can already name this account without having
+    // valid credentials. Reassigning the same setting emits no signal.
+    if (accounts.getCurrent()->isAnon() &&
+        accounts.currentUsername.getValue() == username)
+        accounts.currentUsername = QString{};
+    accounts.currentUsername = username;
+    if (accounts.getCurrent()->isAnon() ||
+        accounts.getCurrent()->getUserId() != userID)
+    {
+        QMessageBox::warning(parent, uiText("Invalid account credentials"),
+            uiText("Could not select the Twitch account. Check the login details and try again."));
+        return false;
+    }
     getSettings()->requestSave();
     return true;
 }
@@ -125,20 +155,19 @@ BasicLoginWidget::BasicLoginWidget()
     });
 
     connect(&this->ui_.pasteCodeButton, &QPushButton::clicked, [this]() {
-        QStringList parameters = getClipboardText().split(";");
+        const auto clipboard = getClipboardText();
+        const QStringList parameters = clipboard.trimmed().split(';');
         QString oauthToken, clientID, username, userID;
-
-        crossPlatformCopy("");
 
         for (const auto &param : parameters)
         {
-            QStringList kvParameters = param.split('=');
-            if (kvParameters.size() != 2)
+            const auto eq = param.indexOf('=');
+            if (eq <= 0)
             {
                 continue;
             }
-            QString key = kvParameters[0];
-            QString value = kvParameters[1];
+            const auto key = param.left(eq).trimmed();
+            const auto value = param.mid(eq + 1).trimmed();
 
             if (key == "oauth_token")
             {
@@ -156,14 +185,12 @@ BasicLoginWidget::BasicLoginWidget()
             {
                 userID = value;
             }
-            else
-            {
-                qCWarning(chatterinoWidget) << "Unknown key in code: " << key;
-            }
         }
 
         if (logInWithCredentials(this, userID, username, clientID, oauthToken))
         {
+            if (getClipboardText() == clipboard)
+                crossPlatformCopy("");
             this->window()->close();
         }
     });
@@ -263,7 +290,10 @@ LoginDialog::LoginDialog(QWidget *parent)
     this->ui_.mainLayout.addWidget(&this->ui_.tabWidget);
 
     this->ui_.tabWidget.addTab(&this->ui_.basic, uiText("Basic"));
-    this->ui_.tabWidget.addTab(createMoltorinoAuthLoginPage(this), uiText("Device login"));
+    this->ui_.tabWidget.addTab(createMoltorinoAuthLoginPage(this, [this] {
+        this->ui_.tabWidget.setCurrentWidget(&this->ui_.basic);
+        this->ui_.basic.ui_.loginButton.setFocus(Qt::OtherFocusReason);
+    }), uiText("Device login"));
     this->ui_.tabWidget.addTab(&this->ui_.advanced, uiText("Advanced"));
     this->ui_.tabWidget.addTab(&this->ui_.kick, uiText("Kick"));
 

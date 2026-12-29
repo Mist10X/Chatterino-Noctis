@@ -76,8 +76,25 @@ struct PublicBanHistoryPage {
 using PublicBanHistoryCallback =
     std::function<void(std::optional<PublicBanHistoryPage>)>;
 
+enum class PublicServerAction {
+    SignIn,
+    EnableParticipation,
+    Apply,
+    Resume,
+    CheckStatus,
+    Sending,
+    Connected,
+    Unavailable,
+};
+
 void startPublicServerAccess();
 void requestPublicServerAccess();
+PublicServerAction publicServerAction();
+bool canCancelPublicServerApplication();
+// Stops local retries only. A request accepted by the server is not revoked.
+void cancelPublicServerApplication();
+// GUI thread, once per transition from no valid lease to an active lease.
+void watchPublicServerConnected(QObject *lifetime, std::function<void()> changed);
 bool hasPublicServerRequest();
 bool shouldShowPublicServerPrompt();
 QString publicServerStatus();

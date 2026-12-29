@@ -27,6 +27,14 @@ public:
     /// Schedules a reconnect; returns its delay, or 0 if one is already queued.
     std::chrono::milliseconds smartReconnect();
     [[nodiscard]] bool hasDelayedPing() const;
+    void setReadLoginDeadline(bool enabled)
+    {
+        this->watchReadLogin_ = enabled;
+    }
+    bool readLoginTimedOut() const
+    {
+        return this->readLoginTimedOut_;
+    }
 
     /// Name used in Logs/connection.log ("read", "write", ...).
     void setDiagnosticsLabel(const QString &label);
@@ -43,6 +51,9 @@ private:
     QString lastError_;
     QTimer pingTimer_;
     QTimer reconnectTimer_;
+    QTimer readLoginTimer_;
+    bool watchReadLogin_ = false;
+    bool readLoginTimedOut_ = false;
     std::atomic<bool> recentlyReceivedMessage_{true};
     std::chrono::steady_clock::time_point lastPing_;
     std::chrono::steady_clock::time_point pingSentAt_;

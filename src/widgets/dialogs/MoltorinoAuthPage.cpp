@@ -5,6 +5,9 @@
 #include "common/UiLanguage.hpp"
 #include "widgets/dialogs/MoltorinoAuthPage.hpp"
 
+#include "Application.hpp"
+#include "controllers/accounts/AccountController.hpp"
+#include "providers/twitch/TwitchAccount.hpp"
 #include "common/network/NetworkRequest.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "providers/moltorino/MoltorinoAuth.hpp"
@@ -113,7 +116,7 @@ QString formatMoltorinoAuthSummary(const MoltorinoAuthSummary &summary)
 class MoltorinoAuthPage : public QWidget
 {
 public:
-    explicit MoltorinoAuthPage(QWidget *parent = nullptr)
+    MoltorinoAuthPage(QWidget *parent, std::function<void()> openChatLogin)
         : QWidget(parent)
     {
         auto *mainLayout = new QVBoxLayout(this);
@@ -124,6 +127,19 @@ public:
         this->buildDeviceTab();
         this->buildLegacyTab();
         this->buildAccountsTab();
+        if (openChatLogin)
+        {
+            this->chatLoginHint_ = new QLabel(
+                uiText("Device login is ready. Sign in to chat to send messages and apply for Noctis Server access."),
+                this->accountsTab_);
+            this->chatLoginHint_->setWordWrap(true);
+            this->chatLoginButton_ = new QPushButton(uiText("Sign in to chat"),
+                                                      this->accountsTab_);
+            this->accountsTab_->layout()->addWidget(this->chatLoginHint_);
+            this->accountsTab_->layout()->addWidget(this->chatLoginButton_);
+            QObject::connect(this->chatLoginButton_, &QPushButton::clicked,
+                             this, std::move(openChatLogin));
+        }
 
         this->devicePollTimer_ = new QTimer(this);
         this->devicePollTimer_->setSingleShot(true);
@@ -351,6 +367,13 @@ private:
     {
         const auto accounts = MoltorinoAuth::accounts();
         const auto summary = MoltorinoAuth::summary();
+        if (this->chatLoginButton_)
+        {
+            const bool needsLogin = summary.validAccountCount > 0 &&
+                getApp()->getAccounts()->twitch.getCurrent()->isAnon();
+            this->chatLoginHint_->setVisible(needsLogin);
+            this->chatLoginButton_->setVisible(needsLogin);
+        }
         if (summary.accountCount > 0)
         {
             this->accountsSummaryLabel_->setText(
@@ -787,6 +810,8 @@ private:
     QWidget *accountsTab_{};
     QTableWidget *accountsTable_{};
     QLabel *accountsSummaryLabel_{};
+    QLabel *chatLoginHint_{};
+    QPushButton *chatLoginButton_{};
     QLabel *deviceStatusLabel_{};
     QLabel *deviceCodeLabel_{};
     QLabel *legacyStatusLabel_{};
@@ -804,9 +829,10 @@ private:
     QString deviceVerificationUri_;
 };
 
-QWidget *createMoltorinoAuthLoginPage(QWidget *parent)
+QWidget *createMoltorinoAuthLoginPage(QWidget *parent,
+                                      std::function<void()> openChatLogin)
 {
-    return new MoltorinoAuthPage(parent);
+    return new MoltorinoAuthPage(parent, std::move(openChatLogin));
 }
 
 QTabWidget *moltorinoAuthLoginPageTabs(QWidget *page)

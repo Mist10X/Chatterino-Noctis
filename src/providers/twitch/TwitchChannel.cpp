@@ -4,6 +4,7 @@
 
 #include "common/UiLanguage.hpp"
 #include "providers/twitch/TwitchChannel.hpp"
+#include "providers/twitch/AutomationEchoes.hpp"
 #include "providers/twitch/LocalChatMute.hpp"
 #include "providers/twitch/PublicChatLogs.hpp"
 #include "providers/twitch/ChatSendTracker.hpp"
@@ -18,6 +19,9 @@
 #include "common/Common.hpp"
 #include "common/ProfileDiskQueue.hpp"
 #include "common/network/NetworkRequest.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/network/PublicServerAccess.hpp"
+#endif
 #include "common/network/NetworkResult.hpp"  // IWYU pragma: keep
 #include "common/QLogging.hpp"
 #include "controllers/accounts/AccountController.hpp"
@@ -2067,6 +2071,8 @@ bool TwitchChannel::sendMessageViaIrc(const QString &message,
     }
 
     QString parsedMessage = this->prepareMessage(message, duplicateNonce);
+    if (duplicateNonce > 0)
+        parsedMessage = automationorigin::mark(std::move(parsedMessage));
     if (parsedMessage.isEmpty())
     {
         return false;
@@ -2075,6 +2081,9 @@ bool TwitchChannel::sendMessageViaIrc(const QString &message,
     // /spam intentionally runs faster than Chatterino's normal client-side
     // send limiter. Twitch can still reject or rate-limit these server-side.
     app->getTwitch()->sendMessage(this->getName(), parsedMessage);
+    if (duplicateNonce > 0)
+        automationorigin::echoes().sent(this->roomId(),
+            app->getAccounts()->twitch.getCurrent()->getUserId(), {}, parsedMessage);
     this->updateBttvActivity();
     this->updateSevenTVActivity();
     this->lastSentMessage_ = parsedMessage;
@@ -2115,11 +2124,16 @@ bool TwitchChannel::sendSpamMessageViaHelix(
     }
 
     QString parsedMessage = this->prepareMessage(message, duplicateNonce);
+    if (duplicateNonce > 0)
+        parsedMessage = automationorigin::mark(std::move(parsedMessage));
     if (parsedMessage.isEmpty())
     {
         return false;
     }
 
+    if (duplicateNonce > 0)
+        automationorigin::echoes().sent(broadcasterID,
+            app->getAccounts()->twitch.getCurrent()->getUserId(), {}, parsedMessage);
     auto sharedCallback =
         std::make_shared<std::function<void(bool sent, QString error)>>(
             std::move(callback));
@@ -3377,6 +3391,50 @@ void TwitchChannel::loadRecentMessages()
     }
 
     auto weak = this->weakFromThis();
+    std::function<void()> retryOnAccess;
+#ifdef NOCTIS_PUBLIC_RELAY
+    // Only failed startup loads that began without a session need a listener.
+    // Retry the original interval, not a second page at the later approval time.
+    if (!getApp()->isTest() && !noctis::publicServerCredential())
+    {
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        const auto user = account && !account->isAnon() ? account->getUserId() : QString{};
+        retryOnAccess = [weak, user, room = this->roomId(),
+                         before = std::chrono::system_clock::now()] {
+            auto channel = weak.lock();
+            if (!channel || room.isEmpty() || channel->roomId() != room || isAppAboutToQuit())
+                return;
+            auto &guard = channel->lifetimeGuard_;
+            const auto key = QStringLiteral("startup-history-retry");
+            if (auto *old = guard.findChild<QObject *>(key, Qt::FindDirectChildrenOnly))
+            {
+                old->setObjectName(QString{});
+                old->deleteLater();
+            }
+            auto *pending = new QObject(&guard);
+            pending->setObjectName(key);
+            auto retry = [weak, user, room, before, pending] {
+                if (pending->objectName().isEmpty())
+                    return;
+                pending->setObjectName(QString{});
+                pending->deleteLater();
+                auto current = weak.lock();
+                if (!current || isAppAboutToQuit() || room != current->roomId() ||
+                    !getSettings()->loadTwitchMessageHistoryOnConnect ||
+                    !noctis::publicServerCredential())
+                    return;
+                const auto activeAccount = getApp()->getAccounts()->twitch.getCurrent();
+                if (!user.isEmpty() && (!activeAccount || activeAccount->getUserId() != user))
+                    return;
+                current->loadRecentMessagesReconnect({std::nullopt, before});
+            };
+            if (noctis::publicServerCredential())
+                QTimer::singleShot(0, pending, std::move(retry));
+            else
+                noctis::watchPublicServerConnected(pending, std::move(retry));
+        };
+    }
+#endif
     recentmessages::load(
         this->getName(), weak,
         [weak](const auto &receivedMessages, bool fallback, bool finished) {
@@ -3429,7 +3487,7 @@ void TwitchChannel::loadRecentMessages()
             shared->finishRecentMessages();
         },
         getSettings()->twitchMessageHistoryLimit.getValue(), std::nullopt,
-        std::nullopt, false);
+        std::nullopt, false, std::move(retryOnAccess));
 }
 
 void TwitchChannel::finishRecentMessages()

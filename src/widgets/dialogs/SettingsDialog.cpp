@@ -4,6 +4,9 @@
 
 #include "common/UiLanguage.hpp"
 #include "widgets/dialogs/SettingsDialog.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "widgets/dialogs/PublicSetup.hpp"
+#endif
 
 #include "Application.hpp"
 #include "common/Args.hpp"
@@ -139,6 +142,40 @@ public:
 private:
     GeneralPageView *view_{};
 };
+
+#ifdef NOCTIS_PUBLIC_RELAY
+class ServerSettingsPage final : public SettingsPage
+{
+public:
+    ServerSettingsPage()
+    {
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        auto *area = new QScrollArea(this);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setWidget(makePublicSetup(area, SetupView::Settings));
+        layout->addWidget(area);
+    }
+
+    bool filterElements(const QString &query) override
+    {
+        // A server action and its prerequisites must always be visible together.
+        static const QString keywords = QStringLiteral(
+            "сервер noctis server заявка заявки заявку подать запросить доступ подключение "
+            "аккаунт регистрация настройки вход участие список пользователей без vpn без впн "
+            "7tv 7тв помощь диагностика с чего начать установка модуль mods id "
+            "request apply application access permission users list automatic account "
+            "history diagnostics getting started connection installation");
+        if (query.trimmed().isEmpty())
+            return true;
+        const auto words = query.simplified().split(u' ');
+        return std::ranges::all_of(words, [](const QString &word) {
+            return keywords.contains(word, Qt::CaseInsensitive);
+        });
+    }
+};
+#endif
 
 QFont settingsFont()
 {
@@ -525,6 +562,10 @@ void SettingsDialog::addTabs()
     // Constructors are wrapped in std::function to remove some strain from first time loading.
     this->addCaption(uiText("Main settings"));
     addTopic("Appearance");
+#ifdef NOCTIS_PUBLIC_RELAY
+    this->addTab([] { return new ServerSettingsPage; }, uiText("Noctis Server"),
+                 ":/settings/topic-server.svg");
+#endif
     addTopic("Chat");
     addTopic("Chat input");
     addTopic("Emotes and badges");

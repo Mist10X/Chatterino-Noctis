@@ -9,6 +9,9 @@
 #include "common/network/PublicContentPath.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "common/network/PublicServerAccess.hpp"
+#    include "common/StartupDiagnostics.hpp"
+#    include "controllers/accounts/AccountController.hpp"
+#    include "providers/twitch/TwitchAccount.hpp"
 #endif
 #include "common/network/NetworkResult.hpp"
 #include "common/network/ServiceHealth.hpp"
@@ -40,6 +43,7 @@ namespace {
 using Time = std::chrono::system_clock::time_point;
 constexpr qint64 CheckGapMs = 5 * 60 * 1000;
 constexpr qint64 MaxLookbackMs = 24 * 60 * 60 * 1000;
+constexpr qint64 EndOfYear9999Ms = 253402300800000LL;
 constexpr qsizetype MaxRawBytes = 8 * 1024 * 1024;
 
 int historyTimeout()
@@ -58,20 +62,31 @@ struct Window {
 
 struct RequestState {
     QString name;
+#ifdef NOCTIS_PUBLIC_RELAY
+    QString accountId;
+#endif
     std::weak_ptr<Channel> channel;
     ResultCallback loaded;
     ErrorCallback failed;
+    std::function<void()> onTransportFailure;
     QUrl primary;
     QString backup;
     QString raw;
     std::optional<Time> after;
     qint64 cutoff;
     int limit;
+    bool startup = false;
+    int probeLimit = 0;
+    qsizetype rawDelivered = 0;
+    bool transportFailed = false;
     bool partial = false;
     bool rmAnswered = false;
     int retries = 0;
     std::set<qint64> timestamps;
     QSet<QString> ids;
+    QSet<QString> deleted;
+    QHash<QString, qint64> clearedUsers;
+    qint64 clearedAll = 0;
     std::optional<Window> search;
 };
 
@@ -126,7 +141,29 @@ qint64 verificationGap(const std::set<qint64> &times, Window bounds)
         return CheckGapMs;
     const auto median = intervals.begin() + intervals.size() / 2;
     std::nth_element(intervals.begin(), median, intervals.end());
-    return std::clamp<qint64>(*median * 10, 60000, CheckGapMs);
+    return std::clamp<qint64>(*median * 8, 60000, CheckGapMs);
+}
+
+// A short, dense startup page can be a truncated prefix or have holes smaller
+// than the normal silence threshold. Check only the boundary once, without
+// escalating an inconclusive overlap check to retries or a full log download.
+std::optional<Window> boundaryCheck(const RequestState &state)
+{
+    if (state.timestamps.empty() || state.ids.size() >= state.limit ||
+        state.backup.isEmpty())
+        return {};
+    const auto bounds = allowedWindow(state);
+    if (state.after)
+    {
+        if (bounds.to - bounds.from < 5000)
+            return {};
+        return Window{std::max(bounds.from, bounds.to - 120000), bounds.to};
+    }
+    if (!state.startup || state.ids.size() < 4 || state.ids.size() > 64 ||
+        *state.timestamps.begin() < bounds.to - 120000 ||
+        *state.timestamps.rbegin() < bounds.to - 30000)
+        return {};
+    return Window{bounds.to - 120000, bounds.to};
 }
 
 // A silence warrants verification, never a warning by itself. Check internal
@@ -161,18 +198,56 @@ void warnPartial(const ChannelPtr &channel)
     channel->addSystemMessage(uiText("Message history service recovering, there may be gaps in the message history."));
 }
 
+#ifdef NOCTIS_PUBLIC_RELAY
+QString signedInAccount()
+{
+    if (getApp()->isTest())
+        return {};
+    const auto account = getApp()->getAccounts()->twitch.getCurrent();
+    return account && !account->isAnon() ? account->getUserId() : QString{};
+}
+#endif
+
 ChannelPtr active(const State &state)
 {
     if (isAppAboutToQuit())
         return {};
     auto channel = state->channel.lock();
-    if (channel && !getSettings()->loadTwitchMessageHistoryOnConnect)
+    if (!channel)
+        return {};
+    bool cancelled = !getSettings()->loadTwitchMessageHistoryOnConnect;
+#ifdef NOCTIS_PUBLIC_RELAY
+    // Never let an old request select a mirror or use a server lease belonging
+    // to the next signed-in account. Anonymous startup may finish after login.
+    cancelled |= !state->accountId.isEmpty() && state->accountId != signedInAccount();
+#endif
+    if (cancelled)
     {
         state->failed();
         return {};
     }
     return channel;
 }
+
+void finalFailure(const State &state, bool retryOnAccess)
+{
+    if (!state->ids.empty())
+        return;
+#ifdef NOCTIS_PUBLIC_RELAY
+    startupdiag::historyError(state->name);
+#endif
+    if (retryOnAccess && state->onTransportFailure)
+        state->onTransportFailure();
+}
+
+#ifdef NOCTIS_PUBLIC_RELAY
+qsizetype deliveredRows(const std::vector<MessagePtr> &messages)
+{
+    return std::count_if(messages.begin(), messages.end(), [](const auto &message) {
+        return message->channelNotice != Message::ChannelNotice::ChatDateDivider;
+    });
+}
+#endif
 
 bool retryLater(const State &state, const NetworkResult &result,
                 std::function<void()> retry)
@@ -198,6 +273,11 @@ void deliverRaw(const State &state, const std::shared_ptr<QJsonArray> &lines, qs
     auto rows = parseRecentMessages({{"messages", batch}});
     auto messages = buildRecentMessages(rows, channel.get(), false);
     const bool last = end == lines->size();
+#ifdef NOCTIS_PUBLIC_RELAY
+    state->rawDelivered += deliveredRows(messages);
+    if (last)
+        startupdiag::historyPage(state->name, 2, lines->size(), state->rawDelivered);
+#endif
     state->loaded(messages, true, last);
     if (!last)
         QTimer::singleShot(0, [state, lines, end] { deliverRaw(state, lines, end); });
@@ -206,7 +286,8 @@ void deliverRaw(const State &state, const std::shared_ptr<QJsonArray> &lines, qs
 // Parse on a network worker. Mirrors may ignore order, bounds or row limit.
 // Carry moderation information across delivery slices.
 QJsonArray rawRows(const QByteArray &body, const QString &name, Window range,
-                   int limit, QSet<QString> seen)
+                   int limit, QSet<QString> seen, QSet<QString> deleted,
+                   QHash<QString, qint64> clearedUsers, qint64 clearedAll)
 {
     struct Row {
         qint64 at;
@@ -215,9 +296,6 @@ QJsonArray rawRows(const QByteArray &body, const QString &name, Window range,
         QByteArray data;
     };
     std::vector<Row> valid;
-    QSet<QString> deleted;
-    QHash<QString, qint64> clearedUsers;
-    qint64 clearedAll = 0;
     if (body.size() > MaxRawBytes)
         return {};
     qsizetype start = 0;
@@ -293,19 +371,22 @@ void requestRaw(const State &state, Window range)
     query.addQueryItem("from", utc(range.from));
     query.addQueryItem("to", utc(range.to));
     url.setQuery(query);
-    const auto seen = state->ids;
     NetworkRequest(url).timeout(historyTimeout()).followRedirects(false)
         .attribute(noctis::PublicContentAttribute,int(noctis::PublicContentKind::History))
         .header("Accept", "text/plain").concurrent()
-        .onSuccess([state, range, seen](const NetworkResult &result) {
+        .onSuccess([state, range](const NetworkResult &result) {
             auto lines = std::make_shared<QJsonArray>(
-                rawRows(result.getData(), state->name, range, state->limit, seen));
+                rawRows(result.getData(), state->name, range, state->limit, state->ids,
+                        state->deleted, state->clearedUsers, state->clearedAll));
             postToThread([state, lines] {
                 auto channel = active(state);
                 if (!channel)
                     return;
                 if (lines->empty() && state->partial)
+                {
+                    finalFailure(state, state->transportFailed);
                     warnPartial(channel);
+                }
                 deliverRaw(state, lines, 0);
             });
         })
@@ -320,6 +401,7 @@ void requestRaw(const State &state, Window range)
                             constructRecentMessagesUrl(state->name, 1, {}, {}), result);
                     if (state->partial)
                         warnPartial(channel);
+                    finalFailure(state, servicehealth::relevant(result));
                     state->failed();
                 }
             });
@@ -335,16 +417,25 @@ struct HistoryResponse {
     bool success;
     bool partial;
     bool valid;
+    qsizetype received;
 };
 
 void deliverHistoryPage(const HistoryResponse &response, qsizetype initialCount,
                         const ChannelPtr &channel, std::vector<MessagePtr> messages)
 {
-    const auto &[state, result, backup, success, partial, valid] = response;
+    const auto &[state, result, backup, success, partial, valid, received] = response;
     if (backup)
         std::erase_if(messages, [](const auto &m) {
             return m->id.isEmpty() || !m->serverReceivedTime.isValid();
         });
+#ifdef NOCTIS_PUBLIC_RELAY
+    startupdiag::historyPage(state->name, backup ? 1 : 0, received, deliveredRows(messages));
+#endif
+    if (backup && state->probeLimit > 0)
+    {
+        state->loaded(messages, true, true);
+        return;
+    }
     auto missing = suspectWindow(*state);
     if (backup && missing && state->search)
     {
@@ -362,6 +453,12 @@ void deliverHistoryPage(const HistoryResponse &response, qsizetype initialCount,
     // whether the final available source is worth asking.
     state->partial = backup ? state->partial && (partial || !valid || !added)
                             : partial || !valid;
+    if (!backup && !state->partial && !missing && !noChat)
+    {
+        missing = boundaryCheck(*state);
+        if (missing)
+            state->probeLimit = std::min(state->limit, 96);
+    }
     const bool verify = partial || !valid || state->partial || missing || noChat;
     const bool tryBackup = !backup && verify && !state->backup.isEmpty();
     const bool tryRaw = verify && !tryBackup && !state->raw.isEmpty();
@@ -387,7 +484,10 @@ void deliverHistoryPage(const HistoryResponse &response, qsizetype initialCount,
             ? constructRecentMessagesUrl(state->name, 1, {}, {}, state->backup)
             : constructRecentMessagesUrl(state->name, 1, {}, {}), result);
     if (state->partial)
+    {
+        finalFailure(state, state->transportFailed);
         warnPartial(channel);
+    }
     state->loaded(messages, backup, true);
 }
 
@@ -405,16 +505,37 @@ void buildHistoryPage(const HistoryResponse &response, const ChannelPtr &channel
 {
     const auto &state = response.state;
     const bool backup = response.backup;
+    if (backup || std::all_of(parsed.begin(), parsed.end(), [&](const auto *row) {
+            return fields.constFind(row)->chat;
+        }))
+    {
+        // Prefer Twitch time even when a relay received a batch out of order.
+        // Do not reorder moderation notifications relative to their targets.
+        const auto earlier = [&](const auto *a, const auto *b) {
+            return fields.constFind(a)->time < fields.constFind(b)->time;
+        };
+        if (!std::is_sorted(parsed.begin(), parsed.end(), earlier))
+            std::stable_sort(parsed.begin(), parsed.end(), earlier);
+    }
     if (backup)
     {
-        // Some mirrors disregard the query limit and the direction. Keep
-        // the most recent matching rows before constructing rich messages.
-        std::stable_sort(parsed.begin(), parsed.end(), [&](const auto *a, const auto *b) {
-            return fields.constFind(a)->time < fields.constFind(b)->time;
-        });
-        if (parsed.size() > size_t(state->limit))
+        // A missing message can be followed by a removal on either mirror.
+        // Apply those flags only after the whole page has been read.
+        for (auto *row : parsed)
         {
-            const auto keep = parsed.end() - state->limit;
+            const auto &info = *fields.constFind(row);
+            if (state->deleted.contains(info.id) || info.time <= state->clearedAll ||
+                info.time <= state->clearedUsers.value(row->tags().getOrEmpty("user-id")))
+                row->setTag(QStringLiteral("rm-deleted"), QStringLiteral("1"));
+        }
+        // Some mirrors ignore the query limit. An optional check must never
+        // push already received rows out of a user's configured history size.
+        const auto limit = state->probeLimit > 0
+            ? std::min<qsizetype>(state->probeLimit, state->limit - state->ids.size())
+            : state->limit;
+        if (parsed.size() > size_t(limit))
+        {
+            const auto keep = parsed.end() - limit;
             for (auto it = parsed.begin(); it != keep; ++it)
                 (*it)->deleteLater();
             parsed.erase(parsed.begin(), keep);
@@ -434,6 +555,13 @@ void buildHistoryPage(const HistoryResponse &response, const ChannelPtr &channel
             state->ids.insert(id);
             state->timestamps.insert(info.time);
         }
+    }
+    // Keep an overlap check on Twitch time when the local clock lags behind.
+    if (state->startup && !backup && !state->timestamps.empty())
+    {
+        const auto newest = *state->timestamps.rbegin();
+        if (newest >= state->cutoff)
+            state->cutoff = newest + 1;
     }
     // Live IRC can win the race with either HTTP response. Preserve coverage
     // evidence, but only look for IDs from this page in the channel buffer.
@@ -469,7 +597,8 @@ void handleResponse(const State &state, bool backup, bool success, const Network
     if (!channel)
         return;
     const auto status = result.status().value_or(0);
-    if (retryLater(state, result, [state, backup] { requestHistory(state, backup); }))
+    const bool optional = backup && state->probeLimit > 0;
+    if (!optional && retryLater(state, result, [state, backup] { requestHistory(state, backup); }))
         return;
     const auto root = result.parseJson();
     const auto error = root.value("error_code").toString();
@@ -481,21 +610,29 @@ void handleResponse(const State &state, bool backup, bool success, const Network
     const bool absentOnBackup = backup && status == 404 && error.isEmpty();
     if (refused || (!success && !partial && !absentOnBackup && !servicehealth::relevant(result)))
     {
+        if (optional)
+        {
+            state->loaded({}, true, true);
+            return;
+        }
         if (!backup)
             channel->addSystemMessage(uiText("Message history service unavailable (Error: %1)")
                                           .arg(error.isEmpty() ? result.formatError() : error));
         else if (state->partial)
             warnPartial(channel);
+        finalFailure(state, false);
         state->failed();
         return;
     }
     const bool valid = (success || partial) && root.value("messages").isArray();
+    state->transportFailed |= !valid && (success || servicehealth::relevant(result));
     if (valid)
     {
         state->rmAnswered = true;
         servicehealth::success(servicehealth::History);
     }
     auto lines = valid ? root.value("messages").toArray() : QJsonArray{};
+    const auto received = lines.size();
     auto fields = std::make_shared<PageFields>();
     fields->reserve(lines.size());
     auto keep = [state, backup, fields, range = state->search.value_or(allowedWindow(*state)),
@@ -504,14 +641,30 @@ void handleResponse(const State &state, bool backup, bool success, const Network
         const bool chat = isChat(*row, state->name);
         const bool wrongChannel = row->parameter(0).startsWith(u'#') &&
             row->parameter(0).mid(1).compare(state->name, Qt::CaseInsensitive) != 0;
-        const bool outsideReconnect = state->after && at > 0 &&
-            (at <= milliseconds(*state->after) || at >= state->cutoff);
+        // The initial request has no "before". Its start time on this PC is
+        // not an upper bound on Twitch's clock, or on rows sent in flight.
+        const bool outsideReconnect = !state->startup && at > 0 &&
+            ((state->after && at <= milliseconds(*state->after)) || at >= state->cutoff);
         bool discard = wrongChannel || outsideReconnect ||
             (backup && (!chat || at <= range.from || at >= range.to));
         auto id = row->tags().getOrEmpty("id");
+        if (!wrongChannel && !outsideReconnect)
+        {
+            if (row->command() == QStringLiteral("CLEARMSG"))
+                state->deleted.insert(row->tags().getOrEmpty("target-msg-id"));
+            if (row->command() == QStringLiteral("CLEARCHAT"))
+            {
+                const auto uid = row->tags().getOrEmpty("target-user-id");
+                if (!uid.isEmpty())
+                    state->clearedUsers[uid] = std::max(state->clearedUsers.value(uid), at);
+                else if (row->parameters().size() == 1)
+                    state->clearedAll = std::max(state->clearedAll, at);
+            }
+        }
         if (chat)
         {
-            discard |= at <= 0 || at >= state->cutoff || batchIds.contains(id) || state->ids.contains(id);
+            discard |= at <= 0 || at >= EndOfYear9999Ms ||
+                       batchIds.contains(id) || state->ids.contains(id);
             if (!discard)
             {
                 batchIds.insert(id);
@@ -527,7 +680,7 @@ void handleResponse(const State &state, bool backup, bool success, const Network
     };
     parseRecentMessagesAsync(std::move(lines),
         [state] { return active(state); }, std::move(keep),
-        [fields, response = HistoryResponse{state, result, backup, success, partial, valid}](
+        [fields, response = HistoryResponse{state, result, backup, success, partial, valid, received}](
             const ChannelPtr &current, std::vector<Communi::IrcMessage *> parsed) {
             buildHistoryPage(response, current, *fields, std::move(parsed));
         });
@@ -540,8 +693,9 @@ void requestHistory(const State &state, bool backup)
     const auto after = backup && state->search
         ? std::optional<Time>(timePoint(state->search->from)) : state->after;
     const auto before = timePoint(state->search ? state->search->to : state->cutoff);
+    const int limit = state->probeLimit > 0 ? state->probeLimit : state->limit;
     const auto url = backup
-        ? constructRecentMessagesUrl(state->name, state->limit, after, before, state->backup)
+        ? constructRecentMessagesUrl(state->name, limit, after, before, state->backup)
         : state->primary;
     NetworkRequest(url).timeout(historyTimeout())
         .attribute(noctis::PublicContentAttribute,int(noctis::PublicContentKind::History))
@@ -561,13 +715,19 @@ void requestHistory(const State &state, bool backup)
 
 void load(const QString &channelName, std::weak_ptr<Channel> channelPtr,
           ResultCallback onLoaded, ErrorCallback onError, int limit,
-          std::optional<Time> after, std::optional<Time> before, bool jitter)
+          std::optional<Time> after, std::optional<Time> before, bool jitter,
+          std::function<void()> onTransportFailure)
 {
     auto state = std::make_shared<RequestState>();
     state->name = channelName;
+#ifdef NOCTIS_PUBLIC_RELAY
+    state->accountId = signedInAccount();
+#endif
     state->channel = std::move(channelPtr);
     state->loaded = std::move(onLoaded);
     state->failed = std::move(onError);
+    state->onTransportFailure = std::move(onTransportFailure);
+    state->startup = !after && !before;
     state->limit = std::clamp(limit, 1, 10000);
     state->primary = constructRecentMessagesUrl(channelName, state->limit, after, before);
     state->after = after;

@@ -295,9 +295,76 @@ TEST(TwitchReadJoinLimiter, LostRepliesRetryOnceAfterFreshChannels)
     }
     EXPECT_FALSE(limiter.takeNext(start + 12500ms));
     observeJoinReply(limiter, ":me!me@me.tmi.twitch.tv JOIN #18");
+    EXPECT_TRUE(limiter.hasUnanswered());
+    EXPECT_EQ(limiter.nextWake(start + 12500ms), 12500ms);
+    EXPECT_FALSE(limiter.takeUnconfirmed(start + 24999ms));
+    for (int i = 15; i < 18; ++i)
+        EXPECT_EQ(limiter.takeUnconfirmed(start + 25s), QString::number(i));
     EXPECT_FALSE(limiter.hasUnanswered());
+    EXPECT_FALSE(limiter.nextWake(start + 25s));
     EXPECT_FALSE(limiter.nextDelay(start + 1h));
     EXPECT_FALSE(limiter.takeNext(start + 1h));
+}
+
+TEST(TwitchReadJoinLimiter, TemporaryNoticeAndRetryHaveIndependentDeadline)
+{
+    using namespace std::chrono_literals;
+    const TwitchReadJoinLimiter::TimePoint start{};
+    for (const auto *line : {
+             ":tmi.twitch.tv NOTICE #chan :backend busy",
+             "@msg-id=msg_ratelimit :tmi.twitch.tv NOTICE #chan :slow down",
+             ":tmi.twitch.tv 471 me #chan :full",
+         })
+    {
+        SCOPED_TRACE(line);
+        TwitchReadJoinLimiter limiter(1, 12500ms);
+        limiter.bind("uid:a");
+        limiter.enqueue("chan");
+        ASSERT_TRUE(limiter.takeNext(start));
+        observeJoinReply(limiter, line);
+        EXPECT_EQ(limiter.nextWake(start + 2s), 10500ms);
+        const auto retry = limiter.takeNext(start + 12500ms);
+        ASSERT_TRUE(retry);
+        EXPECT_TRUE(retry->retry);
+        observeJoinReply(limiter, line);
+        EXPECT_FALSE(limiter.takeNext(start + 25s));
+        EXPECT_EQ(limiter.takeUnconfirmed(start + 25s), QStringLiteral("chan"));
+        EXPECT_FALSE(limiter.nextWake(start + 25s));
+    }
+}
+
+TEST(TwitchReadJoinLimiter, LateSuccessAccountSwitchAndCloseCancelTimeout)
+{
+    using namespace std::chrono_literals;
+    TwitchReadJoinLimiter limiter(18, 12500ms);
+    const TwitchReadJoinLimiter::TimePoint start{};
+    limiter.bind("uid:a");
+    for (const auto *name : {"ok", "closed", "switched", "denied"})
+    {
+        limiter.enqueue(name);
+        ASSERT_TRUE(limiter.takeNext(start));
+    }
+    for (int i = 0; i < 4; ++i)
+        ASSERT_TRUE(limiter.takeNext(start + 12500ms));
+    QString confirmed;
+    std::unique_ptr<Communi::IrcMessage> ok(
+        Communi::IrcMessage::fromData(":tmi.twitch.tv ROOMSTATE #OK", nullptr));
+    ASSERT_TRUE(ok);
+    EXPECT_TRUE(limiter.observeReply(*ok, "me", &confirmed).isEmpty());
+    EXPECT_EQ(confirmed, "ok");
+    limiter.observeReply(*ok, "me", &confirmed);
+    EXPECT_TRUE(confirmed.isEmpty());
+    limiter.remove("closed");
+    observeJoinReply(limiter, "@msg-id=msg_banned :tmi.twitch.tv NOTICE #denied :ban");
+    EXPECT_EQ(limiter.stats().denied, 1);
+    EXPECT_EQ(limiter.takeUnconfirmed(start + 25s), QStringLiteral("switched"));
+    EXPECT_FALSE(limiter.hasUnanswered());
+    limiter.enqueue("old");
+    ASSERT_TRUE(limiter.takeNext(start + 25s));
+    ASSERT_TRUE(limiter.takeNext(start + 37500ms));
+    limiter.bind("uid:b");
+    EXPECT_FALSE(limiter.takeUnconfirmed(start + 1min));
+    EXPECT_FALSE(limiter.nextWake(start + 1min));
 }
 
 TEST(TwitchReadJoinLimiter, ExplicitAndIndirectRepliesSuppressDuplicateJoin)

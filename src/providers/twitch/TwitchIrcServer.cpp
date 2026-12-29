@@ -6,6 +6,7 @@
 #include "providers/twitch/WhisperHistory.hpp"
 
 #include "providers/twitch/Mist1XMark.hpp"
+#include "providers/twitch/AutomationEchoes.hpp"
 
 #include "Application.hpp"
 #include "common/Channel.hpp"
@@ -173,22 +174,14 @@ private:
     bool previous_;
 };
 
-QStringList makeIrcTags(QStringList tags = {})
+QStringList makeIrcTags(const QString &message, QStringList tags = {})
 {
-    if (getSettings()->mist1xMarkMessages && getSettings()->mist1xShareId)
-    {
-        // looks like the web chat's nonce, signed for other Mist1X users
-        tags.prepend(QStringLiteral("client-nonce=") + mist1xmark::makeNonce());
-    }
-    else if (getSettings()->fakeWebChat)
-    {
-        tags.prepend(QStringLiteral("client-nonce=") + makeWebClientNonce());
-    }
-    else
-    {
-        tags.prepend(QStringLiteral("client-nonce=") + makeWebClientNonce());
-    }
-
+    const bool automatic = automationorigin::hasMark(message);
+    const bool share = getSettings()->mist1xMarkMessages && getSettings()->mist1xShareId;
+    auto nonce = share ? mist1xmark::makeNonce(automatic) : makeWebClientNonce();
+    if (automatic && !share)
+        nonce.replace(0, automationorigin::noncePrefix.size(), automationorigin::noncePrefix.toString());
+    tags.prepend(QStringLiteral("client-nonce=") + nonce);
     return tags;
 }
 
@@ -848,6 +841,7 @@ void TwitchIrcServer::initializeConnection(IrcConnection *connection,
     connection->setHost(Env::get().twitchServerHost);
     connection->setPort(Env::get().twitchServerPort);
     connection->setSecure(Env::get().twitchServerSecure);
+    connection->setReadLoginDeadline(type != ConnectionType::Write);
 
     connection->open();
 }
@@ -1521,6 +1515,9 @@ void TwitchIrcServer::onMessageSendRequested(
     {
         sent = this->trySendChatMessage(channel, message);
     }
+    if (sent && automationorigin::hasMark(message))
+        automationorigin::echoes().sent(channel->roomId(),
+            getApp()->getAccounts()->twitch.getCurrent()->getUserId(), {}, message);
 }
 
 void TwitchIrcServer::onReplySendRequested(
@@ -1539,6 +1536,9 @@ void TwitchIrcServer::onReplySendRequested(
     {
         sent = this->trySendChatMessage(channel, message, replyId);
     }
+    if (sent && automationorigin::hasMark(message))
+        automationorigin::echoes().sent(channel->roomId(),
+            getApp()->getAccounts()->twitch.getCurrent()->getUserId(), replyId, message);
 }
 
 const IndirectChannel &TwitchIrcServer::getWatchingChannel() const
@@ -2240,7 +2240,7 @@ bool TwitchIrcServer::trySendChatMessage(
     {
         tags.append(QStringLiteral("reply-parent-msg-id=") + replyId);
     }
-    tags = makeIrcTags(tags);
+    tags = makeIrcTags(message, tags);
     const auto nonce = tags.front().mid(QStringLiteral("client-nonce=").size());
     const auto ticket = channel->watchChatDelivery(uid, ChatSendTransport::Irc, nonce);
     if (!this->trySendRawMessage(makePrivmsg(channel->getName(), message, tags)))
@@ -2281,7 +2281,7 @@ void TwitchIrcServer::sendMessage(const QString &channelName,
                                   const QString &message)
 {
     if (!this->trySendRawMessage(
-            makePrivmsg(channelName, message, makeIrcTags())))
+            makePrivmsg(channelName, message, makeIrcTags(message))))
     {
         auto channel = this->getChannelOrEmpty(channelName);
         if (channel && !channel->isEmpty())

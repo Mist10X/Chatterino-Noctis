@@ -5,6 +5,7 @@
 #include "common/network/DirectFirstPolicy.hpp"
 #include "common/network/NetworkResult.hpp"
 #include "common/network/PublicLastMessageApi.hpp"
+#include "common/network/PublicServerAccessPolicy.hpp"
 
 #include "Test.hpp"
 #include "providers/seventv/SeventvSnapshotStatus.hpp"
@@ -12,6 +13,26 @@
 #include "widgets/helper/PublicBanBatchQueue.hpp"
 
 using namespace chatterino;
+
+TEST(PublicApplication, WaitsForDirectoryWithoutBlockingOrdinaryReads)
+{
+    using namespace noctis;
+    EXPECT_GT(PublicAccessTimeoutMs, 5000);
+    EXPECT_LT(PublicStatusTimeoutMs, PublicAccessTimeoutMs);
+    EXPECT_EQ(publicApplicationRetryDelay(0, false), 1000);
+    EXPECT_GE(publicApplicationRetryDelay(0, true), 5000);
+    EXPECT_EQ(publicApplicationRetryDelay(100, false), 32000);
+    EXPECT_EQ(publicPendingPollDelay(0), 2000);
+    EXPECT_EQ(publicPendingPollDelay(100), 25000);
+}
+
+TEST(PublicApplication, LocalStopAndManualResumeDoNotTriggerAutomaticRequests)
+{
+    using namespace noctis;
+    for (const auto *status : {"stopped", "resume", "blocked", "installation_limit"})
+        EXPECT_FALSE(shouldAutoApply(true, true, true, false,
+                                     QStringLiteral("request"), QString::fromLatin1(status)));
+}
 
 TEST(PublicLastMessageApi, ChecksIdentityFreshnessAndShape)
 {

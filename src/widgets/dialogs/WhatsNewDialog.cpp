@@ -9,6 +9,15 @@
 #include "common/UiLanguage.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
 #    include "common/network/PublicServerAccess.hpp"
+#    include "common/network/PublicModsAccess.hpp"
+#    include "common/StartupDiagnostics.hpp"
+#    include "providers/twitch/Mist1XMark.hpp"
+#    include "singletons/Theme.hpp"
+#    include "util/Clipboard.hpp"
+#    include "widgets/dialogs/LoginDialog.hpp"
+#    include "widgets/dialogs/PublicSetup.hpp"
+#    include "widgets/dialogs/WelcomeDialog.hpp"
+#    include <QSignalBlocker>
 #endif
 #include "controllers/accounts/AccountController.hpp"
 #include "providers/twitch/TwitchAccount.hpp"
@@ -466,7 +475,11 @@ QPushButton#NoctisOpenServerAccess:enabled, QPushButton:focus { border-color: pa
             const int width = std::min(area.width(), std::max(minimum.width(), qRound(580 * scale)));
             const auto margins = layout->contentsMargins();
             const int innerWidth = std::max(1, width - margins.left() - margins.right());
-            const int naturalHeight = margins.top() + margins.bottom() +
+            // The common Noctis caption is installed as the menu widget at
+            // polish time, outside the body items measured below.
+            const auto *caption = layout->menuBar();
+            const int captionHeight = caption ? caption->sizeHint().height() : 0;
+            const int naturalHeight = captionHeight + margins.top() + margins.bottom() +
                                       2 * layout->spacing() +
                                       title->heightForWidth(innerWidth) +
                                       detailsLayout->totalHeightForWidth(innerWidth) +
@@ -551,41 +564,225 @@ void showWhatsNewIfUpdated(QWidget *parent)
     }
 }
 
-void showNoctisServerIntro(QWidget *parent)
-{
 #ifdef NOCTIS_PUBLIC_RELAY
-    const auto markerPath = QDir(getApp()->getPaths().miscDirectory)
-                                .filePath(QStringLiteral("noctis-server-intro-213"));
-    if (QFileInfo::exists(markerPath))
-    {
-        return;
-    }
-    const auto remember = [&markerPath] {
-        QSaveFile marker(markerPath);
-        if (marker.open(QIODevice::WriteOnly))
-        {
-            marker.write("1");
-            marker.commit();
-        }
-    };
-    if ((parent && parent->findChild<QDialog *>("NoctisServerAccessUpgrade")) ||
-        noctis::hasPublicServerRequest() ||
-        getSettings()->noctisAutoServerApplication)
-    {
-        remember();
-        return;
-    }
-
-    if (!noctis::shouldShowPublicServerPrompt())
-    {
-        return;
-    }
-    showNoctisServerAccess(parent);
-    remember();
-#else
-    Q_UNUSED(parent);
-#endif
+QWidget *makePublicSetup(QWidget *parent, SetupView view)
+{
+    using Action = noctis::PublicServerAction;
+    auto *box = new QWidget(parent);
+    const bool welcome = view == SetupView::Welcome;
+    const bool settings = view == SetupView::Settings;
+    const auto scale = std::max(0.9F, getSettings()->getClampedUiScale());
+    const auto px = [scale](int n) { return qRound(n * scale); };
+    const auto *theme = getTheme();
+    auto *fonts = getApp()->getFonts();
+    box->setObjectName("noctisSetup");
+    box->setFont(fonts->getFont(FontStyle::ChatMedium, scale));
+    box->setStyleSheet(QStringLiteral(R"(
+QWidget#noctisSetup { background: transparent; }
+QWidget#noctisSetup QLabel, QWidget#noctisSetup QCheckBox { background: transparent; color: %1; }
+QWidget#noctisSetup QLabel[secondary="true"] { color: %2; }
+QWidget#noctisSetup QCheckBox::indicator {
+    width: %10px; height: %10px; border-radius: %11px; border: 1px solid %8;
+    background: %3;
 }
+QWidget#noctisSetup QCheckBox::indicator:checked { background: %8; image: url(:/buttons/menu-check-light.svg); }
+QWidget#noctisSetup QCheckBox:disabled { color: %2; }
+QWidget#noctisSetup QPushButton {
+    background: %3; color: %1; border: 1px solid %4; border-radius: %5px;
+    padding: %6px %7px;
+}
+QWidget#noctisSetup QPushButton#NoctisRequestServerAccess { border-color: %8; }
+QWidget#noctisSetup QPushButton:hover, QWidget#noctisSetup QPushButton:focus {
+    border-color: %8; background: %9;
+}
+)").arg(theme->window.text.name(), theme->messages.textColors.system.name(),
+        theme->splits.input.background.name(), theme->splits.header.border.name())
+        .arg(px(7)).arg(px(6)).arg(px(11)).arg(theme->accent.name(),
+            theme->splits.header.background.name()).arg(px(15)).arg(px(4)));
+    auto *layout = new QVBoxLayout(box);
+    int pad = welcome ? 0 : px(settings ? 16 : 4);
+    layout->setContentsMargins(pad, pad, pad, pad);
+    layout->setSpacing(px(welcome ? 5 : 10));
+    auto label = [=](const QString &text, bool strong = false) {
+        auto *line = new QLabel(text, box);
+        line->setTextFormat(Qt::PlainText);
+        line->setWordWrap(true);
+        line->setProperty("secondary", !strong);
+        line->setFont(fonts->getFont(strong ? FontStyle::ChatMediumBold : FontStyle::ChatMedium,
+                                     strong ? scale : scale * 0.94F));
+        layout->addWidget(line);
+        return line;
+    };
+    auto button = [=](const QString &text) {
+        auto *b = new QPushButton(text, box);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setAutoDefault(false);
+        layout->addWidget(b, 0, Qt::AlignLeft);
+        return b;
+    };
+    if (!welcome)
+    {
+        if (settings)
+            label(uiText("Noctis Server"), true)->setFont(fonts->getFont(FontStyle::ChatLarge, scale));
+        label(uiText("7TV without a VPN") + "  ·  " + uiText("Chat history and link previews") +
+              "  ·  " + uiText("Ban database (test)"));
+    }
+    auto *account = label({}, true);
+    auto *status = label({});
+    auto *action = button({});
+    action->setObjectName("NoctisRequestServerAccess");
+    auto *stop = button(uiText("Stop retries"));
+    auto *join = new QCheckBox(uiText("Join the Noctis users list"), box);
+    auto *automatic = new QCheckBox(uiText("Automatically request Noctis Server access"), box);
+    join->setFont(box->font());
+    automatic->setFont(box->font());
+    layout->addWidget(join);
+    auto *hint = label(uiText("To use the server, share your Twitch ID, login and client version with Noctis. Chat works without it."));
+    layout->addWidget(automatic);
+    auto *immediate = label(uiText("Server preferences apply immediately to this installation, including after switching accounts."));
+    auto *directory = label({});
+    auto refresh = [=] {
+        // Keep the action and account the user actually pressed until release.
+        if (action->isDown() || stop->isDown() || join->isDown() || automatic->isDown())
+            return;
+        auto current = getApp()->getAccounts()->twitch.getCurrent();
+        auto state = noctis::publicServerAction();
+        bool guest = current->isAnon();
+        if (guest)
+            state = Action::SignIn;
+        bool linked = getSettings()->mist1xShareId.getValue();
+        bool autoApply = getSettings()->noctisAutoServerApplication.getValue();
+        bool busy = noctis::canCancelPublicServerApplication();
+        account->setVisible(!welcome);
+        account->setText(guest ? uiText("Chat account not selected") :
+                                uiText("Chat account • %1").arg(current->getUserName()));
+        status->setText(guest ? uiText("Sign in, then apply from this page.") :
+                                noctis::publicServerStatus());
+        status->setVisible(!welcome || !guest);
+        QString caption;
+        switch (state)
+        {
+            case Action::SignIn: if (!welcome || !guest) caption = uiText("Sign in to chat"); break;
+            case Action::Apply: caption = uiText("Apply for access"); break;
+            case Action::Resume: if (!busy) caption = uiText("Resume application"); break;
+            case Action::CheckStatus: caption = uiText("Check application status"); break;
+            case Action::EnableParticipation:
+            case Action::Sending:
+            case Action::Connected:
+            case Action::Unavailable: break;
+        }
+        action->setProperty("action", static_cast<int>(state));
+        action->setProperty("account", current->getUserId());
+        action->setText(caption);
+        action->setVisible(!caption.isEmpty());
+        stop->setText(autoApply ? uiText("Stop retries and turn off automatic requests") : uiText("Stop retries"));
+        stop->setVisible(busy);
+        QSignalBlocker guard(join), autoGuard(automatic);
+        join->setChecked(linked);
+        automatic->setChecked(autoApply);
+        join->setVisible(!welcome || (!guest && !linked));
+        hint->setVisible(!welcome || (!guest && state != Action::Connected));
+        automatic->setVisible(!welcome || autoApply);
+        automatic->setEnabled(autoApply || (!guest && linked));
+        immediate->setVisible(!welcome || autoApply || (!guest && !linked));
+        directory->setVisible(settings && linked && !guest);
+        if (directory->isVisible())
+            directory->setText(mist1xmark::registrationStatus());
+    };
+    QObject::connect(action, &QPushButton::clicked, box, [=] {
+        const auto current = getApp()->getAccounts()->twitch.getCurrent();
+        const auto state = current->isAnon() ? Action::SignIn : noctis::publicServerAction();
+        if (static_cast<int>(state) != action->property("action").toInt() ||
+            current->getUserId() != action->property("account").toString())
+        {
+            refresh();
+            return;
+        }
+        if (state == Action::SignIn)
+        {
+            LoginDialog login(box->window());
+            login.exec();
+        }
+        else if (state == Action::Apply || state == Action::Resume || state == Action::CheckStatus)
+            noctis::requestPublicServerAccess();
+        refresh();
+    });
+    QObject::connect(stop, &QPushButton::clicked, box, [=] {
+        auto current = getApp()->getAccounts()->twitch.getCurrent();
+        if (current->getUserId() == action->property("account").toString() &&
+            automatic->isChecked() == getSettings()->noctisAutoServerApplication.getValue())
+        {
+            getSettings()->noctisAutoServerApplication.setValue(false);
+            noctis::cancelPublicServerApplication();
+            getSettings()->requestSave();
+        }
+        refresh();
+    });
+    auto sameUser = [=] {
+        return getApp()->getAccounts()->twitch.getCurrent()->getUserId() ==
+               action->property("account").toString();
+    };
+    QObject::connect(join, &QCheckBox::clicked, box, [=](bool enabled) {
+        if (sameUser() && automatic->isChecked() == getSettings()->noctisAutoServerApplication.getValue())
+        {
+            getSettings()->mist1xShareId.setValue(enabled);
+            getSettings()->requestSave();
+        }
+        refresh();
+    });
+    QObject::connect(automatic, &QCheckBox::clicked, box, [=](bool enabled) {
+        if (sameUser() && (!enabled || (getSettings()->mist1xShareId &&
+            !getApp()->getAccounts()->twitch.getCurrent()->isAnon())))
+        {
+            getSettings()->noctisAutoServerApplication.setValue(enabled);
+            getSettings()->requestSave();
+        }
+        refresh();
+    });
+    if (settings)
+    {
+        layout->addSpacing(px(8));
+        label(uiText("Help and diagnostics"), true);
+        label(uiText("The startup report contains only timings, states and counters. Copy it to share it yourself."));
+        auto *report = button(uiText("Copy startup report"));
+        auto *id = button(uiText("Copy Mods installation ID"));
+        id->setObjectName("CopyModsInstallationId");
+        auto *start = button(uiText("Getting started"));
+        auto *notice = label({});
+        auto *reset = new QTimer(box);
+        reset->setSingleShot(true);
+        QObject::connect(reset, &QTimer::timeout, notice, &QLabel::clear);
+        QObject::connect(report, &QPushButton::clicked, box, [=] {
+            auto summary = QStringLiteral("Noctis • access=%1 history=%2 guest=%3\n")
+                .arg(int(noctis::publicServerAction()))
+                .arg(int(getSettings()->loadTwitchMessageHistoryOnConnect.getValue()))
+                .arg(int(getApp()->getAccounts()->twitch.getCurrent()->isAnon()));
+            crossPlatformCopy(summary + startupdiag::report());
+            notice->setText(uiText("Report copied"));
+            reset->start(3000);
+        });
+        QObject::connect(id, &QPushButton::clicked, box, [=] {
+            auto value = noctis::modsaccess::installationId();
+            if (!value.isEmpty())
+                crossPlatformCopy(value);
+            notice->setText(value.isEmpty() ? uiText("Cannot read the installation ID. Check your profile folder and try again.") : uiText("Copied"));
+            reset->start(3000);
+        });
+        QObject::connect(start, &QPushButton::clicked, box, [=] {
+            showWelcomeDialog(box->window());
+        });
+    }
+    layout->addStretch();
+    auto *timer = new QTimer(box);
+    QObject::connect(timer, &QTimer::timeout, box, [=] {
+        if (box->isVisible())
+            refresh();
+    });
+    timer->start(500);
+    refresh();
+    return box;
+}
+#endif
 
 void showNoctisServerAccess(QWidget *parent)
 {
@@ -598,64 +795,29 @@ void showNoctisServerAccess(QWidget *parent)
         existing->activateWindow();
         return;
     }
-
     auto *dialog = new QDialog(parent);
     existing = dialog;
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setObjectName("NoctisServerIntro");
     dialog->setWindowTitle(uiText("Noctis Server"));
-    const auto scale = std::max(0.9F, getSettings()->getClampedUiScale());
-    auto *fonts = getApp()->getFonts();
-    dialog->setFont(fonts->getFont(FontStyle::ChatMedium, scale));
-    dialog->setStyleSheet(QStringLiteral(R"(
-QDialog { background: palette(window); color: palette(window-text); }
-QLabel { color: palette(window-text); }
-QPushButton { background: palette(button); color: palette(button-text); border: 1px solid palette(mid);
-              border-radius: 7px; padding: 6px 20px; }
-QPushButton:hover { background: palette(highlight); color: palette(highlighted-text); }
-)"));
     auto *layout = new QVBoxLayout(dialog);
-    layout->setContentsMargins(22, 20, 22, 18);
-    layout->setSpacing(12);
-    auto *title = new QLabel(uiText("7TV without a VPN"));
-    auto titleFont = fonts->getFont(FontStyle::ChatLarge, scale);
-    titleFont.setWeight(QFont::DemiBold);
-    title->setFont(titleFont);
-    layout->addWidget(title);
-    auto *description = new QLabel(uiText("Noctis Server helps load 7TV, chat history and link previews without a VPN. It also provides access to the ban database (test). To apply, sign in to Twitch and enable participation in the Noctis users list."));
-    description->setWordWrap(true);
-    description->setMaximumWidth(int(425 * scale));
-    layout->addWidget(description);
-    auto *status = new QLabel(noctis::publicServerStatus(), dialog);
-    status->setWordWrap(true);
-    status->setMaximumWidth(int(425 * scale));
-    layout->addWidget(status);
-    auto *automatic = new QCheckBox(uiText("Automatically request Noctis Server access"), dialog);
-    automatic->setChecked(getSettings()->noctisAutoServerApplication);
-    QObject::connect(automatic, &QCheckBox::toggled, dialog, [](bool checked) {
-        getSettings()->noctisAutoServerApplication.setValue(checked);
-    });
-    layout->addWidget(automatic);
-    auto *refresh = new QTimer(dialog);
-    QObject::connect(refresh, &QTimer::timeout, dialog, [status, automatic] {
-        status->setText(noctis::publicServerStatus());
-        if (automatic->isChecked() != getSettings()->noctisAutoServerApplication.getValue())
-            automatic->setChecked(getSettings()->noctisAutoServerApplication);
-    });
-    refresh->start(1000);
-    auto *actions = new QHBoxLayout;
-    auto *request = new QPushButton(uiText("Request access to Noctis Server"), dialog);
-    request->setObjectName("NoctisRequestServerAccess");
-    QObject::connect(request, &QPushButton::clicked, dialog, [status] {
-        noctis::requestPublicServerAccess();
-        status->setText(noctis::publicServerStatus());
-    });
-    actions->addWidget(request);
-    actions->addStretch();
+    auto *area = new QScrollArea(dialog);
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    auto *panel = makePublicSetup(area, SetupView::Access);
+    area->setWidget(panel);
+    layout->addWidget(area);
     auto *done = new QPushButton(uiText("Close"), dialog);
+    done->setFont(panel->font());
+    done->setStyleSheet(QStringLiteral(
+        "QPushButton { background: palette(button); border: 1px solid palette(mid); "
+        "border-radius: 6px; padding: 5px 16px; } QPushButton:hover { border-color: palette(link); }"));
     QObject::connect(done, &QPushButton::clicked, dialog, &QDialog::accept);
-    actions->addWidget(done);
-    layout->addLayout(actions);
+    layout->addWidget(done, 0, Qt::AlignRight);
+    const auto available = dialog->screen()->availableGeometry().size();
+    const auto scale = std::max(0.9F, getSettings()->getClampedUiScale());
+    dialog->resize(QSize(qRound(540 * scale), qRound(415 * scale))
+                       .boundedTo(available - QSize(24, 40)));
     dialog->show();
     dialog->raise();
 #else

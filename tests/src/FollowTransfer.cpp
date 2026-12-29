@@ -189,6 +189,50 @@ TEST(FollowTransfer, ShortSnapshotRechecksHeadWithoutCarryingStaleRemovals)
     EXPECT_TRUE(t.done());
 }
 
+TEST(FollowTransfer, FinalPageNegotiationMergesNewFollowsAndSupportsReview)
+{
+    for (bool supported : {false,true})
+    {
+        Transfer t;
+        auto verify = checkpoint("verify", 7, 1000);
+        verify["check"] = QJsonArray{};
+        if (supported) verify["finalPage"] = true;
+        ASSERT_TRUE(t.open(verify));
+        ASSERT_TRUE(readPage(t, page(1,100,1001,"end")));
+        const auto packet = t.beginPacket();
+        EXPECT_EQ(packet.contains("latest"),supported);
+        EXPECT_EQ(packet.contains("retain"),supported);
+        if (supported)
+        {
+            EXPECT_EQ(packet["latest"].toArray().size(),100);
+            EXPECT_EQ(packet["retain"].toString(),"retain-for-recheck-v1");
+        }
+        auto done = checkpoint("done",8,1001);
+        done["observed"] = 1001;
+        EXPECT_EQ(t.acknowledge(done),supported);
+    }
+    Transfer review;
+    auto verify = checkpoint("verify",4,1000);
+    verify["check"] = QJsonArray{};
+    verify["finalPage"] = true;
+    ASSERT_TRUE(review.open(verify));
+    ASSERT_TRUE(readPage(review,page(1,100,1002,"after")));
+    review.beginPacket();
+    auto state = checkpoint("review",5,1001);
+    state["observed"] = 1002;
+    ASSERT_TRUE(review.acknowledge(state));
+    EXPECT_TRUE(review.review());
+    EXPECT_FALSE(review.done());
+    EXPECT_FALSE(review.canRead());
+    EXPECT_FALSE(review.canSend());
+    ASSERT_TRUE(review.open(verify));
+    auto bad = page(1,2,1002);
+    auto rows = bad["data"].toArray();
+    rows[1] = rows.first().toObject();
+    bad["data"] = rows;
+    EXPECT_FALSE(readPage(review,bad));
+}
+
 TEST(FollowTransfer, RejectsInvalidPagesAndConflictingCheckpoints)
 {
     Transfer t;
@@ -310,6 +354,38 @@ struct SnapshotFixture {
         return panel;
     }
 };
+
+TEST(FollowTransfer, PanelReportsSavedReviewWithoutCallingItComplete)
+{
+    SnapshotFixture f;
+    QPointer<Dialog> dialog = f.open();
+    ASSERT_TRUE(f.job.begin(f.source,f.code,true));
+    ASSERT_NE(f.net->next(0),nullptr);
+    f.net->next(0)->reply(permission);
+    ASSERT_NE(f.net->next(1),nullptr);
+    auto verify = checkpoint("verify",87,1000);
+    verify["check"] = QJsonArray{};
+    verify["finalPage"] = true;
+    f.net->next(1)->reply(verify);
+    ASSERT_NE(f.net->next(2),nullptr);
+    f.net->next(2)->reply(page(1,100,1002,"more"));
+    ASSERT_NE(f.net->next(3),nullptr);
+    const auto packet = QJsonDocument::fromJson(f.net->next(3)->payload).object();
+    EXPECT_EQ(packet["latest"].toArray().size(),100);
+    EXPECT_EQ(packet["expected"].toInt(),1000);
+    EXPECT_EQ(packet["observed"].toInt(),1002);
+    auto saved = checkpoint("review",88,1001);
+    saved["observed"] = 1002;
+    f.net->next(3)->reply(saved);
+    QCoreApplication::processEvents();
+    ASSERT_FALSE(f.job.running());
+    const auto *label = dialog->findChild<QLabel *>("SnapshotProgress");
+    ASSERT_TRUE(label && label->isVisible());
+    EXPECT_TRUE(label->text().contains("1001") && label->text().contains("1002"));
+    EXPECT_FALSE(dialog->findChild<QCheckBox *>()->isChecked());
+    if (const auto path = qEnvironmentVariable("NOCTIS_FOLLOW_FIXTURE"); !path.isEmpty())
+        EXPECT_TRUE(dialog->grab().save(path + ".review.png"));
+}
 
 TEST(FollowTransfer, PanelCanCloseDuringUploadAndReattachBeforeOrAfterCompletion)
 {

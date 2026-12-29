@@ -149,6 +149,7 @@ IrcConnection::IrcConnection(QObject *parent)
                          if (state == QAbstractSocket::UnconnectedState)
                          {
                              this->pingTimer_.stop();
+                             this->readLoginTimer_.stop();
 
                              if (!this->expectConnectionLoss_.load())
                              {
@@ -156,6 +157,17 @@ IrcConnection::IrcConnection(QObject *parent)
                              }
                          }
                      });
+
+    this->readLoginTimer_.setSingleShot(true);
+    this->readLoginTimer_.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&this->readLoginTimer_, &QTimer::timeout, this, [this] {
+        if (this->isConnected() || this->expectConnectionLoss_.load())
+            return;
+        this->logEvent(QStringLiteral("read registration timed out before welcome"));
+        this->readLoginTimedOut_ = true;
+        this->close();
+        this->connectionLost.invoke(true);
+    });
 
     this->reconnectTimer_.setSingleShot(true);
     QObject::connect(&this->reconnectTimer_, &QTimer::timeout, [this] {
@@ -221,6 +233,7 @@ IrcConnection::IrcConnection(QObject *parent)
     });
 
     QObject::connect(this, &Communi::IrcConnection::connected, this, [this] {
+        this->readLoginTimer_.stop();
         this->reconnectTimer_.stop();
         this->lastPing_ = std::chrono::steady_clock::now();
         this->waitingForPong_ = false;
@@ -261,6 +274,16 @@ IrcConnection::IrcConnection(QObject *parent)
                                   message->parameter(0) == "*")
                          {
                              // server notices such as "Login authentication failed"
+                              if (this->watchReadLogin_ && !this->isConnected() &&
+                                  message->parameter(1).startsWith(
+                                      QStringLiteral("Login authentication failed"),
+                                      Qt::CaseInsensitive))
+                              {
+                                  // Repeating the rejected credentials cannot help.
+                                  // The next explicit login or reconnect re-arms us.
+                                  this->readLoginTimer_.stop();
+                                  this->expectConnectionLoss_ = true;
+                              }
                              this->logEvent(QStringLiteral("server notice: ") +
                                             message->parameter(1).left(200));
                          }
@@ -333,11 +356,16 @@ void IrcConnection::open()
         case IrcProxyRefresh::Unchanged:
             break;
     }
+    this->readLoginTimedOut_ = false;
+    this->readLoginTimer_.stop();
+    if (this->watchReadLogin_)
+        this->readLoginTimer_.start(20s);
     Communi::IrcConnection::open();
 }
 
 void IrcConnection::close()
 {
+    this->readLoginTimer_.stop();
     this->reconnectTimer_.stop();
     this->pingTimer_.stop();
     this->expectConnectionLoss_ = true;

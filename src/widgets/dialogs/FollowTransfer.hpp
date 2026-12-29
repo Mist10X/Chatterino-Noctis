@@ -42,6 +42,8 @@ class Transfer
     QJsonArray fixes_;
     int removed_ = 0;
     bool finalRead_ = false;
+    bool includeLatest_ = false;
+    QJsonArray latest_;
     QJsonObject pending_;
     bool reading_ = false;
     QString phase_;
@@ -62,7 +64,9 @@ class Transfer
         const auto n = s.value("count").toInt(-1);
         const auto after = s.value("cursor").toString();
         if (idx < 0 || n < 0 || !s.value("cursor").isString() || after.size() > 2048 ||
-            (step != "scan" && step != "head" && step != "verify" && step != "done"))
+            (step != "scan" && step != "head" && step != "verify" && step != "done" && step != "review"))
+            return false;
+        if (step == "review" && (opening || phase_ != "verify" || !includeLatest_))
             return false;
         if (!opening)
         {
@@ -73,8 +77,16 @@ class Transfer
                 {
                     if (!after.isEmpty() || n != count_) return false;
                 }
-                else if (step != "done" || n != count_ - removed_ ||
-                         s.value("observed").toInt(-1) != total_) return false;
+                else
+                {
+                    if ((step != "done" && step != "review") ||
+                        s.value("observed").toInt(-1) != total_ || !after.isEmpty())
+                        return false;
+                    const int added = n - (count_ - removed_);
+                    if (added < 0 || added > latest_.size() ||
+                        (includeLatest_ && (step == "done") != (n == total_)))
+                        return false;
+                }
             }
             else
             {
@@ -97,11 +109,14 @@ class Transfer
             readCursor_ = after;
             endOfScan_ = false;
             finalRead_ = false;
+            latest_ = {};
+            includeLatest_ = false;
             removed_ = 0;
             check_.clear();
             fixes_ = QJsonArray{};
             if (step == "verify")
             {
+                includeLatest_ = s.value("finalPage").toBool();
                 if (!s.value("check").isArray() || s.value("check").toArray().size() > 100)
                     return false;
                 for (const auto &item : s.value("check").toArray())
@@ -112,7 +127,7 @@ class Transfer
                 }
             }
         }
-        if (step == "done")
+        if (step == "done" || step == "review")
         {
             total_ = s.value("observed").toInt(-1);
             if (total_ < 0) return false;
@@ -135,6 +150,7 @@ public:
     int count() const { return count_; }
     int total() const { return total_; }
     bool done() const { return phase_ == "done"; }
+    bool review() const { return phase_ == "review"; }
     bool scanning() const { return phase_ == "scan"; }
 
     bool canRead() const
@@ -201,6 +217,17 @@ public:
         {
             // Unfiltered read confirms moderator access even if the last
             // targeted lookup returned an empty list.
+            if (includeLatest_)
+            {
+                QSet<QString> ids;
+                for (const auto &row : std::as_const(rows))
+                {
+                    const auto id = row.toArray().first().toString();
+                    if (ids.contains(id)) return false;
+                    ids.insert(id);
+                }
+                latest_ = rows;
+            }
             finalRead_ = true;
             return !list.isEmpty() || total == 0;
         }
@@ -224,6 +251,11 @@ public:
         {
             pending_ = QJsonObject{{"op","finish2"},{"index",index_},{"phase","verify"},
                 {"fixes",fixes_},{"expected",count_-removed_},{"observed",total_}};
+            if (includeLatest_)
+            {
+                pending_.insert("latest",latest_);
+                pending_.insert("retain","retain-for-recheck-v1");
+            }
         }
         else
         {

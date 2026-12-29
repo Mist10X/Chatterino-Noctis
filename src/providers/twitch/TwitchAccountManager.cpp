@@ -338,11 +338,12 @@ std::vector<QString> TwitchAccountManager::getUsernames() const
 std::shared_ptr<TwitchAccount> TwitchAccountManager::findUserByUsername(
     const QString &username) const
 {
+    const auto login = username.trimmed();
     std::lock_guard<std::mutex> lock(this->mutex_);
 
     for (const auto &user : this->accounts)
     {
-        if (username.compare(user->getUserName(), Qt::CaseInsensitive) == 0)
+        if (login.compare(user->getUserName(), Qt::CaseInsensitive) == 0)
         {
             return user;
         }
@@ -382,8 +383,8 @@ void TwitchAccountManager::reloadUsers()
         auto displayName = pajlada::Settings::Setting<QString>::get(
             "/accounts/" + uid + "/displayName");
 
-        if (username.isEmpty() || userID.isEmpty() || clientID.isEmpty() ||
-            oauthToken.isEmpty())
+        if (username.trimmed().isEmpty() || userID.trimmed().isEmpty() ||
+            clientID.trimmed().isEmpty() || oauthToken.trimmed().isEmpty())
         {
             continue;
         }
@@ -405,7 +406,7 @@ void TwitchAccountManager::reloadUsers()
                 qCDebug(chatterinoTwitch)
                     << "User" << userData.username
                     << "already exists, and values updated!";
-                if (userData.username == this->getCurrent()->getUserName())
+                if (userData.userID == this->getCurrent()->getUserId())
                 {
                     qCDebug(chatterinoTwitch)
                         << "It was the current user, so we need to "
@@ -481,7 +482,8 @@ bool TwitchAccountManager::removeUser(TwitchAccount *account)
             accountFormat.arg(userID).toStdString());
     }
 
-    if (account->getUserName() == this->currentUsername)
+    if (account->getUserName().compare(this->currentUsername.getValue().trimmed(),
+                                       Qt::CaseInsensitive) == 0)
     {
         this->currentUsername = "";
     }

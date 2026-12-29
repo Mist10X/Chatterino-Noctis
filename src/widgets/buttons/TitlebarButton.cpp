@@ -4,6 +4,7 @@
 
 #include "widgets/buttons/TitlebarButton.hpp"
 
+#include "common/NoctisSurfaces.hpp"
 #include "singletons/Theme.hpp"
 
 #include <QPainterPath>
@@ -37,8 +38,7 @@ void TitleBarButton::paintContent(QPainter &painter)
 {
     painter.setOpacity(this->currentContentOpacity());
 
-    QColor color = this->theme->window.text;
-    QColor background = this->theme->window.background;
+    const QColor color = this->theme->window.text;
 
     int xD = this->height() / 3;
     int centerX = this->width() / 2;
@@ -75,31 +75,28 @@ void TitleBarButton::paintContent(QPainter &painter)
             break;
         }
         case TitleBarButtonStyle::Settings: {
-            painter.setPen(color);
-            color = "#999";
-            painter.setRenderHint(QPainter::Antialiasing);
-
             painter.save();
-            painter.translate(3, 3);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.translate(QRectF(this->rect()).center());
+            const auto scale = qMin(this->width(), this->height()) / 30.0;
+            painter.scale(scale, scale);
+            const auto ink = surfaces::mix(color, this->theme->accent, 0.4);
+            painter.setPen(QPen(ink, 1.65, Qt::SolidLine, Qt::RoundCap,
+                                Qt::RoundJoin));
+            painter.setBrush(Qt::NoBrush);
 
-            auto a = xD / 3;
-            QPainterPath path;
-
-            path.arcMoveTo(a, a, 6 * a, 6 * a, 0 - (360 / 32.0));
-
-            for (int i = 0; i < 8; i++)
+            const QRectF tips(-8, -8, 16, 16);
+            const QRectF rim(-6, -6, 12, 12);
+            QPainterPath gear;
+            gear.arcMoveTo(tips, 21);
+            for (int angle = 30; angle < 360; angle += 60)
             {
-                path.arcTo(a, a, 6 * a, 6 * a, i * (360 / 8.0) - (360 / 32.0),
-                           (360 / 32.0));
-                path.arcTo(2 * a, 2 * a, 4 * a, 4 * a,
-                           i * (360 / 8.0) + (360 / 32.0), (360 / 32.0));
+                gear.arcTo(tips, angle - 9, 18);
+                gear.arcTo(rim, angle + 17, 26);
             }
-
-            painter.strokePath(path, color);
-            painter.fillPath(path, color);
-
-            painter.setBrush(background);
-            painter.drawEllipse(3 * a, 3 * a, 2 * a, 2 * a);
+            gear.closeSubpath();
+            gear.addEllipse(QPointF(), 2.6, 2.6);
+            painter.drawPath(gear);
             painter.restore();
             break;
         }

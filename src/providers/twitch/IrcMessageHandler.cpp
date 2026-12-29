@@ -4,8 +4,13 @@
 
 #include "providers/twitch/AutoModeration.hpp"
 #include "providers/twitch/LiveRestriction.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/StartupDiagnostics.hpp"
+#    include "widgets/helper/PublicBanMarkers.hpp"
+#endif
 #include "providers/twitch/EventReplyInput.hpp"
 #include "providers/twitch/IrcMessageHandler.hpp"
+#include "providers/twitch/AutomationEchoes.hpp"
 #include "providers/twitch/WhisperHistory.hpp"
 
 #include "Application.hpp"
@@ -655,8 +660,13 @@ void IrcMessageHandler::handlePrivMessage(Communi::IrcPrivateMessage *message,
         return;
     }
 
+    const auto originTags = message->tags();
+    const bool automatic = automationorigin::echoes().observe(
+        originTags.getOrEmpty("room-id"), originTags.getOrEmpty("user-id"),
+        originTags.getOrEmpty("reply-parent-msg-id"), originTags.getOrEmpty("id"),
+        message->content(), originTags.getOrEmpty("client-nonce"));
     parsePrivMessageInto(message, *twitchChannel, twitchChannel, true);
-    if (!message->isAction() && !twitchChannel->isAnonymous())
+    if (!automatic && !message->isAction() && !twitchChannel->isAnonymous())
     {
         if (const auto redemption = eventreply::fromRewardMessage(
                 message->tags(), twitchChannel->roomId(), message->nick(),
@@ -673,6 +683,10 @@ void IrcMessageHandler::parsePrivMessageInto(
     Communi::IrcPrivateMessage *message, MessageSink &sink,
     TwitchChannel *channel, bool live)
 {
+#ifdef NOCTIS_PUBLIC_RELAY
+    if (live && channel)
+        startupdiag::liveReceived(channel->getName());
+#endif
     auto currentUser = getApp()->getAccounts()->twitch.getCurrent();
     auto isCurrentUser = message->tag("user-id") == currentUser->getUserId();
     auto shouldUpdateChannelFromMessage =
@@ -808,6 +822,11 @@ void IrcMessageHandler::handleClearChatMessage(Communi::IrcMessage *message)
         const auto current = getApp()->getAccounts()->twitch.getCurrent();
         const auto currentUsername = current->getUserName();
         const auto targetId = message->tag("target-user-id").toString();
+#ifdef NOCTIS_PUBLIC_RELAY
+        if (!message->tags().has("historical") && !message->tags().has("source-room-id") &&
+            !message->tags().has("ban-duration") && !getApp()->isTest())
+            publicBanMarkers().observeChange(targetId);
+#endif
         if (const auto *tc = dynamic_cast<TwitchChannel *>(chan.get());
             tc && tc->hasModRights() && !current->isAnon() &&
             !message->tags().has("historical") && !message->tags().has("source-room-id") &&
@@ -1559,13 +1578,18 @@ void IrcMessageHandler::handleJoinMessage(Communi::IrcMessage *message)
     }
 
     bool ownUser = [&] {
+        // The separate guest connection handles its own random nickname.
+        if (twitchChannel->isAnonymous())
+            return false;
         if (getSettings()->twitchReadConnectionMode ==
             TwitchReadConnectionMode::Authenticated)
         {
-            return message->nick() ==
-                   getApp()->getAccounts()->twitch.getCurrent()->getUserName();
+            return message->nick().compare(
+                getApp()->getAccounts()->twitch.getCurrent()->getUserName(),
+                Qt::CaseInsensitive) == 0;
         }
-        return message->nick() == ANONYMOUS_USERNAME;
+        return message->nick().compare(ANONYMOUS_USERNAME,
+                                       Qt::CaseInsensitive) == 0;
     }();
     if (ownUser)
     {
@@ -1595,13 +1619,17 @@ void IrcMessageHandler::handlePartMessage(Communi::IrcMessage *message)
     }
 
     bool ownUser = [&] {
+        if (twitchChannel->isAnonymous())
+            return false;
         if (getSettings()->twitchReadConnectionMode ==
             TwitchReadConnectionMode::Authenticated)
         {
-            return message->nick() ==
-                   getApp()->getAccounts()->twitch.getCurrent()->getUserName();
+            return message->nick().compare(
+                getApp()->getAccounts()->twitch.getCurrent()->getUserName(),
+                Qt::CaseInsensitive) == 0;
         }
-        return message->nick() == ANONYMOUS_USERNAME;
+        return message->nick().compare(ANONYMOUS_USERNAME,
+                                       Qt::CaseInsensitive) == 0;
     }();
     if (!ownUser && getSettings()->showParts.getValue())
     {
@@ -1638,7 +1666,9 @@ void IrcMessageHandler::addMessage(Communi::IrcMessage *message,
 
     auto tags = message->tags();
     args.allowModeratorAutoReply = addArgs.allowModeratorAutoReply && !isAction && !isSub &&
-                                   !tags.has("historical");
+                                   !tags.has("historical") &&
+                                   !automationorigin::echoes().matched(tags.getOrEmpty("id")) &&
+                                   !automationorigin::isAutomatic(originalContent, tags.getOrEmpty("client-nonce"));
     args.isGigantifiedEmote =
         tags.getOrEmpty("msg-id") == "gigantified-emote-message";
 
@@ -1693,6 +1723,10 @@ void IrcMessageHandler::addMessage(Communi::IrcMessage *message,
                 ->setTrailingSpace(false);
 
             sink.addMessage(builder.release(), MessageContext::Original);
+#ifdef NOCTIS_PUBLIC_RELAY
+            if (addArgs.allowModeratorAutoReply)
+                startupdiag::liveAccepted(chan->getName());
+#endif
             return;
         }
     }
@@ -1845,6 +1879,10 @@ void IrcMessageHandler::addMessage(Communi::IrcMessage *message,
         }
 
         sink.addMessage(msg, MessageContext::Original);
+#ifdef NOCTIS_PUBLIC_RELAY
+        if (addArgs.allowModeratorAutoReply)
+            startupdiag::liveAccepted(chan->getName());
+#endif
         chan->addRecentChatter(msg->displayName);
     }
 }

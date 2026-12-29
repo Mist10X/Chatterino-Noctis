@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "providers/twitch/Mist1XMark.hpp"
+#include "providers/twitch/AutomationOrigin.hpp"
 #include "providers/twitch/NoctisBadgeCatalog.hpp"
 #include "common/network/PublicServerEndpoints.hpp"
 
@@ -215,7 +216,7 @@ EmotePtr badge()
 
 }  // namespace
 
-QString makeNonce()
+QString makeNonce(bool automatic)
 {
     QString head;
     head.reserve(24);
@@ -226,6 +227,8 @@ QString makeNonce()
                                          QLatin1Char('0'));
     }
     head = head.toLower();
+    if (automatic)
+        head.replace(0, automationorigin::noncePrefix.size(), automationorigin::noncePrefix.toString());
     return head + signature(head);
 }
 

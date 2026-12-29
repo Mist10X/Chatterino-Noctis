@@ -722,6 +722,13 @@ void Settings::saveSnapshot()
             continue;
         }
 
+#ifdef NOCTIS_PUBLIC_RELAY
+        // Directory participation and auto-apply affect live requests immediately.
+        // Cancel in Settings must never restart an explicitly stopped application.
+        if (setting->getPath() == "/moltorino/mist1x/shareId" ||
+            setting->getPath() == "/noctis/server/autoApply")
+            continue;
+#endif
         rapidjson::Value key(setting->getPath().c_str(), a);
         auto *curVal = setting->unmarshalJSON();
         if (curVal == nullptr)

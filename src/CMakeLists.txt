@@ -1679,6 +1679,7 @@ if (WIN32)
     if (NOCTIS_PUBLIC_RELAY)
         target_sources(${LIBRARY_PROJECT} PRIVATE common/network/PublicServerAccess.cpp
             common/network/PublicLastMessageApi.hpp
+            common/StartupDiagnostics.hpp widgets/dialogs/PublicSetup.hpp
             widgets/helper/PublicLastMessage.hpp
             widgets/dialogs/FeedbackDialog.cpp
             widgets/helper/PublicBanHistoryWidget.cpp
@@ -1686,10 +1687,14 @@ if (WIN32)
             widgets/helper/PublicServerNoticeBanner.cpp)
         target_link_libraries(${LIBRARY_PROJECT} PRIVATE Crypt32)
         set_property(SOURCE Application.cpp common/network/NetworkTask.cpp
+            widgets/dialogs/WelcomeDialog.cpp widgets/dialogs/SettingsDialog.cpp
+            providers/twitch/TwitchChannel.cpp providers/twitch/TwitchReadConnectionPool.cpp
+            singletons/Settings.cpp
             providers/recentmessages/Api.cpp widgets/settingspages/MoltorinoPage.cpp
             widgets/dialogs/WhatsNewDialog.cpp widgets/dialogs/UserInfoPopup.cpp widgets/Window.cpp widgets/splits/SplitHeader.cpp
             widgets/helper/ChannelView.cpp
-            providers/twitch/ChannelStats.cpp
+            providers/twitch/ChannelStats.cpp providers/twitch/IrcMessageHandler.cpp
+            providers/twitch/eventsub/Connection.cpp
             providers/bttv/BttvLiveUpdates.cpp providers/seventv/SeventvEventAPI.cpp APPEND PROPERTY
             COMPILE_DEFINITIONS NOCTIS_PUBLIC_RELAY=1)
     endif()

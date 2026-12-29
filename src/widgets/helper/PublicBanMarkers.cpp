@@ -12,6 +12,7 @@
 #include "singletons/WindowManager.hpp"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -20,6 +21,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <limits>
 
 namespace chatterino {
 namespace {
@@ -29,6 +31,15 @@ constexpr int MAX_REVIEWED = 4096;
 constexpr qint64 POSITIVE_TTL = 20 * 60 * 1000;
 constexpr qint64 NEGATIVE_TTL = 10 * 60 * 1000;
 constexpr qint64 RETRY_TTL = 60000;
+constexpr qint64 LIVE_DELAY = 4000;
+constexpr qint64 REPLICA_RETRY = 12000;
+
+QByteArray stateToken(const QString &uid, qint64 count, qint64 unresolved)
+{
+    const auto value = uid.toLatin1() + ':' + QByteArray::number(count) + ':' +
+                       QByteArray::number(unresolved);
+    return QCryptographicHash::hash(value, QCryptographicHash::Sha256).left(12).toHex();
+}
 
 bool twitchId(QStringView id)
 {
@@ -103,6 +114,7 @@ bool PublicBanMarkers::updateSession()
         this->manualInFlight_.clear();
         this->batchInFlight_.clear();
         this->superseded_.clear();
+        this->refresh_.clear();
         this->nextExpiry_ = 0;
         this->visibleQueue_.resetRetries();
         if (authorized || !this->results_.isEmpty())
@@ -112,6 +124,48 @@ bool PublicBanMarkers::updateSession()
         }
     }
     return authorized;
+}
+
+void PublicBanMarkers::observeChange(const QString &uid)
+{
+    if (!twitchId(uid) || !this->updateSession())
+        return;
+    // Keep an existing badge visible until the authoritative reply. Coalesce
+    // IRC + EventSub and retain the original deadline during a burst.
+    const auto now = this->clock_.elapsed();
+    const auto *pending = this->refresh_.object(uid);
+    if (pending && pending->retry && pending->due > now)
+        return;
+    this->refresh_.insert(uid, new Refresh{now + LIVE_DELAY, true});
+    this->manualRetry_.remove(uid);
+    this->visibleQueue_.resolved(uid);
+    if (this->manualInFlight_ == uid || this->batchInFlight_.contains(uid))
+        this->superseded_.insert(uid);
+}
+
+void PublicBanMarkers::receiveChanges(const QByteArray &tokens)
+{
+    if (tokens.isEmpty() || tokens.size() > 64 * 25 || !this->updateSession())
+        return;
+    const auto parts = tokens.split(',');
+    if (parts.size() > 64)
+        return;
+    const QSet<QByteArray> changed(parts.begin(), parts.end());
+    const auto now = this->clock_.elapsed();
+    for (const auto &uid : this->results_.keys())
+    {
+        const auto *row = this->results_.object(uid);
+        if (!row || !changed.contains(row->token))
+            continue;
+        // The relay already saw the change. Ignore any earlier in-flight
+        // lookup and let only visible authors consume the regular ID budget.
+        if (!this->refresh_.contains(uid) &&
+            (this->manualInFlight_ == uid || this->batchInFlight_.contains(uid)))
+            this->superseded_.insert(uid);
+        this->refresh_.insert(uid, new Refresh{now, false});
+    }
+    if (!this->dispatch_.isActive())
+        this->dispatch_.start();
 }
 
 std::optional<qint64> PublicBanMarkers::cachedCount(const QString &uid) const
@@ -243,7 +297,10 @@ void PublicBanMarkers::pumpVisible()
             if (uid == this->manualInFlight_ || this->onDemand_.contains(uid) || !twitchId(uid))
                 continue;
             const auto *old = this->results_.object(uid);
-            if (!old || old->expires <= now)
+            const auto *pending = this->refresh_.object(uid);
+            if (pending && pending->due <= now)
+                visible.append({uid, std::numeric_limits<qint64>::max()});
+            else if (!old || old->expires <= now)
                 visible.append(*author);
         }
         ++it;
@@ -326,13 +383,25 @@ void PublicBanMarkers::saveCount(const QString &uid, qint64 count,
                                 qint64 unresolvedChannelCount)
 {
     this->visibleQueue_.resolved(uid);
+    const auto now = this->clock_.elapsed();
+    if (auto *pending = this->refresh_.object(uid); pending && pending->due <= now)
+    {
+        // An early read can still precede the archive's ten-second cycle.
+        const auto *old = this->results_.object(uid);
+        if (pending->retry && (!old || (old->count == count &&
+                                        old->unresolvedChannelCount == unresolvedChannelCount)))
+            *pending = {now + REPLICA_RETRY, false};
+        else
+            this->refresh_.remove(uid);
+    }
     const auto visibleCount = unresolvedChannelCount > 0 ? count : 0;
     if (this->markerCount(uid) != visibleCount)
         this->queueRelayout();
     const auto expires = this->clock_.elapsed() + (count ? POSITIVE_TTL : NEGATIVE_TTL);
     if (visibleCount && (!this->nextExpiry_ || expires < this->nextExpiry_))
         this->nextExpiry_ = expires;
-    this->results_.insert(uid, new Result{count, unresolvedChannelCount, expires});
+    this->results_.insert(uid, new Result{count, unresolvedChannelCount, expires,
+                                         stateToken(uid, count, unresolvedChannelCount)});
 }
 
 void PublicBanMarkers::queueRelayout()

@@ -36,6 +36,6 @@ void load(
     ResultCallback onLoaded, ErrorCallback onError, int limit,
     std::optional<std::chrono::time_point<std::chrono::system_clock>> after,
     std::optional<std::chrono::time_point<std::chrono::system_clock>> before,
-    bool jitter);
+    bool jitter, std::function<void()> onTransportFailure = {});
 
 }  // namespace chatterino::recentmessages

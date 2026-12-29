@@ -24,8 +24,6 @@ void showNoctisServerUpgradeNotice(QWidget *parent, const QString &sinceVersion,
                                   const QString &currentVersion,
                                   std::function<void()> onContinue);
 
-/// A one-time introduction to the optional Noctis Server pilot.
-void showNoctisServerIntro(QWidget *parent);
 void showNoctisServerAccess(QWidget *parent);
 
 }  // namespace chatterino

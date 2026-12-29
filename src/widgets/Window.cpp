@@ -102,12 +102,6 @@ Window::Window(WindowType type, QWidget *parent)
     if (type == WindowType::Main)
     {
         this->resize(int(600 * this->scale()), int(500 * this->scale()));
-        if (!getApp()->getArgs().uiSnapshot && !getApp()->getArgs().dontSaveSettings)
-        {
-            QTimer::singleShot(1600, this, [this] {
-                showNoctisServerIntro(this);
-            });
-        }
 #ifdef Q_OS_LINUX
         if (this->theme->window.background.alpha() != 255)
         {
@@ -364,11 +358,9 @@ void Window::addCustomTitlebarButtons()
     }
     serverAccess->setPixmap(serverPixmap);
     const auto refreshServerAccess = [serverAccess] {
-        const auto show = noctis::shouldShowPublicServerPrompt() &&
-                          !noctis::publicServerCredential().has_value();
-        if (serverAccess->isHidden() == show)
-            serverAccess->setVisible(show);
-        const auto status = noctis::publicServerStatus();
+        // This is also the way back in after registration or opting out.
+        const auto status = uiText("Noctis Server") + QStringLiteral(" · ") +
+                            noctis::publicServerStatus();
         if (serverAccess->toolTip() != status)
             serverAccess->setToolTip(status);
     };
@@ -385,9 +377,7 @@ void Window::addCustomTitlebarButtons()
             // before "Getting started": it tells an update from a new copy
             showWhatsNewIfUpdated(this);
             showWelcomeDialogIfNew(this);
-#ifdef NOCTIS_PUBLIC_RELAY
-            QTimer::singleShot(600, this, [this] { showFeedbackIntroIfNew(this); });
-#endif
+
         });
     }
 

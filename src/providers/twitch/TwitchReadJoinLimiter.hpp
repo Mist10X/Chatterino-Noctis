@@ -75,6 +75,7 @@ public:
         this->stats_ = {};
         this->pending_.clear();
         this->waiting_.clear();
+        this->finalChecks_.clear();
     }
 
     void enqueue(QString channel)
@@ -101,13 +102,35 @@ public:
 
     bool hasUnanswered() const
     {
-        return !this->waiting_.empty();
+        return !this->waiting_.empty() || !this->finalChecks_.empty();
+    }
+
+    // A retry is still awaiting a reply. Track its deadline independently
+    // of the account budget, without scheduling any further JOIN.
+    std::optional<QString> takeUnconfirmed(TimePoint now)
+    {
+        if (this->finalChecks_.empty() || this->finalChecks_.front().retryAt > now)
+            return std::nullopt;
+        auto channel = this->finalChecks_.front().channel;
+        this->finalChecks_.pop_front();
+        return channel;
+    }
+
+    std::optional<std::chrono::milliseconds> nextWake(TimePoint now)
+    {
+        auto delay = this->nextDelay(now);
+        if (this->finalChecks_.empty())
+            return delay;
+        const auto finalDelay = std::chrono::ceil<std::chrono::milliseconds>(
+            std::max(now, this->finalChecks_.front().retryAt) - now);
+        return delay ? std::min(*delay, finalDelay) : finalDelay;
     }
 
     // Only the read connection may supply evidence. A channel-specific
     // denial cancels the retry, but is never a successful JOIN.
     // Return a room only for an unambiguous refusal of a pending JOIN.
-    QString observeReply(const Communi::IrcMessage &message, const QString &nick);
+    QString observeReply(const Communi::IrcMessage &message, const QString &nick,
+                         QString *confirmed = nullptr);
 
     std::optional<Attempt> takeNext(TimePoint now)
     {
@@ -131,6 +154,8 @@ public:
             this->spent_[*this->identity_].push_back(now);
             if (!retry)
                 this->waiting_.push_back({next.channel, now + this->cooldown_});
+            else
+                this->finalChecks_.push_back({next.channel, now + this->cooldown_});
             return next;
         }
     }
@@ -138,7 +163,7 @@ public:
     std::optional<std::chrono::milliseconds> nextDelay(TimePoint now)
     {
         if (!this->identity_ || this->capacity_ == 0 ||
-            (!this->hasPending() && !this->hasUnanswered()))
+            (!this->hasPending() && this->waiting_.empty()))
         {
             return std::nullopt;
         }
@@ -187,6 +212,12 @@ private:
             this->waiting_.erase(it);
             return true;
         }
+        const auto final = std::ranges::find(this->finalChecks_, channel, &Waiting::channel);
+        if (final != this->finalChecks_.end())
+        {
+            this->finalChecks_.erase(final);
+            return true;
+        }
         return false;
     }
 
@@ -198,6 +229,7 @@ private:
     std::map<QString, std::deque<TimePoint>> spent_;
     std::deque<QString> pending_;
     std::deque<Waiting> waiting_;
+    std::deque<Waiting> finalChecks_;
 };
 
 }  // namespace chatterino

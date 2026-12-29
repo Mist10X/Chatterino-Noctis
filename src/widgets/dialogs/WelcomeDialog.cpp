@@ -28,6 +28,12 @@
 #include <QHash>
 #include <QHBoxLayout>
 #include <QIcon>
+#include "widgets/dialogs/PublicSetup.hpp"
+#include "widgets/dialogs/LoginDialog.hpp"
+
+#include <QPointer>
+#include <QTimer>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -92,6 +98,8 @@ QList<std::pair<QString, QString>> otherProfiles()
 /// from another profile, including legacy integration and credential fields.
 const QList<QStringList> OWN_SETTINGS{
     {QStringLiteral("accounts")},
+    {QStringLiteral("moltorino"), QStringLiteral("mist1x"), QStringLiteral("shareId")},
+    {QStringLiteral("noctis"), QStringLiteral("server"), QStringLiteral("autoApply")},
     {QStringLiteral("archive")},
     {QStringLiteral("cache")},
     {QStringLiteral("moltorino"), QStringLiteral("auth")},
@@ -152,8 +160,11 @@ bool writeFile(const QString &path, const QByteArray &data)
 bool importProfile(QWidget *parent, const QString &from, bool ask = true,
                    bool restart = true)
 {
-    const auto fail = [parent](const QString &text) {
-        QMessageBox::warning(parent, uiText("Move settings"), text);
+    const auto fail = [parent, ask](const QString &text) {
+        if (ask)
+            QMessageBox::warning(parent, uiText("Move settings"), text);
+        else
+            qWarning("Rejected invalid profile import");
         return false;
     };
     const auto own = getApp()->getPaths().settingsDirectory;
@@ -177,23 +188,38 @@ bool importProfile(QWidget *parent, const QString &from, bool ask = true,
     for (const auto &name : IMPORTED_FILES)
     {
         const auto source = QDir(from).filePath(name);
-        if (QFileInfo::exists(source) && !readFile(source, settings[name]))
+        if (!QFileInfo::exists(source))
+            continue;
+        if (!readFile(source, settings[name]))
+            return fail(uiText("This file could not be read: %1").arg(name));
+        const auto doc = QJsonDocument::fromJson(settings.value(name));
+        if (!doc.isObject())
+            return fail(uiText("Invalid profile file %1. Nothing was imported.").arg(name));
+        if (name == QStringLiteral("window-layout.json"))
         {
-            return fail(uiText("This file could not be read: %1")
-                            .arg(QDir::toNativeSeparators(source)));
+            const auto windows = doc.object().value("windows").toArray();
+            if (windows.isEmpty())
+                return fail(uiText("Invalid profile file %1. Nothing was imported.").arg(name));
+            for (const auto &window : windows)
+            {
+                const auto tabs = window.toObject().value("tabs");
+                if (!tabs.isArray())
+                    return fail(uiText("Invalid profile file %1. Nothing was imported.").arg(name));
+                for (const auto &tab : tabs.toArray())
+                    if (!tab.isObject())
+                        return fail(uiText("Invalid profile file %1. Nothing was imported.").arg(name));
+            }
         }
     }
+    const auto history = valueAtPath(theirs, {"misc", "twitch", "loadMessageHistoryOnConnect"}).toBool(true);
+    const auto filters = valueAtPath(theirs, {"filtering", "filters"}).toArray().size();
     if (ask &&
         QMessageBox::question(
             parent, uiText("Move settings"),
-            uiText("Tabs with channels, highlights, ignores, commands, filters "
-                   "and the rest of the settings are copied from:\n%1\n\nThe "
-                   "current settings are kept in a backup folder. Logging in to "
-                   "Twitch has to be done again. The program restarts.")
-                .arg(QDir::toNativeSeparators(from))) != QMessageBox::Yes)
-    {
+            uiText("Import channels, highlights, ignores, commands and settings from %1?\n\nChat history on open • %2\nFilters • %3\n\nNoctis keeps your local accounts and server preferences and uses its default theme. The current profile is backed up before restarting.")
+                .arg(QDir::toNativeSeparators(from),
+                     history ? uiText("History enabled") : uiText("History disabled")).arg(filters)) != QMessageBox::Yes)
         return false;
-    }
 
     QLockFile importLock(QDir(own).filePath(".profile-import.lock"));
     if (!importLock.tryLock())
@@ -220,6 +246,10 @@ bool importProfile(QWidget *parent, const QString &from, bool ask = true,
     {
         setAtPath(theirs, path, valueAtPath(mine, path));
     }
+    // A user can change these switches and import in the same session, before
+    // Settings writes its next snapshot. Always take the active local values.
+    setAtPath(theirs, {"moltorino", "mist1x", "shareId"}, getSettings()->mist1xShareId.getValue());
+    setAtPath(theirs, {"noctis", "server", "autoApply"}, getSettings()->noctisAutoServerApplication.getValue());
     // Never import foreign theme selection or theme files. Do not delete
     // existing custom themes from this installation. The destination starts
     // with the embedded Noctis style and the currently required IRC default.
@@ -298,8 +328,12 @@ bool importProfile(QWidget *parent, const QString &from, bool ask = true,
     // settings in memory over the new ones.
     if (restart)
     {
-        QProcess::startDetached(QCoreApplication::applicationFilePath(),
-                                QCoreApplication::arguments().mid(1));
+        if (parent && parent->objectName() == "NoctisWelcomeDialog")
+            writeFile(shownMarker() + ".resume", "1");
+        if (!QProcess::startDetached(QCoreApplication::applicationFilePath(),
+                                     QCoreApplication::arguments().mid(1)))
+            QMessageBox::information(parent, uiText("Move settings"),
+                                     uiText("Settings imported. Start Noctis again."));
     }
     std::_Exit(0);
 }
@@ -334,7 +368,7 @@ void chooseImport(QWidget *parent, QPushButton *button)
 }
 
 QWidget *step(float scale, int number, const QString &title, const QString &text,
-              const QList<QPushButton *> &buttons)
+              const QList<QPushButton *> &buttons, QWidget *extra = nullptr)
 {
     const auto metric = [scale](int value) {
         return std::max(1, qRound(value * scale));
@@ -371,6 +405,8 @@ QWidget *step(float scale, int number, const QString &title, const QString &text
     body->setTextFormat(Qt::PlainText);
     body->setWordWrap(true);
     texts->addWidget(body);
+    if (extra)
+        texts->addWidget(extra);
     layout->addLayout(texts, 1);
 
     if (!buttons.isEmpty())
@@ -400,7 +436,16 @@ QColor blend(const QColor &base, const QColor &accent, qreal weight)
 
 void showWelcomeDialog(QWidget *parent)
 {
+    static QPointer<QDialog> existing;
+    if (existing)
+    {
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
     auto *dialog = new QDialog(parent);
+    existing = dialog;
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setObjectName("NoctisWelcomeDialog");
     dialog->setWindowTitle(uiText("Getting started"));
@@ -503,17 +548,6 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
     scroll->setWidget(steps);
     layout->addWidget(scroll, 1);
 
-    auto *window = parent;
-    auto settingsButton = [dialog, window](const QString &text,
-                                           SettingsDialogPreference tab) {
-        auto *button = new QPushButton(text);
-        QObject::connect(button, &QPushButton::clicked, dialog,
-                         [window, tab] {
-                             getApp()->getWindows()->showSettingsDialog(window,
-                                                                        tab);
-                         });
-        return button;
-    };
     auto linkButton = [](const QString &text, const QString &url) {
         auto *button = new QPushButton(text);
         QObject::connect(button, &QPushButton::clicked, [url] {
@@ -528,33 +562,59 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
                          chooseImport(dialog, importButton);
                      });
     stepsLayout->addWidget(step(
-        scale, 1, uiText("Settings from another Chatterino"),
-        uiText("If you used Chatterino, Chatterino7, Leafyrino or Chatterino+: "
-               "tabs with channels, highlights, ignores, commands and filters. "
-               "Do this first, then log in."),
+        scale, 1, uiText("Import settings • optional"),
+        uiText("Already use another Chatterino? Move tabs, filters and commands before signing in."),
         {importButton}));
 
+    auto *login = new QPushButton(uiText("Sign in to chat"));
+    login->setObjectName("NoctisChatLogin");
+    QObject::connect(login, &QPushButton::clicked, dialog, [dialog] {
+        LoginDialog window(dialog);
+        window.exec();
+    });
+    auto *chat = step(scale, 2, uiText("Log in to Twitch"), {}, {login});
+    auto *chatText = chat->findChild<QLabel *>("welcomeText");
+    auto *chatHeading = chat->findChild<QLabel *>("welcomeTitle");
+    auto refreshLogin = [=] {
+        const auto account = getApp()->getAccounts()->twitch.getCurrent();
+        login->setVisible(account->isAnon());
+        chatHeading->setText(account->isAnon() ? uiText("Log in to Twitch") : uiText("Signed in to Twitch"));
+        chatText->setText(account->isAnon()
+            ? uiText("You can read without signing in. Sign in here to send messages and apply for server access.")
+            : uiText("Chat account • %1").arg(account->getUserName()));
+    };
+    auto *timer = new QTimer(chat);
+    QObject::connect(timer, &QTimer::timeout, chat, [=] {
+        if (chat->isVisible())
+            refreshLogin();
+    });
+    timer->start(500);
+    refreshLogin();
+    stepsLayout->addWidget(chat);
+#ifdef NOCTIS_PUBLIC_RELAY
+    auto *access = step(
+        scale, 3, uiText("Noctis Server • optional"),
+        uiText("7TV, history and previews without a VPN. Sign in above to apply or open Settings → Noctis Server later."),
+        {}, makePublicSetup(steps, SetupView::Welcome));
+    auto *description = access->findChild<QLabel *>("welcomeText");
+    const auto refreshDescription = [description] {
+        description->setVisible(getApp()->getAccounts()->twitch.getCurrent()->isAnon());
+    };
+    QObject::connect(timer, &QTimer::timeout, access, refreshDescription);
+    refreshDescription();
+    stepsLayout->addWidget(access);
+    constexpr int channelStep = 4;
+#else
+    constexpr int channelStep = 3;
+#endif
     stepsLayout->addWidget(step(
-        scale, 2, uiText("Log in to Twitch"),
-        uiText("Without it the chat can only be read. Settings → Accounts → "
-               "Add new account."),
-        {settingsButton(uiText("Log in"), SettingsDialogPreference::Accounts)}));
-    stepsLayout->addWidget(step(
-        scale, 3, uiText("Open a channel"),
+        scale, channelStep, uiText("Open a channel"),
         uiText("Click the empty panel or «+» next to the tabs and type the "
-               "channel name. Several channels fit in one tab."),
-        {}));
-    stepsLayout->addWidget(step(
-        scale, 4, uiText("Channel points, pins, polls and predictions"),
-        uiText("They need a second login: Settings → Sign-in for extra "
-               "features. The code is confirmed on twitch.tv/activate."),
-        {settingsButton(uiText("Set up"),
-                        SettingsDialogPreference::Moltorino)}));
+               "channel name. Several channels fit in one tab."), {}));
     stepsLayout->addStretch(1);
     auto *footer = new QHBoxLayout;
     footer->setSpacing(metric(8));
-    auto *hint = new QLabel(uiText("The settings are sorted by topic; the "
-                                   "search at the top finds any of them."));
+    auto *hint = new QLabel(uiText("The device code is only for extra features like points and polls. Set them up later in Settings."));
     hint->setObjectName("welcomeText");
     hint->setWordWrap(true);
     footer->addWidget(hint, 1);
@@ -579,7 +639,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
     // middle section for a large chat font or a small screen.
     const auto available = dialog->screen()->availableGeometry().size();
     const int width =
-        std::min(metric(580), std::max(1, available.width() - metric(32)));
+        std::min(metric(636), std::max(1, available.width() - metric(32)));
     dialog->setMinimumWidth(std::min(metric(440), width));
     dialog->ensurePolished();
     const int contentWidth = std::max(1, width - 2 * margin);
@@ -605,6 +665,11 @@ void importSettingsForTesting(const QString &from)
 
 void showWelcomeDialogIfNew(QWidget *parent)
 {
+    if (QFile::remove(shownMarker() + ".resume"))
+    {
+        showWelcomeDialog(parent);
+        return;
+    }
     if (QFileInfo::exists(shownMarker()))
     {
         return;

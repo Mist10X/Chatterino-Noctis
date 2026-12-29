@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "providers/twitch/ReplyQuestionConflicts.hpp"
+#include "providers/twitch/AutomationEchoes.hpp"
 #include "providers/twitch/RepeatActions.hpp"
 #include "providers/twitch/RepeatCommandPage.hpp"
 #include "providers/twitch/AutoModerationTable.hpp"
@@ -11,6 +12,47 @@
 #include "Test.hpp"
 
 using namespace chatterino;
+
+TEST(AutomationOrigin, LocalFallbackIsScopedAndConsumesEvenMarkedEchoes)
+{
+    using namespace automationorigin;
+    Echoes log;
+    auto answer = mark("this phrase");
+    log.sent("room", "bot", {}, answer);
+    EXPECT_FALSE(log.observe("other", "bot", {}, "1", "this phrase", {}));
+    EXPECT_FALSE(log.observe("room", "user", {}, "2", "this phrase", {}));
+    EXPECT_FALSE(log.observe("room", "bot", {}, "3", "this phrase", "manual"));
+    EXPECT_TRUE(log.observe("room", "bot", {}, "4", "this phrase", {}));
+    EXPECT_TRUE(log.matched("4"));
+    EXPECT_TRUE(log.observe("room", "bot", {}, "4", "this phrase", {}));
+    EXPECT_FALSE(log.observe("room", "bot", {}, "5", "this phrase", {}));
+    log.sent("room", "bot", "parent", answer);
+    EXPECT_TRUE(log.observe("room", "bot", "parent", "6", "@viewer " + answer, {}));
+    EXPECT_FALSE(log.observe("room", "bot", "parent", "7", "@viewer this phrase", {}));
+}
+
+TEST(AutomationOrigin, WireMarkersDoNotConfuseManualMessagesAndDuplicateTags)
+{
+    using namespace automationorigin;
+    const auto text = QStringLiteral("@viewer !ответ 🌲");
+    const auto marked = mark(text);
+    EXPECT_EQ(clean(marked), text);
+    EXPECT_EQ(mark(marked), marked);
+    EXPECT_FALSE(isAutomatic(text, {}));
+    EXPECT_TRUE(isAutomatic(marked, {}));
+    EXPECT_TRUE(isAutomatic(marked + QStringLiteral(" \u034f"), {}));
+    EXPECT_FALSE(hasMark(text + QStringLiteral(" \u034f")));
+    EXPECT_FALSE(hasMark(text + QStringLiteral(" \u034f\U000e006e")));
+    EXPECT_TRUE(hasMark(text + shortMark.toString()));
+    EXPECT_TRUE(hasMark(text + tagMark.toString()));
+    EXPECT_TRUE(mark({}).isEmpty());
+    const auto prefix = QString(496, u'x');
+    const auto full = mark(prefix + QStringLiteral("🍋ab"));
+    EXPECT_LE(full.size(), 500);
+    EXPECT_TRUE(hasMark(full));
+    EXPECT_EQ(clean(full), prefix);
+}
+
 TEST(AutoModerationTable, LocalizedHeadersFitAtWideAndNarrowWidths)
 {
     AutoModerationTable table(6, nullptr);

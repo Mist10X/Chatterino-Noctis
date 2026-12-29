@@ -24,7 +24,7 @@ using EmotePtr = std::shared_ptr<const Emote>;
 namespace mist1xmark {
 
 /// A fresh nonce carrying the mark.
-QString makeNonce();
+QString makeNonce(bool automatic = false);
 
 /// Whether a client-nonce carries the mark.
 bool isMarked(QStringView nonce);

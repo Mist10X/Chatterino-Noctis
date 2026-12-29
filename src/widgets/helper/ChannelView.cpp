@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/StartupDiagnostics.hpp"
+#endif
 #include "common/UiLanguage.hpp"
 #include "widgets/helper/NoctisTooltip.hpp"
 #ifdef NOCTIS_PUBLIC_RELAY
@@ -2307,7 +2310,22 @@ void ChannelView::setChannel(const ChannelPtr &underlyingChannel)
         underlyingChannel->messageAppended,
         [this](MessagePtr &message,
                std::optional<MessageFlags> overridingFlags) {
-            if (this->shouldIncludeMessage(message))
+            const bool include = this->shouldIncludeMessage(message);
+#ifdef NOCTIS_PUBLIC_RELAY
+            if (this->context_ == Context::None && !message->loginName.isEmpty() &&
+                !message->flags.hasAny(MessageFlag::RecentMessage, MessageFlag::System) &&
+                !message->id.isEmpty())
+            {
+                if (const auto *twitch = dynamic_cast<const TwitchChannel *>(
+                        this->underlyingChannel_.get()))
+                {
+                    startupdiag::view(twitch->getName(), include ? startupdiag::View::Shown :
+                        localchatmute::hides(*twitch, *message) ? startupdiag::View::Muted :
+                                                                 startupdiag::View::Filtered);
+                }
+            }
+#endif
+            if (include)
             {
                 if (this->context_ != Context::UserCard &&
                     this->channel_->lastDate_ != QDate::currentDate())

@@ -234,8 +234,22 @@ class Session final : public QObject
                 return retry(url,body,next,attempt,wait);
             }
             if (http == 409 && doc.object().value("error").toString() == "incomplete")
+            {
+                const auto check = doc.object().value("comparison").toObject();
+                const auto reason = check.value("reason").toString();
+                if (reason == "short" || reason == "excess")
+                    return stop(text("Large difference · counted %1, Twitch %2. Retry with the same code.",
+                                     "Большое расхождение · насчитано %1, у Twitch %2. Повтори с тем же кодом.")
+                                    .arg(check.value("expected").toInteger()).arg(check.value("observed").toInteger()));
+                if (reason == "conflict")
+                    return stop(text("Follow dates disagree. Retry with the same code.",
+                                     "Даты фоллова расходятся. Повтори с тем же кодом."));
+                if (reason == "correction" || reason == "count")
+                    return stop(text("Server records could not be verified. Contact the owner.",
+                                     "Не удалось проверить записи на сервере. Сообщи владельцу."));
                 return stop(text("Verification failed. The snapshot was not published. Retry with the same code.",
                                  "Сверка не прошла. Снимок не открыт для чтения. Повтори с тем же кодом."));
+            }
             if (http != 200)
                 return stop((twitch ? text("Twitch · check permissions and sign-in",
                                            "Twitch · проверь права и авторизацию")
@@ -267,6 +281,10 @@ class Session final : public QObject
         if (!(opening ? transfer.open(s) : transfer.acknowledge(s)))
             return stop(text("Invalid acknowledgement. Resume with the same code.",
                              "Подтверждение некорректно. Продолжи с тем же кодом."));
+        if (transfer.review())
+            return stop(text("Saved for recheck · %1 IDs, Twitch %2. Resume with this code or request a new one after expiry.",
+                             "Сохранено для досверки · %1 ID, у Twitch %2. Продолжи с тем же кодом. Если срок истёк, запроси новый.")
+                            .arg(transfer.count()).arg(transfer.total()));
         if (transfer.done())
         {
             return stop(text("Complete · %1 unique followers · Twitch total %2",
@@ -492,8 +510,8 @@ public:
     {
         details = label(text("One-time export of ALL current followers of %1. Noctis Server receives the channel ID, follower IDs and follow dates. Mist1X_X can view dates privately in Owner until deletion, even without moderator rights. No Twitch token is sent to Noctis.",
                    "Разовая передача ВСЕХ текущих фолловеров канала %1. Noctis Server получит ID канала, ID фолловеров и даты фоллова. До удаления даты доступны Mist1X_X в Owner даже без прав модератора. Токен Twitch на сервер Noctis не отправляется.").arg(name));
-        terms = label(text("The transfer continues when you close this panel. You have 3 hours from the first start, including pauses. After exiting Noctis, resume with the same account and code. Unfinished data expires.",
-                   "После закрытия панели выгрузка продолжится. На неё есть 3 часа с первого запуска, включая паузы. После выхода из Noctis продолжи с тем же аккаунтом и кодом. По истечении срока незавершённый снимок удалится."));
+        terms = label(text("Closing this panel keeps the transfer running. Resume with the same account and code within 3 hours of starting. Incomplete uploads expire. With a small difference, the snapshot stays until deletion for rechecking. Only verified dates are available to Owner.",
+                   "При закрытии окна выгрузка продолжится. На неё есть 3 часа с запуска. Для продолжения нужны тот же аккаунт и код. Незавершённые данные удалятся по истечении срока. При малом расхождении снимок сохранится до удаления для досверки. Owner получит доступ только после сверки."));
         code->setPlaceholderText(text("Transfer code from Mist1X_X","Код выгрузки от Mist1X_X"));
         box->addWidget(code);
         consent=new QCheckBox(text("I authorize this one-time transfer","Согласен на эту разовую передачу"),this);

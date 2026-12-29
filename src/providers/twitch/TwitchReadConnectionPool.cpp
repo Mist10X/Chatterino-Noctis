@@ -1,4 +1,7 @@
 #include "common/UiLanguage.hpp"
+#ifdef NOCTIS_PUBLIC_RELAY
+#    include "common/StartupDiagnostics.hpp"
+#endif
 #include "providers/twitch/TwitchReadConnectionPool.hpp"
 
 #include "Application.hpp"
@@ -254,7 +257,7 @@ private:
     bool isCurrentReadIdentity() const;
     void drainJoins();
     void logJoinProgress();
-    void confirmJoin(const QString &name);
+    void confirmJoin(const QString &name, bool indirect = false);
 
     QObjectPtr<IrcConnection> connection = nullptr;
 
@@ -313,8 +316,10 @@ TwitchReadConnectionPoolSingle::TwitchReadConnectionPoolSingle(
             qCDebug(chatterinoIrc)
                 << "Read connection reconnect requested. Timeout:" << timeout;
             const auto delay = this->connection->smartReconnect();
-            const auto reason = timeout ? QStringLiteral("сервер не отвечает")
-                                        : this->connection->lastError();
+            const auto reason = this->connection->readLoginTimedOut()
+                ? QStringLiteral("таймаут входа в чат Twitch")
+                : timeout ? QStringLiteral("сервер не отвечает")
+                          : this->connection->lastError();
             (void)delay;
             // One status line per channel, updated in place (no stream of
             // "timed out" / "disconnected" lines on a flaky network).
@@ -322,6 +327,10 @@ TwitchReadConnectionPoolSingle::TwitchReadConnectionPoolSingle(
             {
                 if (auto chan = weak.lock())
                 {
+#ifdef NOCTIS_PUBLIC_RELAY
+                    if (this->connection->readLoginTimedOut())
+                        startupdiag::stage(name, QStringLiteral("irc_login_timeout"));
+#endif
                     noteTwitchReadDisconnected(*chan, reason);
                 }
             }
@@ -349,8 +358,10 @@ bool TwitchReadConnectionPoolSingle::isCurrentReadIdentity() const
 }
 
 QString TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
-                                         const QString &nick)
+                                           const QString &nick, QString *confirmed)
 {
+    if (confirmed)
+        confirmed->clear();
     const auto command = message.command();
     QString target;
     if (command == "JOIN")
@@ -375,20 +386,33 @@ QString TwitchReadJoinLimiter::observeReply(const Communi::IrcMessage &message,
         }
         target = message.parameter(command == "353" ? 2 : 1);
     }
-    if (target.startsWith(u'#'))
+    if (!target.startsWith(u'#'))
+        return {};
+    const auto name = target.mid(1).toLower();
+    const bool numericError = command.startsWith(u'4') || command.startsWith(u'5');
+    if (command == "NOTICE")
     {
-        if (this->answered(target.mid(1).toLower()) &&
-            (command.startsWith(u'4') || command.startsWith(u'5') ||
-             (command == "NOTICE" &&
-              (message.tag("msg-id").toString() == "msg_banned" ||
-               message.tag("msg-id").toString() == "msg_channel_suspended"))))
-        {
-            ++this->stats_.denied;
-            // Do not remember generic rate limits or transient server errors.
-            if (command == "NOTICE" || command == "403" || command == "474")
-                return target.mid(1).toLower();
-        }
+        // A service notice may be unrelated to JOIN. Only explicit room
+        // refusals are conclusive. A transient notice keeps the same timer.
+        const auto id = message.tag("msg-id").toString();
+        if (id != "msg_banned" && id != "msg_channel_suspended" &&
+            !(id.isEmpty() && message.parameter(1).compare(
+                QStringLiteral("banned"), Qt::CaseInsensitive) == 0))
+            return {};
     }
+    if (command == "437" || command == "439" || command == "471")
+        return {}; // temporarily unavailable, throttled or full
+    if (!this->answered(name))
+        return {};
+    if (command == "NOTICE" || numericError)
+    {
+        ++this->stats_.denied;
+        if (command == "NOTICE" || command == "403" || command == "474")
+            return name;
+        return {};
+    }
+    if (confirmed)
+        *confirmed = name;
     return {};
 }
 
@@ -409,6 +433,22 @@ void TwitchReadConnectionPoolSingle::drainJoins()
         return;
     }
     const auto start = TwitchReadJoinLimiter::Clock::now();
+    while (const auto name = this->joinLimiter.takeUnconfirmed(start))
+    {
+        const auto it = this->channels.find(*name);
+        if (it == this->channels.end() || this->joinedChannels.contains(*name))
+            continue;
+        if (auto channel = it->second.lock())
+        {
+            this->connection->logEvent(
+                QStringLiteral("channel join unconfirmed after retry: ") + *name);
+#ifdef NOCTIS_PUBLIC_RELAY
+            startupdiag::stage(*name, QStringLiteral("irc_join_timeout"));
+#endif
+            channel->addSystemMessage(uiText(
+                "Twitch did not confirm the channel connection. Use /reconnect to retry."));
+        }
+    }
     if (this->joinLimiter.hasPending() &&
         this->joinLimiter.nextDelay(start) == std::chrono::milliseconds(0))
     {
@@ -437,6 +477,10 @@ void TwitchReadConnectionPoolSingle::drainJoins()
         if (!attempt) break;
         if (attempt->retry)
             this->connection->logEvent(QStringLiteral("retrying unanswered channel join once"));
+#ifdef NOCTIS_PUBLIC_RELAY
+        startupdiag::stage(attempt->channel, attempt->retry
+            ? QStringLiteral("irc_join_retry") : QStringLiteral("irc_join"));
+#endif
         const bool sent = this->connection->sendRaw("JOIN #" + attempt->channel);
         this->joinLimiter.noteSend(sent);
         if (!sent) this->logJoinProgress();
@@ -445,7 +489,7 @@ void TwitchReadConnectionPoolSingle::drainJoins()
     {
         return;
     }
-    if (const auto delay = this->joinLimiter.nextDelay(TwitchReadJoinLimiter::Clock::now()))
+    if (const auto delay = this->joinLimiter.nextWake(TwitchReadJoinLimiter::Clock::now()))
     {
         if (this->joinLimiter.hasPending())
         {
@@ -461,6 +505,9 @@ void TwitchReadConnectionPoolSingle::drainJoins()
 void TwitchReadConnectionPoolSingle::onChannelCreated(TwitchChannel &channel)
 {
     this->channels.emplace(channel.getName(), channel.weakFromThis());
+#ifdef NOCTIS_PUBLIC_RELAY
+    startupdiag::stage(channel.getName(), QStringLiteral("irc_registering"));
+#endif
     if (this->connection->isConnected())
     {
         this->joinLimiter.enqueue(channel.getName());
@@ -486,6 +533,11 @@ void TwitchReadConnectionPoolSingle::reconnect()
                               TwitchReadConnectionMode::Authenticated;
     this->joinLimiter.bind(this->currentReadIdentity());
     this->joinRefusals.load(this->joinRefusalCache.getValue(), QDateTime::currentSecsSinceEpoch());
+#ifdef NOCTIS_PUBLIC_RELAY
+    for (const auto &[name, weak] : this->channels)
+        if (!weak.expired())
+            startupdiag::stage(name, QStringLiteral("irc_registering"));
+#endif
     TwitchIrcServer::initializeConnection(
         this->connection.get(), TwitchIrcServer::ConnectionType::Read);
 }
@@ -518,7 +570,19 @@ void TwitchReadConnectionPoolSingle::onMessageReceived(Communi::IrcMessage *msg)
     }
     if (this->joinLimiter.hasUnanswered())
     {
-        const auto denied = this->joinLimiter.observeReply(*msg, this->connection->nickName());
+        QString confirmed;
+        const auto denied = this->joinLimiter.observeReply(
+            *msg, this->connection->nickName(), &confirmed);
+        if (!confirmed.isEmpty() && msg->command() != "JOIN")
+        {
+            // ROOMSTATE, USERSTATE, NAMES or live traffic may be the only
+            // confirmation. Account for the outage before the next heartbeat.
+            this->confirmJoin(confirmed, true);
+        }
+#ifdef NOCTIS_PUBLIC_RELAY
+        if (!denied.isEmpty())
+            startupdiag::stage(denied, QStringLiteral("irc_join_denied"));
+#endif
         if (!denied.isEmpty() && this->authenticatedRead &&
             this->joinRefusals.record(this->currentReadIdentity(), denied,
                                       QDateTime::currentSecsSinceEpoch()))
@@ -553,12 +617,15 @@ void TwitchReadConnectionPoolSingle::onMessageReceived(Communi::IrcMessage *msg)
     if (command == "JOIN" &&
         msg->nick().compare(this->connection->nickName(), Qt::CaseInsensitive) == 0)
     {
-        this->confirmJoin(msg->parameter(0).mid(1).toLower());
+        const auto name = msg->parameter(0).mid(1).toLower();
+        if (this->joinedChannels.contains(name))
+            return; // the earlier indirect confirmation already emitted joined
+        this->confirmJoin(name);
     }
     this->messageReceived.invoke(msg);
 }
 
-void TwitchReadConnectionPoolSingle::confirmJoin(const QString &name)
+void TwitchReadConnectionPoolSingle::confirmJoin(const QString &name, bool indirect)
 {
     if (this->joinedChannels.contains(name))
     {
@@ -570,6 +637,9 @@ void TwitchReadConnectionPoolSingle::confirmJoin(const QString &name)
         if (auto channel = it->second.lock())
         {
             this->joinedChannels.insert(name);
+#ifdef NOCTIS_PUBLIC_RELAY
+            startupdiag::stage(name, QStringLiteral("irc_joined"));
+#endif
             if (this->authenticatedRead && this->joinRefusals.clear(this->currentReadIdentity(), name))
                 this->joinRefusalCache.setValue(this->joinRefusals.save());
             if (!this->joinLimiter.hasUnanswered() && !this->joinLimiter.hasPending())
@@ -577,6 +647,8 @@ void TwitchReadConnectionPoolSingle::confirmJoin(const QString &name)
             this->connection->logEvent(QStringLiteral("channel joined: ") + name);
             const std::array<ChannelPtr, 1> confirmed{channel};
             appendConnectedMessage(confirmed);
+            if (indirect)
+                channel->joined.invoke();
         }
     }
 }
@@ -606,6 +678,9 @@ void TwitchReadConnectionPoolSingle::onDisconnected()
             continue;
         }
 
+#ifdef NOCTIS_PUBLIC_RELAY
+        startupdiag::stage(name, QStringLiteral("irc_disconnected"));
+#endif
         noteTwitchReadDisconnected(*chan);
         chan->markDisconnected();
     }
